@@ -66,6 +66,30 @@ enum DisplayText {
         }
     }
 
+    static func groupColor(_ color: ProfileGroupColor) -> Color {
+        switch color {
+        case .blue: return .blue
+        case .purple: return .purple
+        case .green: return .green
+        case .orange: return .orange
+        case .red: return .red
+        case .teal: return .teal
+        case .gray: return .gray
+        }
+    }
+
+    static func groupColorName(_ color: ProfileGroupColor) -> String {
+        switch color {
+        case .blue: return L10n.text("蓝色")
+        case .purple: return L10n.text("紫色")
+        case .green: return L10n.text("绿色")
+        case .orange: return L10n.text("橙色")
+        case .red: return L10n.text("红色")
+        case .teal: return L10n.text("青色")
+        case .gray: return L10n.text("灰色")
+        }
+    }
+
     static func spi(_ feature: SPIFeatures) -> (title: String, detail: String) {
         switch feature {
         case .fingerprintingProtections:
@@ -198,6 +222,11 @@ enum DisplayText {
             case .conflictingOutbound: return L10n.text("独立代理、订阅节点和自定义代理只能选一个。")
             case .missingNodeName: return L10n.text("请选择订阅里的节点。")
             case .unknownDeviceModel(let id): return L10n.text("未知机型：%@。", id)
+            }
+        case let error as ProfileGroupValidationError:
+            switch error {
+            case .emptyName: return L10n.text("分组名称不能为空。")
+            case .nameTooLong(let count): return L10n.text("分组名称太长（%lld 个字符，最多 64）。", count)
             }
         case let error as SubscriptionValidationError:
             switch error {

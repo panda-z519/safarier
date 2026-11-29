@@ -121,7 +121,7 @@ struct ManagerApp: App {
                 Button("反馈问题 (GitHub Issues)") { AboutAndUpdateController.openIssues() }
             }
             CommandGroup(replacing: .newItem) {
-                Button("新建环境…") { model.sheet = .newProfile }
+                Button("新建环境…") { model.sheet = .newProfile() }
                     .keyboardShortcut("n")
                 Button("添加订阅…") { model.sheet = .newSubscription }
                     .keyboardShortcut("n", modifiers: [.command, .shift])

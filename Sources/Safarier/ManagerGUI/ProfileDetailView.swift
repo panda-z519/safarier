@@ -41,6 +41,10 @@ struct ProfileDetailHeader: View {
                     .lineLimit(1)
                 HStack(spacing: 8) {
                     ModeBadge(mode: profile.mode, large: true)
+                    if let groupID = model.effectiveGroupID(for: profile),
+                       let group = model.profileGroup(groupID) {
+                        ProfileGroupBadge(group: group)
+                    }
                     stateLabel(state)
                 }
             }

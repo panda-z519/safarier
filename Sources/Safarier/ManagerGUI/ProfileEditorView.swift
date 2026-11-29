@@ -41,13 +41,13 @@ struct ProfileEditorView: View {
         ("西班牙语", "es-ES, es"),
     ]
 
-    init(model: ManagerModel, original: Profile?, inline: Bool = false) {
+    init(model: ManagerModel, original: Profile?, inline: Bool = false, defaultGroupID: UUID? = nil) {
         self.model = model
         self.inline = inline
         if inline, let original {
             _editor = StateObject(wrappedValue: model.editor(for: original))
         } else {
-            _editor = StateObject(wrappedValue: ProfileEditorState(original: original))
+            _editor = StateObject(wrappedValue: ProfileEditorState(original: original, defaultGroupID: defaultGroupID))
         }
     }
 
@@ -59,6 +59,22 @@ struct ProfileEditorView: View {
                         ProfileDetailHeader(model: model, profile: original, editor: editor)
                     }
                 }
+                if inline, let original, !model.profileGroups.isEmpty {
+                    Section {
+                        Picker("所属分组", selection: Binding(
+                            get: { model.effectiveGroupID(for: original) },
+                            set: { newGroupID in
+                                guard newGroupID != model.effectiveGroupID(for: original) else { return }
+                                model.moveProfile(original.id, toGroup: newGroupID)
+                            }
+                        )) {
+                            Text("未分组").tag(UUID?.none)
+                            ForEach(model.profileGroups) { group in
+                                Text(group.name).tag(UUID?.some(group.id))
+                            }
+                        }
+                    }
+                }
                 if !inline {
                     Section {
                         TextField("名称", text: $editor.values.name, prompt: Text("例如：美国-工作"))
@@ -68,6 +84,14 @@ struct ProfileEditorView: View {
                         }
                         .pickerStyle(.segmented)
                         .disabled(original != nil)
+                        if !model.profileGroups.isEmpty {
+                            Picker("所属分组", selection: $editor.values.groupID) {
+                                Text("未分组").tag(UUID?.none)
+                                ForEach(model.profileGroups) { group in
+                                    Text(group.name).tag(UUID?.some(group.id))
+                                }
+                            }
+                        }
                     } footer: {
                         Text(DisplayText.modeDetail(editor.values.mode) + (original == nil ? L10n.text("。") : L10n.text("。模式创建后不能更改。")))
                             .font(.caption)

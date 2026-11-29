@@ -8,6 +8,7 @@ extension ManagerCLI {
     static func listProfiles(_ workspace: SafarierWorkspace) throws -> Int32 {
         let proxies = Dictionary(uniqueKeysWithValues: try workspace.proxies.all().map { ($0.id, $0) })
         let subscriptions = Dictionary(uniqueKeysWithValues: try workspace.subscriptions.all().map { ($0.id, $0) })
+        let groups = Dictionary(uniqueKeysWithValues: try workspace.profileGroups.all().map { ($0.id, $0) })
         let rows = try workspace.profiles.all().map { profile -> [String] in
             let languages = profile.resolvedLanguages()
             return [
@@ -15,6 +16,7 @@ extension ManagerCLI {
                 profile.mode.rawValue,
                 workspace.isRunning(profile.id) ? "running" : "-",
                 profile.name,
+                profile.groupID.flatMap { groups[$0]?.name } ?? "-",
                 outboundLabel(profile, proxies: proxies, subscriptions: subscriptions),
                 languages.isEmpty ? (profile.followProxyLanguages ? "proxy" : "timezone") : languages.joined(separator: ","),
                 profile.followProxyTimeZone ? "proxy" : profile.timeZoneIdentifier ?? "-",
@@ -22,7 +24,7 @@ extension ManagerCLI {
                 profile.deviceModel ?? "-",
             ]
         }
-        printTable(["ID", "MODE", "STATE", "NAME", "PROXY", "LANG", "TZ", "SPI", "DEVICE"], rows)
+        printTable(["ID", "MODE", "STATE", "NAME", "GROUP", "PROXY", "LANG", "TZ", "SPI", "DEVICE"], rows)
         return 0
     }
 

@@ -47,14 +47,18 @@ final class ManagerModel: ObservableObject {
     }
 
     enum Sheet: Identifiable {
-        case newProfile
+        case newProfile(groupID: UUID? = nil)
+        case newGroup(assigningProfileID: UUID?)
+        case editGroup(ProfileGroup)
         case newSubscription
         case newProxy
         case editProxy(ProxySettings)
 
         var id: String {
             switch self {
-            case .newProfile: return "new-profile"
+            case .newProfile(let groupID): return "new-profile-\(groupID?.uuidString ?? "none")"
+            case .newGroup(let profileID): return "new-group-\(profileID?.uuidString ?? "none")"
+            case .editGroup(let group): return "edit-group-\(group.id.uuidString)"
             case .newSubscription: return "new-subscription"
             case .newProxy: return "new-proxy"
             case .editProxy(let proxy): return "edit-proxy-\(proxy.id.uuidString)"
@@ -65,6 +69,7 @@ final class ManagerModel: ObservableObject {
     enum Confirmation {
         case deleteProfile(Profile)
         case purgeProfile(Profile)
+        case dissolveGroup(ProfileGroup)
         case deleteSubscription(Subscription)
         case deleteProxy(ProxySettings)
     }
@@ -87,6 +92,8 @@ final class ManagerModel: ObservableObject {
     @Published private(set) var nodeTests: [NodeTestKey: ProxyTestState] = [:]
 
     @Published private(set) var profiles: [Profile] = []
+    @Published private(set) var profileGroups: [ProfileGroup] = []
+    @Published var collapsedGroupKeys: Set<String> = []
     @Published private(set) var proxies: [ProxySettings] = []
     @Published private(set) var subscriptions: [Subscription] = []
     @Published private(set) var running: Set<UUID> = []
@@ -143,6 +150,7 @@ final class ManagerModel: ObservableObject {
         } else {
             self.nodeBatchTester = { try await ProxyConnectionTester.check(nodes: $0, update: $1) }
         }
+        collapsedGroupKeys = Set(UserDefaults.standard.stringArray(forKey: Self.collapsedGroupsDefaultsKey(for: workspace)) ?? [])
         reload()
         selection = profiles.first.map { .profile($0.id) } ?? proxies.first.map { .proxy($0.id) } ?? subscriptions.first.map { .subscription($0.id) }
     }
@@ -165,6 +173,7 @@ final class ManagerModel: ObservableObject {
     func reload() {
         do {
             let profiles = try workspace.profiles.all()
+            let profileGroups = try workspace.profileGroups.all()
             let proxies = try workspace.proxies.all()
             let subscriptions = try workspace.subscriptions.all()
             for (id, editor) in profileEditors {
@@ -175,6 +184,7 @@ final class ManagerModel: ObservableObject {
                 }
             }
             if profiles != self.profiles { self.profiles = profiles }
+            if profileGroups != self.profileGroups { self.profileGroups = profileGroups }
             if proxies != self.proxies {
                 let previous = Dictionary(uniqueKeysWithValues: self.proxies.map { ($0.id, $0) })
                 let current = Dictionary(uniqueKeysWithValues: proxies.map { ($0.id, $0) })
@@ -299,6 +309,7 @@ final class ManagerModel: ObservableObject {
     }
 
     func profile(_ id: UUID) -> Profile? { profiles.first { $0.id == id } }
+    func profileGroup(_ id: UUID) -> ProfileGroup? { profileGroups.first { $0.id == id } }
     func subscription(_ id: UUID) -> Subscription? { subscriptions.first { $0.id == id } }
     func proxy(_ id: UUID) -> ProxySettings? { proxies.first { $0.id == id } }
 
@@ -833,7 +844,7 @@ final class ManagerModel: ObservableObject {
         }
     }
 
-    private func report(_ title: String, _ error: Error) {
+    func report(_ title: String, _ error: Error) {
         message = Message(title: title, detail: DisplayText.describe(error))
     }
 }

@@ -23,7 +23,9 @@ struct SafarierAppView: View {
         }
         .sheet(item: $model.sheet) { sheet in
             switch sheet {
-            case .newProfile: ProfileEditorView(model: model, original: nil)
+            case .newProfile(let groupID): ProfileEditorView(model: model, original: nil, defaultGroupID: groupID)
+            case .newGroup(let profileID): ProfileGroupEditorSheet(model: model, original: nil, assigningProfileID: profileID)
+            case .editGroup(let group): ProfileGroupEditorSheet(model: model, original: group)
             case .newSubscription: SubscriptionEditorView(model: model)
             case .newProxy: ProxyEditorView(model: model, original: nil)
             case .editProxy(let proxy): ProxyEditorView(model: model, original: proxy)
@@ -113,7 +115,7 @@ struct SafarierAppView: View {
             } description: {
                 Text("每个环境有独立的 Cookie、存储、语言、时区和代理，在自己的窗口里运行。")
             } actions: {
-                Button("新建环境…") { model.sheet = .newProfile }
+                Button("新建环境…") { model.sheet = .newProfile() }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
             }
@@ -128,6 +130,7 @@ struct SafarierAppView: View {
         switch model.confirmation {
         case .deleteProfile(let profile): return L10n.text("删除环境「%@」？", profile.name)
         case .purgeProfile(let profile): return L10n.text("清理「%@」的沙盒数据？", profile.name)
+        case .dissolveGroup(let group): return L10n.text("解散分组「%@」？", group.name)
         case .deleteSubscription(let subscription): return L10n.text("删除订阅「%@」？", subscription.name)
         case .deleteProxy(let proxy): return L10n.text("删除代理「%@」？", proxy.name)
         case nil: return ""
@@ -146,6 +149,8 @@ struct SafarierAppView: View {
             }
         case .purgeProfile(let profile):
             Button("清理", role: .destructive) { model.purgeData(profile) }
+        case .dissolveGroup(let group):
+            Button("解散分组", role: .destructive) { model.dissolveGroup(group) }
         case .deleteSubscription(let subscription):
             Button("删除", role: .destructive) { model.delete(subscription) }
         case .deleteProxy(let proxy):
@@ -165,6 +170,8 @@ struct SafarierAppView: View {
                 : "临时环境没有保存在磁盘上的网站数据。"))
         case .purgeProfile:
             return Text("会删除这个环境的 Cookie、登录状态、本地存储和缓存，环境配置保留。此操作不能撤销。")
+        case .dissolveGroup:
+            return Text("仅删除分组本身，组内所有环境及网站数据都会安全保留并移回「未分组」。")
         case .deleteSubscription:
             return Text("只删除本地保存的订阅链接和节点缓存。")
         case .deleteProxy:
@@ -256,16 +263,7 @@ struct ManagerSidebar: View {
 
     var body: some View {
         List(selection: $model.selection) {
-            Section("环境") {
-                ForEach(model.profiles) { profile in
-                    ProfileRow(profile: profile, proxy: model.proxyBinding(for: profile), state: model.runState(profile.id))
-                        .tag(ManagerModel.Selection.profile(profile.id))
-                        .contextMenu { profileMenu(profile) }
-                }
-                if model.profiles.isEmpty {
-                    Text("还没有环境").foregroundStyle(.tertiary)
-                }
-            }
+            SidebarProfilesSection(model: model)
             Section("代理") {
                 ForEach(model.proxies) { proxy in
                     ProxyRow(proxy: proxy, testState: model.proxyTests[proxy.id])
@@ -305,7 +303,7 @@ struct ManagerSidebar: View {
                 Divider()
                 HStack(spacing: 12) {
                     // 英文文案比中文长：缩一点字宽，别在侧边栏底栏折成两行。
-                    Button { model.sheet = .newProfile } label: {
+                    Button { model.sheet = .newProfile() } label: {
                         Label("新建环境", systemImage: "plus")
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
@@ -322,24 +320,6 @@ struct ManagerSidebar: View {
                 .padding(.vertical, 9)
             }
         }
-    }
-
-    @ViewBuilder
-    private func profileMenu(_ profile: Profile) -> some View {
-        let state = model.runState(profile.id)
-        if state == .running {
-            Button("切换到窗口") { model.bringToFront(profile) }
-            Button("结束运行") { model.stop(profile) }
-        } else {
-            Button("启动浏览器") { model.launch(profile) }
-                .disabled(state != .stopped)
-        }
-        Button("复制环境") { model.duplicate(profile) }
-        Divider()
-        Button("清理沙盒数据…") { model.confirmation = .purgeProfile(profile) }
-            .disabled(profile.mode == .ephemeral || state != .stopped)
-        Button("删除环境…", role: .destructive) { model.confirmation = .deleteProfile(profile) }
-            .disabled(state != .stopped)
     }
 }
 

@@ -81,6 +81,22 @@ public final class RecordRepository<Record: ValidatableRecord>: @unchecked Senda
         }
     }
 
+    /// 在同一把文件锁内对整表重排或批量修改，校验全部记录及 ID 唯一性后原子落盘；失败不写回。
+    @discardableResult
+    public func mutateAll<T>(_ body: (inout [Record]) throws -> T) throws -> T {
+        try mutate { records in
+            let result = try body(&records)
+            var seen = Set<UUID>()
+            for record in records {
+                guard seen.insert(record.id).inserted else {
+                    throw RepositoryError.duplicateID(record.id)
+                }
+                try record.validate()
+            }
+            return result
+        }
+    }
+
     /// 在同一把文件锁内完成读取、修改和保存；修改失败不写回。
     /// JSON 原子替换会改变 inode，因此锁独立文件，且不在解锁后删除它。
     private func mutate<T>(_ body: (inout [Record]) throws -> T) throws -> T {
@@ -110,6 +126,7 @@ public final class RecordRepository<Record: ValidatableRecord>: @unchecked Senda
 }
 
 public typealias ProfileRepository = RecordRepository<Profile>
+public typealias ProfileGroupRepository = RecordRepository<ProfileGroup>
 public typealias ProxyRepository = RecordRepository<ProxySettings>
 
 public extension RecordRepository where Record == Profile {
@@ -117,6 +134,15 @@ public extension RecordRepository where Record == Profile {
     static func profiles(in directory: URL) -> ProfileRepository {
         RecordRepository(store: JSONDocumentStore<Profile>(
             fileURL: directory.appendingPathComponent("profiles.json"), privateFile: true
+        ))
+    }
+}
+
+public extension RecordRepository where Record == ProfileGroup {
+    /// 文件位于 `directory/profile-groups.json`。
+    static func profileGroups(in directory: URL) -> ProfileGroupRepository {
+        RecordRepository(store: JSONDocumentStore<ProfileGroup>(
+            fileURL: directory.appendingPathComponent("profile-groups.json"), privateFile: true
         ))
     }
 }

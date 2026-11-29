@@ -21,8 +21,9 @@ struct ProfileEditorValues: Equatable {
     var notes: String
     var customJSON: String
     var bypassSystemProxy: Bool
+    var groupID: UUID?
 
-    init(original: Profile?) {
+    init(original: Profile?, defaultGroupID: UUID? = nil) {
         name = original?.name ?? ""
         mode = original?.mode ?? .persistent
         languageSource = original.map {
@@ -59,6 +60,7 @@ struct ProfileEditorValues: Equatable {
         spi = original?.spi ?? ProfileEditorView.defaultSPI(for: .persistent)
         hideApplePayCardStatus = original?.hideApplePayCardStatus ?? true
         notes = original?.notes ?? ""
+        groupID = original?.groupID ?? defaultGroupID
     }
 
     func profile(original: Profile?) throws -> Profile {
@@ -101,6 +103,7 @@ struct ProfileEditorValues: Equatable {
         profile.spi = spi
         profile.hideApplePayCardStatus = hideApplePayCardStatus
         profile.notes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        profile.groupID = groupID
 
         try profile.validate()
         return profile
@@ -128,9 +131,9 @@ final class ProfileEditorState: ObservableObject {
     @Published private(set) var isSaving = false
     var userToggledWebRTC = false
 
-    init(original: Profile?) {
+    init(original: Profile?, defaultGroupID: UUID? = nil) {
         self.original = original
-        values = ProfileEditorValues(original: original)
+        values = ProfileEditorValues(original: original, defaultGroupID: defaultGroupID)
     }
 
     var hasChanges: Bool {
@@ -139,7 +142,20 @@ final class ProfileEditorState: ObservableObject {
     }
 
     func receive(_ profile: Profile) {
-        guard !isSaving, !hasChanges, profile != original else { return }
+        guard !isSaving, profile != original else { return }
+        if hasChanges {
+            // 若外部仅修改了 groupID（例如在侧边栏拖拽换组或详情页快捷切换分组），同步基准而不打断未保存草稿。
+            if var currentOriginal = original {
+                var compared = profile
+                compared.groupID = currentOriginal.groupID
+                if compared == currentOriginal {
+                    currentOriginal.groupID = profile.groupID
+                    original = currentOriginal
+                    values.groupID = profile.groupID
+                }
+            }
+            return
+        }
         reset(to: profile)
     }
 

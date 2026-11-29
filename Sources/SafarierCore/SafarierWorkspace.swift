@@ -14,6 +14,7 @@ public struct SafarierWorkspace: Sendable {
     }
 
     public var profiles: ProfileRepository { .profiles(in: root) }
+    public var profileGroups: ProfileGroupRepository { .profileGroups(in: root) }
     public var proxies: ProxyRepository { .proxies(in: root) }
     public var subscriptions: SubscriptionRepository { .subscriptions(in: root) }
     public var locksDirectory: URL { root.appendingPathComponent("locks", isDirectory: true) }
