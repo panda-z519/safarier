@@ -4,20 +4,20 @@ cask "safarier" do
   on_arm do
     sha256 "8d1d85483cd2960f4c01d0cf9b35e51e23a62ab50319ed89ed8dddad97a47560"
 
-    url "https://github.com/Cd1s/safarier/releases/download/v#{version}/Safarier-v#{version}-macOS-arm64.zip"
+    url "https://github.com/panda-z519/safarier/releases/download/v#{version}/Safarier-v#{version}-macOS-arm64.zip"
   end
   on_intel do
     sha256 "efdda6e063d952f773b67652502e17ea6d943d9ec2fe085b7ea5240e35060472"
 
-    url "https://github.com/Cd1s/safarier/releases/download/v#{version}/Safarier-v#{version}-macOS-x86_64.zip"
+    url "https://github.com/panda-z519/safarier/releases/download/v#{version}/Safarier-v#{version}-macOS-x86_64.zip"
   end
 
   name "Safarier"
   desc "Native Safari multi-environment browser with isolated profiles"
-  homepage "https://github.com/Cd1s/safarier"
+  homepage "https://github.com/panda-z519/safarier"
 
   livecheck do
-    url "https://github.com/Cd1s/safarier/releases/latest"
+    url "https://github.com/panda-z519/safarier/releases/latest"
     strategy :github_latest
   end
 

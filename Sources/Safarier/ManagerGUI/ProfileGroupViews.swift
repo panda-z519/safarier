@@ -30,74 +30,193 @@ enum SidebarDragPayload {
         }
         return nil
     }
+
+    static func handleGroupDrop(
+        items: [String],
+        onDropProfile: (UUID) -> Void,
+        onDropGroup: ((UUID) -> Void)?
+    ) -> Bool {
+        guard let raw = items.first, let payload = decode(raw) else { return false }
+        switch payload {
+        case .profile(let profileID):
+            onDropProfile(profileID)
+            return true
+        case .group(let groupID):
+            guard let onDropGroup else { return false }
+            onDropGroup(groupID)
+            return true
+        }
+    }
 }
 
-/// 侧边栏分组标题行：支持点击折叠/展开、拖拽分组调序、接收拖入的环境、以及右键菜单管理。
-struct ProfileGroupHeaderRow: View {
+/// 侧边栏分组标题行：统一承载原生悬停头与抽屉卡片头，一致支持细线展开、悬停「＋ / ⋯」、减弱动效与拖拽落点高亮。
+struct ProfileGroupHeaderRow<MenuContent: View>: View {
     let title: String
     let color: ProfileGroupColor?
     let count: Int
     let isCollapsed: Bool
+    var isDrawerCard = false
     let onToggle: () -> Void
+    let onAddProfile: (() -> Void)?
     let onDropProfile: (UUID) -> Void
     let onDropGroup: ((UUID) -> Void)?
+    @ViewBuilder let menuContent: () -> MenuContent
 
+    @Environment(\.managerAppearancePalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isDropTargeted = false
+    @State private var isHovered = false
+    @State private var isPlusHovered = false
+    @State private var isMoreHovered = false
+
+    private var showsQuickActions: Bool {
+        isHovered || isDropTargeted
+    }
 
     var body: some View {
-        Button(action: onToggle) {
-            HStack(spacing: 6) {
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(.primary.opacity(0.75))
-                    .frame(width: 16, height: 16)
-                    .rotationEffect(.degrees(isCollapsed ? -90 : 0))
-                    .animation(.easeInOut(duration: 0.15), value: isCollapsed)
+        HStack(spacing: 4) {
+            Button(action: onToggle) {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(palette.tertiaryText)
+                        .frame(width: 12, height: 12)
+                        .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: isCollapsed)
 
-                if let color {
-                    Circle()
-                        .fill(DisplayText.groupColor(color))
-                        .frame(width: 8, height: 8)
+                    groupIndicator
+
+                    Text(title)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(isDrawerCard ? palette.primaryText : palette.secondaryText)
+                        .lineLimit(1)
+
+                    countBadge
+
+                    Spacer(minLength: 4)
                 }
-
-                Text(title)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-
-                Text("\(count)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-
-                Spacer(minLength: 4)
+                .frame(height: 28)
+                .contentShape(Rectangle())
             }
-            .padding(.vertical, 4)
-            .padding(.horizontal, 4)
-            .contentShape(Rectangle())
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(isDropTargeted ? Color.accentColor.opacity(0.14) : Color.clear)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6)
-                    .stroke(isDropTargeted ? Color.accentColor : Color.clear, lineWidth: 1.5)
-            )
+            .buttonStyle(.plain)
+
+            if let onAddProfile {
+                HStack(spacing: 2) {
+                    Button(action: onAddProfile) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(isPlusHovered ? palette.primaryText : palette.secondaryText)
+                            .frame(width: 22, height: 22)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5)
+                                    .fill(isPlusHovered ? palette.hoverBackground : Color.clear)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 5))
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { isPlusHovered = $0 }
+                    .help("新建环境到此分组…")
+                    .accessibilityLabel(Text("新建环境到此分组…"))
+
+                    Menu {
+                        menuContent()
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(isMoreHovered ? palette.primaryText : palette.secondaryText)
+                            .frame(width: 22, height: 22)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5)
+                                    .fill(isMoreHovered ? palette.hoverBackground : Color.clear)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 5))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .onHover { isMoreHovered = $0 }
+                    .help("分组操作")
+                    .accessibilityLabel(Text("分组操作"))
+                }
+                .opacity(showsQuickActions ? 1 : 0)
+                .allowsHitTesting(showsQuickActions)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.14), value: showsQuickActions)
+            }
         }
-        .buttonStyle(.plain)
-        .dropDestination(for: String.self) { items, _ in
-            guard let raw = items.first, let payload = SidebarDragPayload.decode(raw) else { return false }
-            switch payload {
-            case .profile(let profileID):
-                onDropProfile(profileID)
-                return true
-            case .group(let groupID):
-                guard let onDropGroup else { return false }
-                onDropGroup(groupID)
-                return true
+        .padding(.horizontal, isDrawerCard ? 8 : 6)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(isDropTargeted ? palette.accentColor.opacity(0.14) : (isHovered ? palette.hoverBackground : Color.clear))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(isDropTargeted ? palette.accentColor : Color.clear, lineWidth: 1.5)
+        )
+        .onHover { isHovered = $0 }
+        .modifier(GroupHeaderDropModifier(
+            enabled: !isDrawerCard,
+            onDropProfile: onDropProfile,
+            onDropGroup: onDropGroup,
+            isDropTargeted: $isDropTargeted
+        ))
+    }
+
+    @ViewBuilder
+    private var groupIndicator: some View {
+        if isDrawerCard {
+            RoundedRectangle(cornerRadius: 1.5)
+                .fill(color.map(DisplayText.groupColor) ?? palette.strongBorderColor)
+                .frame(width: 3, height: 13)
+        } else if let color {
+            Circle()
+                .fill(DisplayText.groupColor(color))
+                .frame(width: 7.5, height: 7.5)
+        } else {
+            Circle()
+                .strokeBorder(palette.tertiaryText, lineWidth: 1.2)
+                .frame(width: 7.5, height: 7.5)
+        }
+    }
+
+    @ViewBuilder
+    private var countBadge: some View {
+        if isDrawerCard {
+            Text("\(count)")
+                .font(.caption2.weight(.medium))
+                .monospacedDigit()
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1)
+                .foregroundStyle(palette.tertiaryText)
+                .background(Capsule().fill(palette.cardSecondaryBackground))
+        } else {
+            Text("\(count)")
+                .font(.system(size: 11))
+                .foregroundStyle(palette.tertiaryText)
+                .monospacedDigit()
+        }
+    }
+}
+
+/// 仅在非抽屉卡片模式下为分组标题行挂载拖拽落点（抽屉模式由外层卡片统一承接，避免双层套娃高亮）。
+private struct GroupHeaderDropModifier: ViewModifier {
+    let enabled: Bool
+    let onDropProfile: (UUID) -> Void
+    let onDropGroup: ((UUID) -> Void)?
+    @Binding var isDropTargeted: Bool
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.dropDestination(for: String.self) { items, _ in
+                SidebarDragPayload.handleGroupDrop(
+                    items: items,
+                    onDropProfile: onDropProfile,
+                    onDropGroup: onDropGroup
+                )
+            } isTargeted: { targeted in
+                isDropTargeted = targeted
             }
-        } isTargeted: { targeted in
-            isDropTargeted = targeted
+        } else {
+            content
         }
     }
 }
@@ -105,27 +224,29 @@ struct ProfileGroupHeaderRow: View {
 /// 空分组占位行：提示用户可直接拖入环境。
 struct EmptyGroupDropRow: View {
     let onDropProfile: (UUID) -> Void
+
+    @Environment(\.managerAppearancePalette) private var palette
     @State private var isDropTargeted = false
 
     var body: some View {
         Text("拖入环境到此分组")
             .font(.caption)
-            .foregroundStyle(isDropTargeted ? Color.accentColor : .secondary)
+            .foregroundStyle(isDropTargeted ? palette.accentColor : palette.tertiaryText)
             .frame(maxWidth: .infinity, alignment: .center)
-            .padding(.vertical, 6)
+            .padding(.vertical, 8)
             .padding(.horizontal, 8)
             .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(isDropTargeted ? Color.accentColor.opacity(0.12) : Color.clear)
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(isDropTargeted ? palette.accentColor.opacity(0.12) : Color.clear)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 6)
+                RoundedRectangle(cornerRadius: 7)
                     .stroke(
-                        isDropTargeted ? Color.accentColor : Color.secondary.opacity(0.25),
+                        isDropTargeted ? palette.accentColor : palette.borderColor,
                         style: StrokeStyle(lineWidth: 1, dash: [4, 3])
                     )
             )
-            .padding(.leading, 14)
+            .padding(.horizontal, 6)
             .dropDestination(for: String.self) { items, _ in
                 guard let raw = items.first, case .profile(let profileID) = SidebarDragPayload.decode(raw) else {
                     return false
@@ -138,138 +259,295 @@ struct EmptyGroupDropRow: View {
     }
 }
 
-/// 带拖拽排序和落点高亮提示的环境行包装。
+/// 带点击选中、拖拽排序和落点高亮提示的环境行包装。
 struct DraggableProfileRow: View {
     let profile: Profile
     let proxy: ProxyBinding
     let state: RunState
-    let indented: Bool
+    let isSelected: Bool
+    let onSelect: () -> Void
     let onDropProfile: (UUID) -> Void
 
+    @Environment(\.managerAppearancePalette) private var palette
     @State private var isDropTargeted = false
 
     var body: some View {
-        ProfileRow(profile: profile, proxy: proxy, state: state)
-            .padding(.leading, indented ? 12 : 0)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(isDropTargeted ? Color.accentColor.opacity(0.12) : Color.clear)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6)
-                    .stroke(isDropTargeted ? Color.accentColor : Color.clear, lineWidth: 1.5)
-            )
-            .draggable(SidebarDragPayload.encodeProfile(profile.id))
-            .dropDestination(for: String.self) { items, _ in
-                guard let raw = items.first,
-                      case .profile(let draggedID) = SidebarDragPayload.decode(raw),
-                      draggedID != profile.id else {
-                    return false
-                }
-                onDropProfile(draggedID)
-                return true
-            } isTargeted: { targeted in
-                isDropTargeted = targeted
+        ProfileRow(
+            profile: profile,
+            proxy: proxy,
+            state: state,
+            isSelected: isSelected,
+            onSelect: onSelect
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(isDropTargeted ? palette.accentColor : Color.clear, lineWidth: 1.5)
+        )
+        .draggable(SidebarDragPayload.encodeProfile(profile.id))
+        .dropDestination(for: String.self) { items, _ in
+            guard let raw = items.first,
+                  case .profile(let draggedID) = SidebarDragPayload.decode(raw),
+                  draggedID != profile.id else {
+                return false
             }
+            onDropProfile(draggedID)
+            return true
+        } isTargeted: { targeted in
+            isDropTargeted = targeted
+        }
     }
 }
 
-/// 侧边栏「环境」分区：支持无分组平铺排序、有分组折叠展示、跨组拖拽及右键菜单管理。
-struct SidebarProfilesSection: View {
-    @ObservedObject var model: ManagerModel
+/// 统一的分组段容器：同时服务有色分组与未分组（`group == nil`），并在 `.drawer` 风格下自动套用圆角卡片壳与拖拽高亮。
+private struct SidebarGroupSection<MenuContent: View, RowsContent: View>: View {
+    let group: ProfileGroup?
+    let title: String
+    let count: Int
+    let isCollapsed: Bool
+    let isDrawerCard: Bool
+    let bottomSpacing: CGFloat
+    let onToggle: () -> Void
+    let onAddProfile: (() -> Void)?
+    let onDropProfile: (UUID) -> Void
+    let onDropGroup: ((UUID) -> Void)?
+    @ViewBuilder let menuContent: () -> MenuContent
+    @ViewBuilder let rowsContent: () -> RowsContent
+
+    @Environment(\.managerAppearancePalette) private var palette
+    @State private var isCardDropTargeted = false
 
     var body: some View {
-        Section {
-            if model.profileGroups.isEmpty {
-                ForEach(model.profiles) { profile in
-                    profileRow(profile, groupID: nil, indented: false)
-                }
-                if model.profiles.isEmpty {
-                    Text("还没有环境").foregroundStyle(.tertiary)
-                }
-            } else {
-                ForEach(model.profileGroups) { group in
-                    let members = model.profiles(inGroup: group.id)
-                    let collapsed = model.isGroupCollapsed(group.id.uuidString)
-                    ProfileGroupHeaderRow(
-                        title: group.name,
-                        color: group.color,
-                        count: members.count,
-                        isCollapsed: collapsed,
-                        onToggle: { model.toggleGroupCollapsed(group.id.uuidString) },
-                        onDropProfile: { draggedID in
-                            model.moveProfile(draggedID, toGroup: group.id)
-                        },
-                        onDropGroup: { draggedGroupID in
-                            model.moveGroup(draggedGroupID, relativeTo: group.id)
-                        }
-                    )
-                    .draggable(SidebarDragPayload.encodeGroup(group.id))
-                    .contextMenu { groupMenu(group) }
+        let header = ProfileGroupHeaderRow(
+            title: title,
+            color: group?.color,
+            count: count,
+            isCollapsed: isCollapsed,
+            isDrawerCard: isDrawerCard,
+            onToggle: onToggle,
+            onAddProfile: onAddProfile,
+            onDropProfile: onDropProfile,
+            onDropGroup: onDropGroup,
+            menuContent: menuContent
+        )
 
-                    if !collapsed {
-                        if members.isEmpty {
-                            EmptyGroupDropRow { draggedID in
-                                model.moveProfile(draggedID, toGroup: group.id)
-                            }
-                        } else {
-                            ForEach(members) { profile in
-                                profileRow(profile, groupID: group.id, indented: true)
-                            }
-                        }
-                    }
-                }
+        if isDrawerCard {
+            VStack(alignment: .leading, spacing: 4) {
+                configuredHeader(header)
+                    .padding(.top, 4)
+                    .padding(.bottom, isCollapsed ? 4 : 0)
 
-                let ungrouped = model.profiles(inGroup: nil)
-                if !ungrouped.isEmpty {
-                    let collapsed = model.isGroupCollapsed(ManagerModel.ungroupedCollapseKey)
-                    ProfileGroupHeaderRow(
-                        title: L10n.text("未分组"),
-                        color: nil,
-                        count: ungrouped.count,
-                        isCollapsed: collapsed,
-                        onToggle: { model.toggleGroupCollapsed(ManagerModel.ungroupedCollapseKey) },
-                        onDropProfile: { draggedID in
-                            model.moveProfile(draggedID, toGroup: nil)
-                        },
-                        onDropGroup: nil
-                    )
-                    if !collapsed {
-                        ForEach(ungrouped) { profile in
-                            profileRow(profile, groupID: nil, indented: true)
-                        }
+                if !isCollapsed {
+                    VStack(spacing: 2) {
+                        rowsContent()
                     }
+                    .padding(.horizontal, 4)
+                    .padding(.bottom, 5)
                 }
             }
-        } header: {
-            HStack {
-                Text("环境")
-                Spacer()
-                Button {
-                    model.sheet = .newGroup(assigningProfileID: nil)
-                } label: {
-                    Label("分组", systemImage: "plus")
-                        .labelStyle(CompactLabelStyle())
-                        .font(.caption)
+            .background(RoundedRectangle(cornerRadius: 10).fill(palette.drawerBackground))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(isCardDropTargeted ? palette.accentColor : palette.borderColor, lineWidth: isCardDropTargeted ? 1.5 : 1)
+            )
+            .dropDestination(for: String.self) { items, _ in
+                SidebarDragPayload.handleGroupDrop(
+                    items: items,
+                    onDropProfile: onDropProfile,
+                    onDropGroup: onDropGroup
+                )
+            } isTargeted: { targeted in
+                isCardDropTargeted = targeted
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 2) {
+                configuredHeader(header)
+                if !isCollapsed {
+                    rowsContent()
                 }
-                .buttonStyle(.borderless)
-                .help("新建环境分组")
+            }
+            .padding(.bottom, bottomSpacing)
+        }
+    }
+
+    @ViewBuilder
+    private func configuredHeader<H: View>(_ header: H) -> some View {
+        if let group {
+            header
+                .draggable(SidebarDragPayload.encodeGroup(group.id))
+                .contextMenu { menuContent() }
+        } else {
+            header
+        }
+    }
+}
+
+/// 侧边栏「环境」分区：与 `ManagerModel.visibleProfiles` 共用筛选逻辑，支持 4 种独立侧边栏风格。
+struct SidebarProfilesSection: View {
+    @ObservedObject var model: ManagerModel
+    let searchText: String
+    var groupFilter: SidebarGroupFilter = .all
+
+    @Environment(\.managerSidebarStyle) private var sidebarStyle
+    @Environment(\.managerAppearancePalette) private var palette
+
+    private var isSearching: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: sidebarStyle == .drawer ? 8 : 2) {
+            if model.profiles.isEmpty {
+                Text("还没有环境")
+                    .font(.caption)
+                    .foregroundStyle(palette.tertiaryText)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 24)
+            } else if model.profileGroups.isEmpty || sidebarStyle == .pills {
+                flatOrPillsContent
+            } else {
+                groupedContent
             }
         }
     }
 
     @ViewBuilder
-    private func profileRow(_ profile: Profile, groupID: UUID?, indented: Bool) -> some View {
+    private var flatOrPillsContent: some View {
+        if sidebarStyle == .pills, case .group(let id) = groupFilter, let group = model.profileGroup(id) {
+            HStack(spacing: 6) {
+                if let color = group.color {
+                    Circle().fill(DisplayText.groupColor(color)).frame(width: 7, height: 7)
+                }
+                Text(group.name)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.secondaryText)
+                    .lineLimit(1)
+                Spacer()
+                Menu {
+                    groupMenu(group)
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.secondaryText)
+                        .frame(width: 22, height: 20)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("分组操作")
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(RoundedRectangle(cornerRadius: 7).fill(palette.drawerBackground))
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(palette.borderColor, lineWidth: 1))
+            .padding(.bottom, 4)
+        }
+
+        let matched = model.visibleProfiles(matching: searchText, sidebarStyle: sidebarStyle, groupFilter: groupFilter)
+        if matched.isEmpty {
+            if !isSearching, sidebarStyle == .pills, case .group(let id) = groupFilter {
+                EmptyGroupDropRow { draggedID in
+                    model.moveProfile(draggedID, toGroup: id)
+                }
+            } else {
+                emptySearchPlaceholder
+            }
+        } else {
+            ForEach(matched) { profile in
+                let targetGroupID: UUID? = {
+                    if case .group(let id) = groupFilter, sidebarStyle == .pills { return id }
+                    return model.effectiveGroupID(for: profile)
+                }()
+                profileRow(profile, groupID: targetGroupID)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var groupedContent: some View {
+        let anyMatched = model.profiles.contains { model.matchesSearch($0, query: searchText) }
+        if isSearching && !anyMatched {
+            emptySearchPlaceholder
+        } else {
+            let isDrawer = sidebarStyle == .drawer
+            let sectionGap: CGFloat = sidebarStyle == .compact ? 4 : 8
+
+            ForEach(model.profileGroups) { group in
+                let visibleMembers = model.profiles(inGroup: group.id).filter { model.matchesSearch($0, query: searchText) }
+                if !isSearching || !visibleMembers.isEmpty {
+                    let collapsed = !isSearching && model.isGroupCollapsed(group.id.uuidString)
+                    SidebarGroupSection(
+                        group: group,
+                        title: group.name,
+                        count: visibleMembers.count,
+                        isCollapsed: collapsed,
+                        isDrawerCard: isDrawer,
+                        bottomSpacing: sectionGap,
+                        onToggle: { model.toggleGroupCollapsed(group.id.uuidString) },
+                        onAddProfile: { model.sheet = .newProfile(groupID: group.id) },
+                        onDropProfile: { model.moveProfile($0, toGroup: group.id) },
+                        onDropGroup: { model.moveGroup($0, relativeTo: group.id) },
+                        menuContent: { groupMenu(group) }
+                    ) {
+                        if visibleMembers.isEmpty {
+                            EmptyGroupDropRow { model.moveProfile($0, toGroup: group.id) }
+                        } else {
+                            ForEach(visibleMembers) { profile in
+                                profileRow(profile, groupID: group.id)
+                            }
+                        }
+                    }
+                }
+            }
+
+            let ungrouped = model.profiles(inGroup: nil).filter { model.matchesSearch($0, query: searchText) }
+            if !ungrouped.isEmpty {
+                let collapsed = !isSearching && model.isGroupCollapsed(ManagerModel.ungroupedCollapseKey)
+                SidebarGroupSection(
+                    group: nil,
+                    title: L10n.text("未分组"),
+                    count: ungrouped.count,
+                    isCollapsed: collapsed,
+                    isDrawerCard: isDrawer,
+                    bottomSpacing: sectionGap,
+                    onToggle: { model.toggleGroupCollapsed(ManagerModel.ungroupedCollapseKey) },
+                    onAddProfile: nil,
+                    onDropProfile: { model.moveProfile($0, toGroup: nil) },
+                    onDropGroup: nil,
+                    menuContent: { EmptyView() }
+                ) {
+                    ForEach(ungrouped) { profile in
+                        profileRow(profile, groupID: nil)
+                    }
+                }
+            }
+        }
+    }
+
+    private var emptySearchPlaceholder: some View {
+        VStack(spacing: 4) {
+            Text("没有匹配的环境")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(palette.secondaryText)
+            Text("试试搜索其他名称、代理或时区")
+                .font(.caption2)
+                .foregroundStyle(palette.tertiaryText)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 28)
+    }
+
+    @ViewBuilder
+    private func profileRow(_ profile: Profile, groupID: UUID?) -> some View {
         DraggableProfileRow(
             profile: profile,
             proxy: model.proxyBinding(for: profile),
             state: model.runState(profile.id),
-            indented: indented,
+            isSelected: model.selection == .profile(profile.id),
+            onSelect: { model.selection = .profile(profile.id) },
             onDropProfile: { draggedID in
                 model.moveProfile(draggedID, toGroup: groupID, relativeTo: profile.id)
             }
         )
-        .tag(ManagerModel.Selection.profile(profile.id))
         .contextMenu { profileMenu(profile) }
     }
 
@@ -340,122 +618,5 @@ struct SidebarProfilesSection: View {
             .disabled(profile.mode == .ephemeral || state != .stopped)
         Button("删除环境…", role: .destructive) { model.confirmation = .deleteProfile(profile) }
             .disabled(state != .stopped)
-    }
-}
-
-/// 详情页顶部展示的所属分组小徽章。
-struct ProfileGroupBadge: View {
-    let group: ProfileGroup
-
-    var body: some View {
-        HStack(spacing: 5) {
-            if let color = group.color {
-                Circle()
-                    .fill(DisplayText.groupColor(color))
-                    .frame(width: 7, height: 7)
-            }
-            Text(group.name)
-                .font(.caption.weight(.medium))
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 2)
-        .foregroundStyle(.secondary)
-        .background(Capsule().fill(Color.secondary.opacity(0.12)))
-    }
-}
-
-/// 新建 / 编辑分组弹窗。
-struct ProfileGroupEditorSheet: View {
-    @ObservedObject var model: ManagerModel
-    let original: ProfileGroup?
-    let assigningProfileID: UUID?
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var name: String
-    @State private var selectedColor: ProfileGroupColor
-    @State private var errorText: String?
-
-    init(model: ManagerModel, original: ProfileGroup?, assigningProfileID: UUID? = nil) {
-        self.model = model
-        self.original = original
-        self.assigningProfileID = assigningProfileID
-        _name = State(initialValue: original?.name ?? "")
-        _selectedColor = State(initialValue: original?.color ?? .blue)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(original == nil ? L10n.text("新建分组") : L10n.text("编辑分组"))
-                .font(.title3.bold())
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("分组名称")
-                    .font(.callout.weight(.medium))
-                TextField("例如：主力账号、Muse 账号、测试环境", text: $name)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit(save)
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("分组色标")
-                    .font(.callout.weight(.medium))
-                HStack(spacing: 10) {
-                    ForEach(ProfileGroupColor.allCases, id: \.self) { color in
-                        Button {
-                            selectedColor = color
-                        } label: {
-                            ZStack {
-                                Circle()
-                                    .fill(DisplayText.groupColor(color))
-                                    .frame(width: 22, height: 22)
-                                if selectedColor == color {
-                                    Circle()
-                                        .stroke(Color.primary, lineWidth: 2)
-                                        .frame(width: 28, height: 28)
-                                }
-                            }
-                            .frame(width: 28, height: 28)
-                        }
-                        .buttonStyle(.plain)
-                        .help(DisplayText.groupColorName(color))
-                    }
-                }
-            }
-
-            if let errorText {
-                Text(errorText)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-            }
-
-            HStack {
-                Spacer()
-                Button("取消") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button(original == nil ? L10n.text("创建") : L10n.text("保存")) { save() }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-        .padding(20)
-        .frame(width: 380)
-    }
-
-    private func save() {
-        errorText = nil
-        do {
-            if var updated = original {
-                updated.name = name
-                updated.color = selectedColor
-                try model.updateGroup(updated)
-            } else {
-                try model.createGroup(name: name, color: selectedColor, assigningProfileID: assigningProfileID)
-            }
-            dismiss()
-        } catch {
-            errorText = DisplayText.describe(error)
-        }
     }
 }

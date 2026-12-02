@@ -101,10 +101,11 @@ public enum UpdateCheckError: Error, Equatable, LocalizedError {
 /// 检查 GitHub 上的最新 Release。管理器启动时静默查一次、用户点「检查更新…」时再查一次，不轮询、不带任何环境数据。
 /// 浏览器（Runner）进程不要调用 `checkLatest`：它的直连请求不走环境的代理，会泄露真实 IP。
 public enum UpdateChecker {
-    public static let repositoryURL = URL(string: "https://github.com/Cd1s/safarier")!
-    public static let releasesURL = URL(string: "https://github.com/Cd1s/safarier/releases/latest")!
-    public static let issuesURL = URL(string: "https://github.com/Cd1s/safarier/issues")!
-    public static let latestReleaseAPIURL = URL(string: "https://api.github.com/repos/Cd1s/safarier/releases/latest")!
+    public static let repositorySlug = "panda-z519/safarier"
+    public static let repositoryURL = URL(string: "https://github.com/\(repositorySlug)")!
+    public static let releasesURL = URL(string: "https://github.com/\(repositorySlug)/releases/latest")!
+    public static let issuesURL = URL(string: "https://github.com/\(repositorySlug)/issues")!
+    public static let latestReleaseAPIURL = URL(string: "https://api.github.com/repos/\(repositorySlug)/releases/latest")!
 
     private struct Payload: Decodable {
         let tag_name: String
@@ -170,11 +171,13 @@ public enum UpdateChecker {
         return try await session.data(for: request)
     }
 
+    private static let repositoryPathPrefix = "/\(repositorySlug.lowercased())/"
+
     private static func isReleaseDownloadURL(_ url: URL) -> Bool {
-        url.scheme == "https" && url.host?.lowercased() == "github.com" && url.path.lowercased().hasPrefix("/cd1s/safarier/releases/download/") && !url.path.contains("..")
+        url.scheme == "https" && url.host?.lowercased() == "github.com" && url.path.lowercased().hasPrefix("\(repositoryPathPrefix)releases/download/") && !url.path.contains("..")
     }
 
     private static func isRepositoryURL(_ url: URL) -> Bool {
-        url.scheme == "https" && url.host?.lowercased() == "github.com" && url.path.lowercased().hasPrefix("/cd1s/safarier/")
+        url.scheme == "https" && url.host?.lowercased() == "github.com" && url.path.lowercased().hasPrefix(repositoryPathPrefix)
     }
 }

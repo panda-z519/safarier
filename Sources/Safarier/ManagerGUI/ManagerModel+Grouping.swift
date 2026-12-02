@@ -1,6 +1,13 @@
 import Foundation
 import SafarierCore
 
+/// 「分组胶囊」风格下的过滤目标。
+enum SidebarGroupFilter: Hashable, Sendable {
+    case all
+    case group(UUID)
+    case ungrouped
+}
+
 extension ManagerModel {
     /// 未分组折叠键标识。
     static let ungroupedCollapseKey = "__ungrouped__"
@@ -180,6 +187,77 @@ extension ManagerModel {
             reload()
         } catch {
             report(L10n.text("调整分组顺序失败"), error)
+        }
+    }
+
+    /// 侧边栏搜索匹配：按环境名、代理/节点名或时区不区分大小写过滤。
+    func matchesSearch(_ profile: Profile, query: String) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return true }
+        let proxyName = DisplayText.proxyName(proxyBinding(for: profile)).lowercased()
+        let timeZone = DisplayText.shortTimeZone(of: profile).lowercased()
+        return profile.name.lowercased().contains(trimmed)
+            || proxyName.contains(trimmed)
+            || timeZone.contains(trimmed)
+    }
+
+    /// 侧边栏当前可见环境的单一数据源（同时供列表渲染与键盘 ↑/↓ 导航复用，确保所见即所选）。
+    func visibleProfiles(
+        matching query: String = "",
+        sidebarStyle: ManagerSidebarStyle = .upstream,
+        groupFilter: SidebarGroupFilter = .all
+    ) -> [Profile] {
+        let isSearching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if profileGroups.isEmpty {
+            return profiles.filter { matchesSearch($0, query: query) }
+        }
+        if sidebarStyle == .pills {
+            let candidates: [Profile]
+            switch groupFilter {
+            case .all:
+                candidates = profiles
+            case .group(let id):
+                candidates = profiles(inGroup: id)
+            case .ungrouped:
+                candidates = profiles(inGroup: nil)
+            }
+            return candidates.filter { matchesSearch($0, query: query) }
+        }
+        var ordered: [Profile] = []
+        for group in profileGroups {
+            if !isSearching && isGroupCollapsed(group.id.uuidString) { continue }
+            ordered.append(contentsOf: profiles(inGroup: group.id).filter { matchesSearch($0, query: query) })
+        }
+        if isSearching || !isGroupCollapsed(Self.ungroupedCollapseKey) {
+            ordered.append(contentsOf: profiles(inGroup: nil).filter { matchesSearch($0, query: query) })
+        }
+        return ordered
+    }
+
+    /// 按侧边栏当前渲染顺序（含胶囊筛选、分组折叠与搜索状态）返回所有可见环境 ID，供键盘上下导航使用。
+    func visibleProfileIDs(
+        matching query: String = "",
+        sidebarStyle: ManagerSidebarStyle = .upstream,
+        groupFilter: SidebarGroupFilter = .all
+    ) -> [UUID] {
+        visibleProfiles(matching: query, sidebarStyle: sidebarStyle, groupFilter: groupFilter).map(\.id)
+    }
+
+    /// 响应侧边栏键盘 ↑（-1）/ ↓（1）方向键切换选中环境。
+    func stepSelectProfile(
+        direction: Int,
+        matching query: String = "",
+        sidebarStyle: ManagerSidebarStyle = .upstream,
+        groupFilter: SidebarGroupFilter = .all
+    ) {
+        guard direction == -1 || direction == 1 else { return }
+        let visible = visibleProfileIDs(matching: query, sidebarStyle: sidebarStyle, groupFilter: groupFilter)
+        guard !visible.isEmpty else { return }
+        if case .profile(let currentID) = selection, let index = visible.firstIndex(of: currentID) {
+            let target = max(0, min(visible.count - 1, index + direction))
+            selection = .profile(visible[target])
+        } else {
+            selection = .profile(direction > 0 ? visible[0] : visible[visible.count - 1])
         }
     }
 

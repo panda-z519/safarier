@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.."
 ROOT="$PWD"
 CASK="$ROOT/Casks/safarier.rb"
 # 下载地址固定为实际发布仓库，不提供覆盖开关，避免校验值和 URL 对不上。
-CASK_REPO="Cd1s/safarier"
+CASK_REPO="panda-z519/safarier"
 TAG="${1:-}"
 
 [ -f "$CASK" ] || { echo "找不到 Cask：$CASK" >&2; exit 1; }
@@ -83,6 +83,6 @@ echo "  version  $VERSION"
 echo "  arm64    $ARM_SHA"
 echo "  x86_64   $INTEL_SHA"
 echo
-echo "接着：提交到仓库（上游 PR 会带上它），然后线上验证安装："
-echo "  brew tap cd1s/safarier https://github.com/Cd1s/safarier"
-echo "  brew install --cask cd1s/safarier/safarier"
+echo "接着：提交到仓库，然后线上验证安装："
+echo "  brew tap panda-z519/safarier https://github.com/panda-z519/safarier"
+echo "  brew install --cask panda-z519/safarier/safarier"

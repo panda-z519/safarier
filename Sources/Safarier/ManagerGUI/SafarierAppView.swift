@@ -1,23 +1,36 @@
 import SwiftUI
 import SafarierCore
 
-/// 管理窗口：左边环境、代理和订阅列表，右边详情。
+/// 管理窗口：左边纯环境与分组列表（支持风格与配色独立切换），右边保持上游原生主内容区或独立代理订阅工作台。
 struct SafarierAppView: View {
     @ObservedObject var model: ManagerModel
+    @AppStorage(ManagerSidebarStyle.defaultsKey) private var sidebarStyleRawValue = ManagerSidebarStyle.defaultStyle.rawValue
+    @AppStorage(ManagerColorTheme.defaultsKey) private var colorThemeRawValue = ManagerColorTheme.defaultTheme.rawValue
+
+    private var currentSidebarStyle: ManagerSidebarStyle {
+        ManagerSidebarStyle.resolve(sidebarStyleRawValue)
+    }
+
+    private var currentColorTheme: ManagerColorTheme {
+        ManagerColorTheme.resolve(colorThemeRawValue)
+    }
 
     var body: some View {
-        NavigationSplitView {
-            ManagerSidebar(model: model)
-                .navigationSplitViewColumnWidth(min: 240, ideal: 270, max: 360)
-        } detail: {
-            VStack(spacing: 0) {
-                if let release = model.availableUpdate, !model.isUpdateBannerDismissed {
-                    UpdateBannerView(model: model, release: release)
-                    Divider()
+        ManagerAppearanceProvider(sidebarStyle: currentSidebarStyle, colorTheme: currentColorTheme) {
+            NavigationSplitView {
+                ManagerSidebar(model: model)
+                    .navigationSplitViewColumnWidth(min: 240, ideal: 270, max: 360)
+            } detail: {
+                VStack(spacing: 0) {
+                    if let release = model.availableUpdate, !model.isUpdateBannerDismissed {
+                        UpdateBannerView(model: model, release: release)
+                        Divider()
+                    }
+                    detail
                 }
-                detail
             }
         }
+        .tint(currentColorTheme.accentColor)
         .sheet(item: $model.showingUpdateNotes) { release in
             UpdateNotesSheet(model: model, release: release)
         }
@@ -47,16 +60,16 @@ struct SafarierAppView: View {
         )
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
+                AppearancePickerToolbarButton(
+                    styleRawValue: $sidebarStyleRawValue,
+                    themeRawValue: $colorThemeRawValue
+                )
+            }
+            ToolbarItem(placement: .primaryAction) {
                 Button { ManagerGUI.showAgentSetup() } label: {
                     Label("AI Agent 接入", systemImage: "sparkles")
                 }
                 .help("同步 Skill 并查看 AI Agent 接入指南")
-            }
-            ToolbarItem(placement: .primaryAction) {
-                Button { AboutAndUpdateController.openGitHub() } label: {
-                    Label("查看 GitHub 项目", systemImage: "chevron.left.forwardslash.chevron.right")
-                }
-                .help("打开 Safarier 的 GitHub 项目页")
             }
             ToolbarItem(placement: .primaryAction) {
                 Button { AboutAndUpdateController.checkForUpdates() } label: {
@@ -84,21 +97,11 @@ struct SafarierAppView: View {
     @ViewBuilder
     private var detail: some View {
         switch model.selection {
-        case .proxy(let id):
-            if let proxy = model.proxy(id) {
-                ProxyDetailView(model: model, proxy: proxy)
-            } else {
-                placeholder
-            }
+        case .proxy, .subscription, .networkResources:
+            NetworkResourcesView(model: model)
         case .profile(let id):
             if let profile = model.profile(id) {
                 ProfileDetailView(model: model, profile: profile)
-            } else {
-                placeholder
-            }
-        case .subscription(let id):
-            if let subscription = model.subscription(id) {
-                SubscriptionDetailView(model: model, subscription: subscription)
             } else {
                 placeholder
             }
@@ -256,185 +259,80 @@ struct UpdateNotesSheet: View {
     }
 }
 
-// MARK: - 侧边栏
+// MARK: - 共用小部件
 
-struct ManagerSidebar: View {
-    @ObservedObject var model: ManagerModel
-
-    var body: some View {
-        List(selection: $model.selection) {
-            SidebarProfilesSection(model: model)
-            Section("代理") {
-                ForEach(model.proxies) { proxy in
-                    ProxyRow(proxy: proxy, testState: model.proxyTests[proxy.id])
-                        .tag(ManagerModel.Selection.proxy(proxy.id))
-                        .contextMenu {
-                            Button("编辑代理…") { model.sheet = .editProxy(proxy) }
-                            Button("删除代理…", role: .destructive) { model.confirmation = .deleteProxy(proxy) }
-                                .disabled(!model.profiles(using: proxy).isEmpty || !model.proxies(using: proxy).isEmpty)
-                        }
-                }
-                if model.proxies.isEmpty { Text("还没有代理").foregroundStyle(.tertiary) }
-                Button { model.sheet = .newProxy } label: {
-                    Label("添加代理…", systemImage: "plus")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-            Section("订阅") {
-                ForEach(model.subscriptions) { subscription in
-                    SubscriptionRow(subscription: subscription, refreshing: model.refreshing.contains(subscription.id))
-                        .tag(ManagerModel.Selection.subscription(subscription.id))
-                        .contextMenu {
-                            Button("刷新订阅") { model.refresh(subscription) }
-                            Divider()
-                            Button("删除订阅…", role: .destructive) { model.confirmation = .deleteSubscription(subscription) }
-                        }
-                }
-                if model.subscriptions.isEmpty {
-                    Text("还没有订阅").foregroundStyle(.tertiary)
-                }
-            }
-        }
-        .listStyle(.sidebar)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                Divider()
-                HStack(spacing: 12) {
-                    // 英文文案比中文长：缩一点字宽，别在侧边栏底栏折成两行。
-                    Button { model.sheet = .newProfile() } label: {
-                        Label("新建环境", systemImage: "plus")
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                    }
-                    Button { model.sheet = .newSubscription } label: {
-                        Label("添加订阅", systemImage: "plus")
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .buttonStyle(.borderless)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-            }
-        }
-    }
-}
-
-struct ProfileRow: View {
-    let profile: Profile
-    let proxy: ProxyBinding
-    let state: RunState
-
-    var body: some View {
-        HStack(spacing: 10) {
-            ProfileAvatar(profile: profile, size: 30)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(profile.name)
-                        .fontWeight(.medium)
-                        .lineLimit(1)
-                    ModeBadge(mode: profile.mode)
-                    RunStateDot(state: state)
-                }
-                HStack(spacing: 10) {
-                    Label(DisplayText.proxyName(proxy), systemImage: proxySymbol)
-                    Label(DisplayText.shortTimeZone(of: profile), systemImage: "clock")
-                }
-                .labelStyle(CompactLabelStyle())
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            }
-        }
-        .padding(.vertical, 3)
-    }
-
-    private var proxySymbol: String {
-        switch proxy {
-        case .direct: return "arrow.up.right"
-        case .localDirect: return "laptopcomputer"
-        case .proxy, .custom: return "network"
-        case .node: return "antenna.radiowaves.left.and.right"
-        case .missing, .missingNode: return "exclamationmark.triangle"
-        }
-    }
-}
-
-struct SubscriptionRow: View {
-    let subscription: Subscription
-    let refreshing: Bool
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "antenna.radiowaves.left.and.right")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 30, height: 30)
-                .background(RoundedRectangle(cornerRadius: 7).fill(Color.indigo.gradient))
-            VStack(alignment: .leading, spacing: 3) {
-                Text(subscription.name).fontWeight(.medium).lineLimit(1)
-                Text(L10n.text("%lld 个节点", subscription.nodes.count))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 0)
-            if refreshing {
-                ProgressView().controlSize(.small)
-            }
-        }
-        .padding(.vertical, 3)
-    }
-}
-
-// MARK: - 小部件
-
-/// 名字首字母 + 按 id 固定的颜色，方便在多个窗口之间认出同一个环境。
+/// 名字首字母 + 按 id 固定的颜色；默认保持上游渐变方块，侧边栏按当前风格传入对应 `style`。
 struct ProfileAvatar: View {
     let profile: Profile
     let size: CGFloat
+    var style: ManagerAvatarStyle = .gradientSquare
 
-    private static let palette: [Color] = [.blue, .purple, .pink, .orange, .teal, .green, .indigo, .mint, .brown]
+    @Environment(\.managerAppearancePalette) private var palette
+    private static let colorPool: [Color] = [.blue, .purple, .pink, .orange, .teal, .green, .indigo, .mint, .brown]
 
     var body: some View {
-        let color = Self.palette[Int(profile.id.uuid.0) % Self.palette.count]
-        Text(profile.name.first.map { String($0).uppercased() } ?? "?")
-            .font(.system(size: size * 0.48, weight: .semibold, design: .rounded))
-            .foregroundStyle(.white)
-            .frame(width: size, height: size)
-            .background(RoundedRectangle(cornerRadius: size * 0.24).fill(color.gradient))
+        let color = Self.colorPool[Int(profile.id.uuid.0) % Self.colorPool.count]
+        let letter = profile.name.first.map { String($0).uppercased() } ?? "?"
+
+        switch style {
+        case .gradientSquare:
+            Text(letter)
+                .font(.system(size: size * 0.48, weight: .semibold, design: .rounded))
+                .foregroundStyle(.white)
+                .frame(width: size, height: size)
+                .background(RoundedRectangle(cornerRadius: size * 0.24).fill(color.gradient))
+
+        case .solidRounded:
+            Text(letter)
+                .font(.system(size: size * 0.46, weight: .bold, design: .rounded))
+                .foregroundStyle(.white)
+                .frame(width: size, height: size)
+                .background(RoundedRectangle(cornerRadius: size * 0.28).fill(color))
+
+        case .monochromeBadge:
+            Text(letter)
+                .font(.system(size: size * 0.44, weight: .semibold, design: .monospaced))
+                .foregroundStyle(palette.primaryText)
+                .frame(width: size, height: size)
+                .background(RoundedRectangle(cornerRadius: size * 0.24).fill(palette.cardSecondaryBackground))
+                .overlay(
+                    RoundedRectangle(cornerRadius: size * 0.24)
+                        .strokeBorder(palette.strongBorderColor, lineWidth: 1)
+                )
+
+        case .softCircle:
+            Text(letter)
+                .font(.system(size: size * 0.46, weight: .semibold, design: .rounded))
+                .foregroundStyle(color)
+                .frame(width: size, height: size)
+                .background(Circle().fill(color.opacity(0.14)))
+                .overlay(Circle().strokeBorder(color.opacity(0.32), lineWidth: 1))
+        }
     }
 }
 
 struct ModeBadge: View {
     let mode: ProfileMode
     var large = false
+    var isSelected = false
+
+    @Environment(\.managerAppearancePalette) private var palette
 
     var body: some View {
-        let color: Color = mode == .persistent ? .blue : .orange
+        let fg: Color = isSelected
+            ? palette.selectedPillText
+            : (mode == .persistent ? palette.persistentPillText : palette.ephemeralPillText)
+        let bg: Color = isSelected
+            ? palette.selectedPillBackground
+            : (mode == .persistent ? palette.persistentPillBackground : palette.ephemeralPillBackground)
+
         Text(DisplayText.mode(mode))
-            .font(large ? .callout.weight(.semibold) : .caption2.weight(.semibold))
-            .padding(.horizontal, large ? 8 : 5)
-            .padding(.vertical, large ? 2 : 1)
-            .foregroundStyle(color)
-            .background(Capsule().fill(color.opacity(0.15)))
-    }
-}
-
-struct RunStateDot: View {
-    let state: RunState
-
-    var body: some View {
-        switch state {
-        case .stopped:
-            EmptyView()
-        case .starting:
-            Circle().fill(.orange).frame(width: 7, height: 7).help("正在启动")
-        case .running:
-            Circle().fill(.green).frame(width: 7, height: 7).help("运行中")
-        }
+            .font(large ? .callout.weight(.semibold) : .system(size: 10, weight: .semibold))
+            .padding(.horizontal, large ? 8 : 6)
+            .padding(.vertical, large ? 2 : 1.5)
+            .foregroundStyle(fg)
+            .background(Capsule().fill(bg))
+            .overlay(Capsule().strokeBorder(isSelected ? palette.selectedPillBorder : .clear, lineWidth: 0.75))
     }
 }
 

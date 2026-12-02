@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   update-cask:
-    if: github.repository == 'Cd1s/safarier'
+    if: github.repository == 'panda-z519/safarier'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

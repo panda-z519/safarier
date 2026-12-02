@@ -44,6 +44,7 @@ final class ManagerModel: ObservableObject {
         case profile(UUID)
         case subscription(UUID)
         case proxy(UUID)
+        case networkResources
     }
 
     enum Sheet: Identifiable {
@@ -102,7 +103,14 @@ final class ManagerModel: ObservableObject {
     @Published private(set) var refreshing: Set<UUID> = []
     /// 正在清理网站数据的 profile。
     @Published private(set) var purging: Set<UUID> = []
-    @Published var selection: Selection?
+    @Published var selection: Selection? {
+        didSet {
+            if case .profile(let id) = selection {
+                lastSelectedProfileID = id
+            }
+        }
+    }
+    private(set) var lastSelectedProfileID: UUID?
     @Published var sheet: Sheet?
     @Published var confirmation: Confirmation?
     @Published var message: Message?
@@ -554,6 +562,41 @@ final class ManagerModel: ObservableObject {
     var selectedProfile: Profile? {
         guard case .profile(let id) = selection else { return nil }
         return profile(id)
+    }
+
+    var isViewingNetworkResources: Bool {
+        switch selection {
+        case .networkResources, .proxy, .subscription:
+            return true
+        case .profile, nil:
+            return false
+        }
+    }
+
+    /// 打开独立的「代理与订阅」工作台，优先聚焦当前已有的代理或订阅。
+    func openNetworkResources() {
+        if let firstProxy = proxies.first {
+            selection = .proxy(firstProxy.id)
+        } else if let firstSubscription = subscriptions.first {
+            selection = .subscription(firstSubscription.id)
+        } else {
+            selection = .networkResources
+        }
+    }
+
+    /// 在环境详情与「代理与订阅」工作台之间切换，返回时尽量恢复上次选中的环境。
+    func toggleNetworkResources() {
+        if isViewingNetworkResources {
+            if let lastID = lastSelectedProfileID, profile(lastID) != nil {
+                selection = .profile(lastID)
+            } else if let first = profiles.first {
+                selection = .profile(first.id)
+            } else {
+                selection = nil
+            }
+        } else {
+            openNetworkResources()
+        }
     }
 
     func runState(_ id: UUID) -> RunState {

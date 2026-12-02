@@ -383,19 +383,3 @@ struct ProxyDetailView: View {
         .navigationTitle(proxy.name)
     }
 }
-
-struct ProxyRow: View {
-    let proxy: ProxySettings
-    var testState: ManagerModel.ProxyTestState? = nil
-    var body: some View {
-        Label {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(proxy.name).fontWeight(.medium)
-                Text(verbatim: "\(DisplayText.proxyKind(proxy.kind)) · \(proxy.host):\(proxy.port)")
-                    .font(.caption).foregroundStyle(.secondary)
-                if proxy.upstream != nil { Text("已配置前置连接").font(.caption).foregroundStyle(.secondary) }
-                if testState != nil { ProxyLatencyView(state: testState).font(.caption) }
-            }.lineLimit(1)
-        } icon: { Image(systemName: "network").foregroundStyle(.blue) }
-    }
-}
