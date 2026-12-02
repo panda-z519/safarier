@@ -4,7 +4,7 @@
   <p><strong>专为 macOS 打造的原生 Safari 多环境指纹浏览器</strong></p>
   <p>基于 Apple 真 Safari 内核与 Safari 无痕隐私护盾构建 — 支持多账号独立沙盒、34 款真实 Mac 机型模拟、语言时区自动跟随代理、内置全协议订阅引擎。</p>
   <p>
-    <a href="https://github.com/Cd1s/safarier/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.9-0A84FF?style=flat-square" alt="Release v1.5.9" /></a>
+    <a href="https://github.com/panda-z519/safarier/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.10-0A84FF?style=flat-square" alt="Release v1.5.10" /></a>
     <img src="https://img.shields.io/badge/macOS-14.0%2B-1d1d1f?style=flat-square&logo=apple" alt="macOS 14.0+" />
     <img src="https://img.shields.io/badge/Apple%20Silicon%20%26%20Intel-Universal-34C759?style=flat-square" alt="Universal" />
     <img src="https://img.shields.io/badge/Engine-Native%20Safari-007AFF?style=flat-square&logo=safari" alt="Native Safari" />
@@ -32,6 +32,7 @@
 | **浏览器 `⌘D` 原生弹窗添加启动页签** | 在浏览器窗口按 `⌘D`（或「文件 → 添加到启动页签…」）呼出原生 Safari 风格下拉确认表单，支持编辑/一键去掉参数/仅保留域名、选择追加到末尾或设为首页（同步 `⇧⌘H`）、识别重复与暂停项、跨进程锁内原子写入并实时同步管理器，底部支持一键撤销。 | 已提交 PR：[Cd1s/safarier#46](https://github.com/Cd1s/safarier/pull/46)（审查与实测通过，待合并） |
 | **直连模式强制使用本机网络** | 直连出站新增「强制使用本机网络」开关与 CLI `--bypass-system-proxy` / `--no-bypass-system-proxy`，通过环境专属本地 `sing-box` 自动绑定活跃物理网卡与本地真实 DNS，跳过 macOS 系统代理与 Clash / VPN 虚拟网卡（TUN），不影响其他软件与其他环境；无可用物理网卡时 Fail-Closed 阻断不回退。 | 已提交 PR：[Cd1s/safarier#48](https://github.com/Cd1s/safarier/pull/48)（审查与实测通过，待合并） |
 | **侧边栏环境拖拽排序与分组管理** | 支持通过鼠标拖拽或右键菜单调整环境与分组顺序，支持新建/编辑/折叠/解散带色标的环境分组（持久化至 `profile-groups.json`，解散分组安全保留环境），详情页支持无冲突即时切换分组，CLI `profile list` 同步展示分组列。 | 本 Fork 新增功能（已测试，暂未提 PR） |
+| **侧边栏风格与配色独立切换、独立代理工作台与自有更新源** | 顶栏调色盘支持将 4 种侧边栏风格（经典原生 / 分组胶囊 / 抽屉卡片 / 紧凑极客）与 4 种配色主题（跟随系统 / 苹果蓝 / 极客暗黑 / 暖纸工坊）自由组合，右侧主表单保持原样；新增侧边栏实时搜索与键盘导航、底栏平齐单排操作条及独立「代理与订阅」工作台，并将应用内自动更新与 Homebrew Cask 切换至本仓库（`panda-z519/safarier`）。 | 本 Fork 新增功能（已测试） |
 | **GitHub Actions 自动打包发布** | 推送 `vX.Y.Z` 标签或手动触发工作流自动构建并发布 Apple Silicon / Intel / Universal 安装包与 SHA-256 校验文件，支持手动切换云端构建机。 | 未提交 PR（仅用于本 Fork 发版） |
 
 ---
@@ -59,21 +60,21 @@
 本仓库自身就是 Homebrew tap——用显式 URL tap 后即可安装：
 
 ```sh
-brew tap cd1s/safarier https://github.com/Cd1s/safarier
-brew install --cask cd1s/safarier/safarier
+brew tap panda-z519/safarier https://github.com/panda-z519/safarier
+brew install --cask panda-z519/safarier/safarier
 ```
 
 Cask 会自动选择 Apple Silicon 或 Intel 版本，后续用 `brew upgrade --cask safarier` 升级；应用自带的 **关于 → 检查更新…** 也能收到新版本。
 
 ### 下载安装包
 
-前往 [Releases 页面](https://github.com/Cd1s/safarier/releases/latest) 下载适合你 Mac 的版本（支持 **macOS 14 Sonoma**、**macOS 15 Sequoia** 及以上系统）：
+前往 [Releases 页面](https://github.com/panda-z519/safarier/releases/latest) 下载适合你 Mac 的版本（支持 **macOS 14 Sonoma**、**macOS 15 Sequoia** 及以上系统）：
 
 | 版本 | 适用电脑 | 下载安装包 |
 |---|---|---|
-| **Apple Silicon 版** | 搭载 **Apple Silicon** 芯片的 Mac | [**`Safarier-v1.5.9-macOS-arm64.zip`**](https://github.com/Cd1s/safarier/releases/latest) |
-| **Intel 版** | 搭载 **Intel** 处理器的 Mac | [**`Safarier-v1.5.9-macOS-x86_64.zip`**](https://github.com/Cd1s/safarier/releases/latest) |
-| **Universal 通用版** | 双架构合一（Apple Silicon 与 Intel 通用） | [**`Safarier-v1.5.9-macOS-universal.zip`**](https://github.com/Cd1s/safarier/releases/latest) |
+| **Apple Silicon 版** | 搭载 **Apple Silicon** 芯片的 Mac | [**`Safarier-v1.5.10-macOS-arm64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Intel 版** | 搭载 **Intel** 处理器的 Mac | [**`Safarier-v1.5.10-macOS-x86_64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Universal 通用版** | 双架构合一（Apple Silicon 与 Intel 通用） | [**`Safarier-v1.5.10-macOS-universal.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
 
 1. 解压下载的压缩包，将 **`Safarier.app`** 拖入「**应用程序**」（`/Applications`）文件夹。
 2. 首次打开如果系统弹出安全提示，在「终端」粘贴运行这一行命令即可正常打开：
@@ -90,6 +91,7 @@ Cask 会自动选择 Apple Silicon 或 Intel 版本，后续用 `brew upgrade --
 | 核心能力 | 实际效果与优势 |
 |---|---|
 | **多环境隔离与一键复制** | 支持 **持久环境**（长期保持账号登录态）与 **临时无痕环境**（关窗即焚）。支持右键或按 **`⌘D`** 一键复制环境配置，秒开新沙盒。 |
+| **环境拖拽排序与分组管理** | 侧边栏支持直接拖动调整环境与分组顺序，支持新建、编辑、折叠与解散带色标的环境分组（解散时组内环境安全保留至「未分组」），并支持跨分组拖拽、右键快速移动与详情页无冲突即时换组；CLI `profile list` 同步展示分组列。 |
 | **启动页签列表** | 每个环境可配置多个网址、调整顺序，并逐项暂停自动打开；启动时在同一窗口按顺序打开已启用项，并将首个启用项作为主页。详见[启动页签说明](docs/startup-tabs.md)。 |
 | **34 款真实 Mac 机型模拟** | 内置 **MacBook Pro 16" & 14"**（Apple Silicon XDR）、**MacBook Air 15" & 13"**、**iMac 24" 4.5K**、**Mac Studio（搭配 5K Studio Display）**、**Mac mini（4K Retina）**、**Mac Pro（搭配 6K Pro Display XDR）** 真实预设，自动对齐视口比例、Retina 像素比、P3 广色域与 HDR 屏幕特性。 |
 | **语言与时区自动跟随代理** | 开启「**跟随代理**」后，启动时自动识别出口地区与时区；语言默认按生效时区匹配（如美国时区使用 en-US）。仅手动配置时区也会同步语言，自定义语言优先。 |

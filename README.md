@@ -4,7 +4,7 @@
   <p><strong>The Native Safari Multi-Environment Browser for macOS</strong></p>
   <p>Run dozens of isolated accounts side-by-side — powered by Apple's real Safari engine, Safari Private Browsing protection, 34 authentic Mac hardware presets, and built-in global proxy routing.</p>
   <p>
-    <a href="https://github.com/Cd1s/safarier/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.9-0A84FF?style=flat-square" alt="Release v1.5.9" /></a>
+    <a href="https://github.com/panda-z519/safarier/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.10-0A84FF?style=flat-square" alt="Release v1.5.10" /></a>
     <img src="https://img.shields.io/badge/macOS-14.0%2B-1d1d1f?style=flat-square&logo=apple" alt="macOS 14.0+" />
     <img src="https://img.shields.io/badge/Apple%20Silicon%20%26%20Intel-Universal-34C759?style=flat-square" alt="Universal" />
     <img src="https://img.shields.io/badge/Engine-Native%20Safari-007AFF?style=flat-square&logo=safari" alt="Native Safari" />
@@ -32,6 +32,7 @@ This fork tracks upstream [Cd1s/safarier](https://github.com/Cd1s/safarier) (syn
 | **Browser `⌘D` Add to Startup Tabs** | Press `⌘D` in any browser window to open a native Safari-style confirmation sheet to edit/trim the URL, choose append or position 1 (Home / `⇧⌘H`), detect duplicates or re-enable paused entries, sync live to the Environment Manager, and undo from a bottom toast. | PR submitted: [Cd1s/safarier#46](https://github.com/Cd1s/safarier/pull/46) (reviewed & tested, awaiting merge) |
 | **Force Local Network in Direct Mode** | Added a **Force Local Network** toggle under Direct outbound (and CLI `--bypass-system-proxy` / `--no-bypass-system-proxy`) that spawns a per-profile local `sing-box` bound to the active physical interface and local DNS so the window bypasses macOS system proxies and Clash/VPN TUN interfaces without affecting other apps or profiles; fails closed when no physical interface is available. | PR submitted: [Cd1s/safarier#48](https://github.com/Cd1s/safarier/pull/48) (reviewed & tested, awaiting merge) |
 | **Sidebar Profile Reordering & Grouping** | Reorder profiles and groups by drag-and-drop or context menu, organize profiles into collapsible color-tagged groups persisted in `profile-groups.json`, switch groups directly without clobbering unsaved editor drafts, and display group names in CLI `profile list`. | Local fork feature (tested, not yet submitted upstream) |
+| **Decoupled Sidebar Styles, Color Themes & Network Workbench** | Choose 4 sidebar styles (**Classic Native**, **Group Pills**, **Drawer Cards**, **Compact Geek**) independently from 4 color themes (**Follow System**, **Apple Blue**, **Dark Console**, **Warm Paper**) via the toolbar palette popover while keeping the detail form untouched; adds live sidebar search, keyboard navigation, a dedicated Proxies & Subscriptions workbench from the aligned footer bar, and points in-app updates / Homebrew Cask to this fork (`panda-z519/safarier`). | Local fork feature (tested) |
 | **GitHub Actions Tag-Based Release Workflow** | Automatically builds and publishes Apple Silicon, Intel, and Universal packages with SHA-256 checksums on `vX.Y.Z` tag pushes or manual dispatch, with selectable macOS runners. | Not submitted (fork release automation) |
 
 ---
@@ -59,21 +60,21 @@ Most multi-account or "fingerprint" browsers on the market are built on modified
 This repository doubles as a Homebrew tap — tap it by URL and install:
 
 ```sh
-brew tap cd1s/safarier https://github.com/Cd1s/safarier
-brew install --cask cd1s/safarier/safarier
+brew tap panda-z519/safarier https://github.com/panda-z519/safarier
+brew install --cask panda-z519/safarier/safarier
 ```
 
 The cask picks the Apple Silicon or Intel build automatically and can be upgraded with `brew upgrade --cask safarier`. Later releases are also picked up by the app's own **About → Check for Updates…**.
 
 ### Download the zip
 
-Choose the package for your Mac from [GitHub Releases](https://github.com/Cd1s/safarier/releases/latest) (supports **macOS 14 Sonoma**, **macOS 15 Sequoia**, and later):
+Choose the package for your Mac from [GitHub Releases](https://github.com/panda-z519/safarier/releases/latest) (supports **macOS 14 Sonoma**, **macOS 15 Sequoia**, and later):
 
 | Edition | Recommended For | Download Package |
 |---|---|---|
-| **Apple Silicon** | Mac with **Apple Silicon** chip | [**`Safarier-v1.5.9-macOS-arm64.zip`**](https://github.com/Cd1s/safarier/releases/latest) |
-| **Intel** | Intel-based Mac | [**`Safarier-v1.5.9-macOS-x86_64.zip`**](https://github.com/Cd1s/safarier/releases/latest) |
-| **Universal** | Works on both Apple Silicon & Intel Macs | [**`Safarier-v1.5.9-macOS-universal.zip`**](https://github.com/Cd1s/safarier/releases/latest) |
+| **Apple Silicon** | Mac with **Apple Silicon** chip | [**`Safarier-v1.5.10-macOS-arm64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Intel** | Intel-based Mac | [**`Safarier-v1.5.10-macOS-x86_64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Universal** | Works on both Apple Silicon & Intel Macs | [**`Safarier-v1.5.10-macOS-universal.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
 
 1. Unzip the downloaded file and drag **`Safarier.app`** into your **`Applications`** folder.
 2. If macOS prompts that the app cannot be verified on first launch, run this single command in Terminal:
@@ -90,6 +91,7 @@ The app is ad-hoc signed rather than signed with an Apple Developer ID and notar
 | Capability | What It Does for You |
 |---|---|
 | **Independent Account Spaces** | Create unlimited **Persistent** spaces (stay logged in forever) or **Temporary Private** spaces (auto-wiped when closed). Press **`⌘D`** to clone any environment in one click. |
+| **Profile Reordering & Grouping** | Drag and drop or use context menus in the sidebar to reorder profiles and groups; organize profiles into collapsible color-tagged groups (ungrouping safely keeps all profiles in **Ungrouped**), switch groups live in the detail view without disturbing unsaved drafts, and view groups in CLI `profile list`. |
 | **Startup Tab Lists** | Configure multiple URLs per environment, reorder them, and pause individual tabs without deleting them. Enabled tabs open in order in one window with the first tab selected as Home. See [Startup Tabs](docs/startup-tabs.md). |
 | **34 Real Mac Models** | Simulate **MacBook Pro 16" & 14"** (Apple Silicon XDR), **MacBook Air 15" & 13"**, **iMac 24" 4.5K**, **Mac Studio (5K Studio Display)**, **Mac mini (4K Retina)**, and **Mac Pro (6K XDR)** — complete with matching Retina ratio, P3 wide color, and HDR display traits. |
 | **Auto Follow-Proxy Region** | Safarier detects the proxy exit region and time zone at launch. Automatic languages follow the effective time zone (for example, en-US for US time zones), including manually configured time zones. Custom languages take priority. |
