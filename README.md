@@ -4,7 +4,7 @@
   <p><strong>The Native Safari Multi-Environment Browser for macOS</strong></p>
   <p>Run dozens of isolated accounts side-by-side — powered by Apple's real Safari engine, Safari Private Browsing protection, 34 authentic Mac hardware presets, and built-in global proxy routing.</p>
   <p>
-    <a href="https://github.com/panda-z519/safarier/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.10-0A84FF?style=flat-square" alt="Release v1.5.10" /></a>
+    <a href="https://github.com/panda-z519/safarier/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.11-0A84FF?style=flat-square" alt="Release v1.5.11" /></a>
     <img src="https://img.shields.io/badge/macOS-14.0%2B-1d1d1f?style=flat-square&logo=apple" alt="macOS 14.0+" />
     <img src="https://img.shields.io/badge/Apple%20Silicon%20%26%20Intel-Universal-34C759?style=flat-square" alt="Universal" />
     <img src="https://img.shields.io/badge/Engine-Native%20Safari-007AFF?style=flat-square&logo=safari" alt="Native Safari" />
@@ -33,6 +33,7 @@ This fork tracks upstream [Cd1s/safarier](https://github.com/Cd1s/safarier) (syn
 | **Force Local Network in Direct Mode** | Added a **Force Local Network** toggle under Direct outbound (and CLI `--bypass-system-proxy` / `--no-bypass-system-proxy`) that spawns a per-profile local `sing-box` bound to the active physical interface and local DNS so the window bypasses macOS system proxies and Clash/VPN TUN interfaces without affecting other apps or profiles; fails closed when no physical interface is available. | PR submitted: [Cd1s/safarier#48](https://github.com/Cd1s/safarier/pull/48) (reviewed & tested, awaiting merge) |
 | **Sidebar Profile Reordering & Grouping** | Reorder profiles and groups by drag-and-drop or context menu, organize profiles into collapsible color-tagged groups persisted in `profile-groups.json`, switch groups directly without clobbering unsaved editor drafts, and display group names in CLI `profile list`. | Local fork feature (tested, not yet submitted upstream) |
 | **Decoupled Sidebar Styles, Color Themes & Network Workbench** | Choose 4 sidebar styles (**Classic Native**, **Group Pills**, **Drawer Cards**, **Compact Geek**) independently from 4 color themes (**Follow System**, **Apple Blue**, **Dark Console**, **Warm Paper**) via the toolbar palette popover while keeping the detail form untouched; adds live sidebar search, keyboard navigation, a dedicated Proxies & Subscriptions workbench from the aligned footer bar, and points in-app updates / Homebrew Cask to this fork (`panda-z519/safarier`). | Local fork feature (tested) |
+| **Window Undo (`⌘Z`) & Navigation Performance** | Restores closed multi-tab or single-tab standalone windows as independent windows via `⌘Z` / `⇧⌘T` with original tab order, selection, and lazy background tab loading (prioritizing text editing undo in address/find bars and web inputs); reduces main-thread stalls via debounced async history writes, lazy start page construction, differential address bar & `CALayer` progress updates, and cached runtime signature verification. | PR submitted: [Cd1s/safarier#55](https://github.com/Cd1s/safarier/pull/55) (reviewed & tested, awaiting merge) |
 | **GitHub Actions Tag-Based Release Workflow** | Automatically builds and publishes Apple Silicon, Intel, and Universal packages with SHA-256 checksums on `vX.Y.Z` tag pushes or manual dispatch, with selectable macOS runners. | Not submitted (fork release automation) |
 
 ---
@@ -72,9 +73,9 @@ Choose the package for your Mac from [GitHub Releases](https://github.com/panda-
 
 | Edition | Recommended For | Download Package |
 |---|---|---|
-| **Apple Silicon** | Mac with **Apple Silicon** chip | [**`Safarier-v1.5.10-macOS-arm64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
-| **Intel** | Intel-based Mac | [**`Safarier-v1.5.10-macOS-x86_64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
-| **Universal** | Works on both Apple Silicon & Intel Macs | [**`Safarier-v1.5.10-macOS-universal.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Apple Silicon** | Mac with **Apple Silicon** chip | [**`Safarier-v1.5.11-macOS-arm64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Intel** | Intel-based Mac | [**`Safarier-v1.5.11-macOS-x86_64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Universal** | Works on both Apple Silicon & Intel Macs | [**`Safarier-v1.5.11-macOS-universal.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
 
 1. Unzip the downloaded file and drag **`Safarier.app`** into your **`Applications`** folder.
 2. If macOS prompts that the app cannot be verified on first launch, run this single command in Terminal:

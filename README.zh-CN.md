@@ -4,7 +4,7 @@
   <p><strong>专为 macOS 打造的原生 Safari 多环境指纹浏览器</strong></p>
   <p>基于 Apple 真 Safari 内核与 Safari 无痕隐私护盾构建 — 支持多账号独立沙盒、34 款真实 Mac 机型模拟、语言时区自动跟随代理、内置全协议订阅引擎。</p>
   <p>
-    <a href="https://github.com/panda-z519/safarier/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.10-0A84FF?style=flat-square" alt="Release v1.5.10" /></a>
+    <a href="https://github.com/panda-z519/safarier/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.11-0A84FF?style=flat-square" alt="Release v1.5.11" /></a>
     <img src="https://img.shields.io/badge/macOS-14.0%2B-1d1d1f?style=flat-square&logo=apple" alt="macOS 14.0+" />
     <img src="https://img.shields.io/badge/Apple%20Silicon%20%26%20Intel-Universal-34C759?style=flat-square" alt="Universal" />
     <img src="https://img.shields.io/badge/Engine-Native%20Safari-007AFF?style=flat-square&logo=safari" alt="Native Safari" />
@@ -33,6 +33,7 @@
 | **直连模式强制使用本机网络** | 直连出站新增「强制使用本机网络」开关与 CLI `--bypass-system-proxy` / `--no-bypass-system-proxy`，通过环境专属本地 `sing-box` 自动绑定活跃物理网卡与本地真实 DNS，跳过 macOS 系统代理与 Clash / VPN 虚拟网卡（TUN），不影响其他软件与其他环境；无可用物理网卡时 Fail-Closed 阻断不回退。 | 已提交 PR：[Cd1s/safarier#48](https://github.com/Cd1s/safarier/pull/48)（审查与实测通过，待合并） |
 | **侧边栏环境拖拽排序与分组管理** | 支持通过鼠标拖拽或右键菜单调整环境与分组顺序，支持新建/编辑/折叠/解散带色标的环境分组（持久化至 `profile-groups.json`，解散分组安全保留环境），详情页支持无冲突即时切换分组，CLI `profile list` 同步展示分组列。 | 本 Fork 新增功能（已测试，暂未提 PR） |
 | **侧边栏风格与配色独立切换、独立代理工作台与自有更新源** | 顶栏调色盘支持将 4 种侧边栏风格（经典原生 / 分组胶囊 / 抽屉卡片 / 紧凑极客）与 4 种配色主题（跟随系统 / 苹果蓝 / 极客暗黑 / 暖纸工坊）自由组合，右侧主表单保持原样；新增侧边栏实时搜索与键盘导航、底栏平齐单排操作条及独立「代理与订阅」工作台，并将应用内自动更新与 Homebrew Cask 切换至本仓库（`panda-z519/safarier`）。 | 本 Fork 新增功能（已测试） |
+| **多窗口 `⌘Z` 整窗还原与打开网页性能优化** | 同环境误关多标签或单标签独立窗口后支持按 `⌘Z` / `⇧⌘T` 以原标签顺序、选中态与后台标签惰性加载还原为独立窗口（地址栏、查找栏及网页输入框优先撤销文字编辑）；通过历史记录后台防抖异步原子落盘、起始页按需惰性创建、地址栏差分刷新与 `CALayer` 进度条以及引擎方法签名核验缓存，消除打开网址与加载时的主线程卡顿。 | 已提交 PR：[Cd1s/safarier#55](https://github.com/Cd1s/safarier/pull/55)（审查与实测通过，待合并） |
 | **GitHub Actions 自动打包发布** | 推送 `vX.Y.Z` 标签或手动触发工作流自动构建并发布 Apple Silicon / Intel / Universal 安装包与 SHA-256 校验文件，支持手动切换云端构建机。 | 未提交 PR（仅用于本 Fork 发版） |
 
 ---
@@ -72,9 +73,9 @@ Cask 会自动选择 Apple Silicon 或 Intel 版本，后续用 `brew upgrade --
 
 | 版本 | 适用电脑 | 下载安装包 |
 |---|---|---|
-| **Apple Silicon 版** | 搭载 **Apple Silicon** 芯片的 Mac | [**`Safarier-v1.5.10-macOS-arm64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
-| **Intel 版** | 搭载 **Intel** 处理器的 Mac | [**`Safarier-v1.5.10-macOS-x86_64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
-| **Universal 通用版** | 双架构合一（Apple Silicon 与 Intel 通用） | [**`Safarier-v1.5.10-macOS-universal.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Apple Silicon 版** | 搭载 **Apple Silicon** 芯片的 Mac | [**`Safarier-v1.5.11-macOS-arm64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Intel 版** | 搭载 **Intel** 处理器的 Mac | [**`Safarier-v1.5.11-macOS-x86_64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Universal 通用版** | 双架构合一（Apple Silicon 与 Intel 通用） | [**`Safarier-v1.5.11-macOS-universal.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
 
 1. 解压下载的压缩包，将 **`Safarier.app`** 拖入「**应用程序**」（`/Applications`）文件夹。
 2. 首次打开如果系统弹出安全提示，在「终端」粘贴运行这一行命令即可正常打开：
