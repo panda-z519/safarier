@@ -52,16 +52,16 @@
 ### Decision 2: `⌘Z` 撤销路由与 `WKWebView` / `NSTextView` 文本撤销优先级
 
 - **选择**：将 `BrowserMenu` 中「编辑 → 撤销」（`⌘Z`）的 action 路由到 `BrowserActions.performUndo(_:)`（`⇧⌘Z` 继续保持原生 `redo:` 不变），由 `BrowserWindowController`（窗口存在时）和 `BrowserSession`（无浏览窗口时）承接：
-  1. 在 `BrowserWindowController` 中实现 `nativeUndoTarget()` 探测逻辑：从 `window.firstResponder` 沿 `nextResponder` 向上遍历至 `window`（不包含 `BrowserWindowController` 与 `BrowserSession`），查找首个响应 `Selector(("undo:"))` 的原生对象（地址栏/查找栏的字段编辑器 `NSTextView`、网页视图内部的 `WKContentView` 等）。
+  1. 在 `BrowserWindowController` 中实现 `nativeUndoTarget()` 探测逻辑：从 `window.firstResponder` 沿 `nextResponder` 向上遍历至 `window`（不包含 `BrowserWindowController` 与 `BrowserSession`），查找首个响应 `Selector(("undo:"))` 的原生对象（地址栏/查找栏的字段编辑器 `NSTextView`、网页内容视图等）。
   2. 对该原生对象使用轻量探测 `NSMenuItem(title: L10n.text("撤销"), action: Selector(("undo:")), keyEquivalent: "")` 进行可用性核验：
-     - 若实现 `NSMenuItemValidation` 或 `NSUserInterfaceValidations`（`NSTextView` 与 `WKContentView` 均支持），调用其校验方法；若返回 `true`，判定当前存在原生文本撤销。
+     - 若实现 `NSMenuItemValidation` 或 `NSUserInterfaceValidations`（`NSTextView` 与网页内容视图均支持），调用其校验方法；若返回 `true`，判定当前存在原生文本撤销。
   3. **分流规则**：
      - 原生文本撤销可用 → `validateMenuItem` 保留/同步原生菜单标题并返回 `true`；`performUndo(_:)` 通过 `NSApp.sendAction(Selector(("undo:")), to: target, from: sender)` 原样交给文本/网页编辑器执行。
      - 原生文本撤销不可用且 `session.lastClosedItem != nil` → `validateMenuItem` 动态将标题设为「撤销关闭窗口」或「撤销关闭标签页」并返回 `true`；`performUndo(_:)` 调用 `session.reopenLastClosed(in: self)`。
      - 两者均不可用 → `validateMenuItem` 恢复默认标题「撤销」并返回 `false`（置灰）。
   4. 同步在「文件」「历史记录」菜单的 `reopenClosedTab(_:)` 校验中，根据 `session.lastClosedItem` 动态更新标题为「重新打开上次关闭的窗口」或「重新打开上次关闭的标签页」。
 - **替代方案**：
-  - 方案 A：直接在 `BrowserWindowController` 实现 `@objc func undo(_:)`。拒绝原因：AppKit 菜单验证在响应链上遇到第一个 `responds(to: undo:)` 的对象（即 `WKContentView`）就停止，当网页内无可撤销编辑时菜单直接置灰，消息永远不会冒泡到 `BrowserWindowController`。
+  - 方案 A：直接在 `BrowserWindowController` 实现 `@objc func undo(_:)`。拒绝原因：AppKit 菜单验证在响应链上遇到第一个 `responds(to: undo:)` 的对象（即网页内容视图）就停止，当网页内无可撤销编辑时菜单直接置灰，消息永远不会冒泡到 `BrowserWindowController`。
   - 方案 B：使用共享 `UndoManager`。拒绝原因：共享 `UndoManager` 会把不同窗口的输入编辑撤销栈混在一起，且需要侵入每个 `WKWebView` 的内部撤销栈生命周期，风险高。
 - **边界补充**：若当前激活窗口是非浏览窗口（如 `PageSourceWindowController`），其只读文本视图不响应 `performUndo(_:)`，动作沿响应链传给 `NSApp.delegate`（`BrowserSession`）同样可安全恢复刚关掉的浏览窗口，符合直觉。
 
@@ -115,7 +115,7 @@
 
 ## Risks / Trade-offs
 
-- **[Risk] `WKContentView` 在不同 macOS/WebKit 版本上对 `validateUserInterfaceItem:` 的实现可能存在差异，导致 `⌘Z` 误判网页输入框撤销状态** → Mitigation：实现阶段在当前 macOS 上用真实 `WKWebView` 编写集成测试，覆盖“普通页面”、“网页 `<input>` 输入后”、“网页 `<input>` 清空撤销栈后”、“地址栏编辑中”、“查找栏编辑中”五种焦点状态，并确保仅在原生探测明确返回 `false` 或无响应者时才回退恢复关闭窗口/标签。
+- **[Risk] 网页内容视图在不同 macOS/WebKit 版本上对 `validateUserInterfaceItem:` 的实现可能存在差异，导致 `⌘Z` 误判网页输入框撤销状态** → Mitigation：实现阶段在当前 macOS 上用真实 `WKWebView` 编写集成测试，覆盖“普通页面”、“网页 `<input>` 输入后”、“网页 `<input>` 清空撤销栈后”、“地址栏编辑中”、“查找栏编辑中”五种焦点状态，并确保仅在原生探测明确返回 `false` 或无响应者时才回退恢复关闭窗口/标签。
 - **[Risk] `BrowsingHistoryStore` 异步防抖导致既有单元测试若立即从磁盘重读文件可能读到旧快照** → Mitigation：在 `BrowsingHistoryStore` 暴露 `flush()` 方法，对 `clear()` / `setLastSessionTabURLs(_:)` / `remove(_:)` 同步落盘，并审查 `BrowsingHistoryTests.swift` 中直接读取磁盘文件的断言，必要时在测试中验证防抖合并行为与 `flush()` 后落盘一致性。
 - **[Risk] 后台惰性标签（`deferredURL`）在尚未切过去前 `webView.url` 为 `nil`，可能影响依赖 `webView.url` 的工具栏状态、Agent 桥接或 `⌘D` 启动页签** → Mitigation：统一通过 `displayURL` / `sessionURL` / `initialStartupTabURL` 读取 `deferredURL` 作为回退；用户一旦切到该标签（`windowDidBecomeKey`）或调用 `reloadPage` / `AgentBridge` 访问即立刻触发加载。
 - **[Risk] `SFRPrepare` 缓存若缓存失败结果，在测试里动态替换方法（swizzle）可能命中过期缓存** → Mitigation：仅缓存 `SFRCallStatusOK` 或在缓存键中同时校验 `IMP`（通过极轻量的 `class_getMethodImplementation` 指针比对，单次纳秒级），既彻底避免 `NSMethodSignature` 分配，又能 100% 感知运行时方法替换。

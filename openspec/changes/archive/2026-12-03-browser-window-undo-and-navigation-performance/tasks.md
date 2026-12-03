@@ -21,7 +21,7 @@
 
 ## 5. `⌘Z` 撤销路由、动态菜单文案与多语言本地化
 
-- [x] 5.1 更新 `Sources/Safarier/Browser/BrowserMenu.swift`、`Sources/Safarier/Browser/BrowserWindowController.swift` 与 `Sources/Safarier/Browser/BrowserSession.swift`：将「编辑 → 撤销」（`⌘Z`）接入 `BrowserActions.performUndo(_:)`，先探测当前第一响应者（地址栏/查找栏 `NSTextView` 与网页 `WKContentView`）是否存在原生可撤销文本编辑，有则原样转发 `undo:`，无且关闭栈非空时执行 `reopenLastClosed`；动态更新「编辑」与「文件 / 历史记录」菜单文案（「撤销关闭窗口」「撤销关闭标签页」「重新打开上次关闭的窗口」「重新打开上次关闭的标签页」）；保持 `⇧⌘Z` 重做不受影响。补充单元测试覆盖地址栏编辑优先撤销文字、无可撤销文字时 `⌘Z` 恢复关闭窗口/标签、连续 `⌘Z` 逆序恢复直至栈空置灰、以及动态菜单标题切换，运行对应测试全部通过。
+- [x] 5.1 更新 `Sources/Safarier/Browser/BrowserMenu.swift`、`Sources/Safarier/Browser/BrowserWindowController.swift` 与 `Sources/Safarier/Browser/BrowserSession.swift`：将「编辑 → 撤销」（`⌘Z`）接入 `BrowserActions.performUndo(_:)`，先探测当前第一响应者（地址栏/查找栏 `NSTextView` 与网页内容视图）是否存在原生可撤销文本编辑，有则原样转发 `undo:`，无且关闭栈非空时执行 `reopenLastClosed`；动态更新「编辑」与「文件 / 历史记录」菜单文案（「撤销关闭窗口」「撤销关闭标签页」「重新打开上次关闭的窗口」「重新打开上次关闭的标签页」）；保持 `⇧⌘Z` 重做不受影响。补充单元测试覆盖地址栏编辑优先撤销文字、无可撤销文字时 `⌘Z` 恢复关闭窗口/标签、连续 `⌘Z` 逆序恢复直至栈空置灰、以及动态菜单标题切换，运行对应测试全部通过。
 - [x] 5.2 在 `Resources/en.lproj/Localizable.strings` 与 `Resources/ru.lproj/Localizable.strings` 补齐所有新增菜单文案译文，并运行 `swift test --filter LocalizationCoverageTests` 验证简体中文、英文与俄文本地化键完整且占位符一致。
 
 ## 6. 跨模块集成验证与开发规范核查
