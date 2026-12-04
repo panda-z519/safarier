@@ -199,4 +199,127 @@ final class ManagerWindowLifecycleTests: XCTestCase {
         XCTAssertEqual(dockItem.action, #selector(BrowserSession.openManager(_:)))
         XCTAssertTrue(dockItem.target === session)
     }
+
+    func testTerminateForRelaunchDismissesUIAndFallsBackWhenTerminateReturns() throws {
+        defer { ManagerGUI.releaseManagerLock() }
+        ManagerGUI.releaseManagerLock()
+        XCTAssertTrue(ManagerGUI.acquireManagerLock(for: workspace))
+        XCTAssertTrue(workspace.isManagerRunning())
+
+        var events: [String] = []
+        ManagerGUI.terminateForRelaunch(
+            dismissUI: { events.append("dismiss") },
+            terminate: { events.append("terminate") },
+            fallbackExit: { events.append("fallback") }
+        )
+
+        XCTAssertEqual(events, ["dismiss", "terminate", "fallback"])
+        XCTAssertFalse(workspace.isManagerRunning(), "兜底退出前必须确保单实例锁已释放")
+    }
+
+    func testDismissBlockingSheetsAndModalsDetachesAttachedSheet() {
+        _ = NSApplication.shared
+        let parent = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 220),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        let outerSheet = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 220, height: 120),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let innerSheet = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 160, height: 90),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        parent.orderBack(nil)
+        defer {
+            parent.orderOut(nil)
+            outerSheet.orderOut(nil)
+            innerSheet.orderOut(nil)
+        }
+
+        parent.beginSheet(outerSheet) { _ in }
+        outerSheet.beginSheet(innerSheet) { _ in }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertNotNil(parent.attachedSheet, "前置条件：父窗口应已挂上外层 sheet")
+        XCTAssertNotNil(outerSheet.attachedSheet, "前置条件：外层 sheet 应已挂上嵌套内层 sheet")
+
+        // 生产路径在摘除后立刻同步调用 NSApp.terminate(nil)，不转 RunLoop，因此这里必须同步立即断言。
+        ManagerGUI.dismissBlockingSheetsAndModals(in: NSApp)
+
+        XCTAssertNil(outerSheet.attachedSheet, "重启前应同步摘除嵌套内层 sheet")
+        XCTAssertNil(parent.attachedSheet, "重启前应同步摘除父窗口附属 sheet，避免 NSApp.terminate(nil) 被静默拦截")
+    }
+
+    func testUpdateRelaunchShellArgumentsWaitForOldPIDAndForwardHome() throws {
+        let withoutHome = AboutAndUpdateController.relaunchShellArguments(
+            targetPath: "/Applications/Safarier.app",
+            oldPID: 43210,
+            safarierHome: nil
+        )
+        XCTAssertEqual(withoutHome.first, "-c")
+        XCTAssertEqual(Array(withoutHome.dropFirst(2)), ["sh", "/Applications/Safarier.app", "43210", ""])
+        XCTAssertTrue(withoutHome[1].contains("kill -0 \"$pid\""), "重启脚本应等待旧进程退出再拉起新版")
+        XCTAssertTrue(withoutHome[1].contains("/usr/bin/open -n \"$target\""))
+
+        let withHomeAndLang = AboutAndUpdateController.relaunchShellArguments(
+            targetPath: "/Applications/Safarier 'Dev'.app",
+            oldPID: 43210,
+            safarierHome: "/tmp/custom home",
+            launchArguments: ["-AppleLanguages", "(en)"]
+        )
+        XCTAssertEqual(
+            Array(withHomeAndLang.dropFirst(2)),
+            ["sh", "/Applications/Safarier 'Dev'.app", "43210", "/tmp/custom home", "-AppleLanguages", "(en)"]
+        )
+        XCTAssertTrue(withHomeAndLang[1].contains("--env \"SAFARIER_HOME=$home\""))
+        XCTAssertTrue(withHomeAndLang[1].contains("--args \"$@\""))
+
+        // 校验生成的脚本可通过 /bin/sh -n 语法检查。
+        let syntaxCheck = Process()
+        syntaxCheck.executableURL = URL(fileURLWithPath: "/bin/sh")
+        syntaxCheck.arguments = ["-n", "-c", withHomeAndLang[1]]
+        try syntaxCheck.run()
+        syntaxCheck.waitUntilExit()
+        XCTAssertEqual(syntaxCheck.terminationStatus, 0, "重启脚本应通过 /bin/sh 语法检查")
+    }
+
+    func testUILanguageApplyAtLaunchRelaunchesBeforeAcquiringLock() {
+        var launchedBundle: URL?
+        var launchedArgs: [String]?
+        let appBundle = URL(fileURLWithPath: "/Applications/Safarier.app", isDirectory: true)
+
+        let relaunched = UILanguage.applyAtLaunch(
+            selected: "en",
+            arguments: ["/Applications/Safarier.app/Contents/MacOS/Safarier"],
+            preferredLanguages: ["zh-Hans"],
+            bundleURL: appBundle,
+            launch: { bundle, args, _ in
+                launchedBundle = bundle
+                launchedArgs = args
+                return true
+            }
+        )
+        XCTAssertTrue(relaunched, "启动期语言不一致时应返回 true 让启动入口直接退出，不继续抢占单实例锁")
+        XCTAssertEqual(launchedBundle, appBundle)
+        XCTAssertEqual(launchedArgs, ["-AppleLanguages", "(en)"])
+
+        let skipped = UILanguage.applyAtLaunch(
+            selected: "en",
+            arguments: ["/Applications/Safarier.app/Contents/MacOS/Safarier", "-AppleLanguages", "(en)"],
+            preferredLanguages: ["zh-Hans"],
+            bundleURL: appBundle,
+            launch: { _, _, _ in
+                XCTFail("已带 -AppleLanguages 时不应重复重启")
+                return true
+            }
+        )
+        XCTAssertFalse(skipped)
+    }
 }

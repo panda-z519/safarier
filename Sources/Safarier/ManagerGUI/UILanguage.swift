@@ -50,15 +50,58 @@ enum UILanguage {
         return ["-AppleLanguages", "(\(identifier))"]
     }
 
-    /// 启动时套用保存的选择：进程语言还不是选中的语言就重启自己。
+    /// 启动时套用保存的选择：进程语言还不是选中的语言就同步拉起带 `-AppleLanguages` 的新实例，
+    /// 并返回 `true` 让调用方立刻退出，避免当前进程继续往下抢占 `manager.lock` 导致新旧互杀。
     /// 裸可执行文件（`scripts/dev.sh`）没法重新拉起自己，保存后继续运行。
     @MainActor
-    static func applyAtLaunch() {
-        guard let selected = stored() else { return }
+    @discardableResult
+    static func applyAtLaunch(
+        selected: String? = nil,
+        arguments: [String] = ProcessInfo.processInfo.arguments,
+        preferredLanguages: [String] = Locale.preferredLanguages,
+        bundleURL: URL = Bundle.main.bundleURL,
+        launch: ((URL, [String], String?) -> Bool)? = nil
+    ) -> Bool {
+        let targetLanguage = selected ?? stored()
+        guard let targetLanguage else { return false }
         // 已经带着 -AppleLanguages 启动（就是我们重启的）：不再重启，避免系统把语言代码归一化后反复拉起。
-        guard !ProcessInfo.processInfo.arguments.contains("-AppleLanguages") else { return }
-        guard Locale.preferredLanguages.first != selected else { return }
-        relaunch()
+        guard !arguments.contains("-AppleLanguages") else { return false }
+        guard preferredLanguages.first != targetLanguage else { return false }
+        guard bundleURL.pathExtension == "app" else {
+            FileHandle.standardError.write(Data("语言设置已保存，打包成 .app 后重新启动生效\n".utf8))
+            return false
+        }
+        let launchArgs = launchArguments(for: targetLanguage)
+        let safarierHome = ProcessInfo.processInfo.environment["SAFARIER_HOME"]
+        if let launch {
+            return launch(bundleURL, launchArgs, safarierHome)
+        }
+        return launchSynchronouslyAtStartup(bundleURL: bundleURL, arguments: launchArgs, safarierHome: safarierHome)
+    }
+
+    private static func launchSynchronouslyAtStartup(bundleURL: URL, arguments: [String], safarierHome: String?) -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        var openArgs = ["-n"]
+        if let safarierHome, !safarierHome.isEmpty {
+            openArgs += ["--env", "SAFARIER_HOME=\(safarierHome)"]
+        }
+        openArgs.append(bundleURL.path)
+        if !arguments.isEmpty {
+            openArgs.append("--args")
+            openArgs += arguments
+        }
+        process.arguments = openArgs
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus == 0
+        } catch {
+            return false
+        }
     }
 
     @MainActor
@@ -89,7 +132,7 @@ enum UILanguage {
                     alert.runModal()
                     return
                 }
-                NSApp.terminate(nil)
+                ManagerGUI.terminateForRelaunch()
             }
         }
     }

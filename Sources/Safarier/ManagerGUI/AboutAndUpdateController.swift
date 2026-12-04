@@ -135,10 +135,15 @@ enum AboutAndUpdateController {
     static let currentArch = "x86_64"
     #endif
 
+    private static var isInstalling = false
+
     /// 下载当前架构的 zip → 核对 SHA-256 → 解压 → 去隔离属性并验签 → 替换正在运行的 .app → 重新打开并退出。
     /// 只在管理器进程里调用（直连 GitHub，和「检查更新」一样）。没有可用的 zip 时退回打开 Release 页面。
     /// 有 `.sha256` 资产就必须校验通过；不匹配一律抛错，不会安装。
     static func installUpdateAndRelaunch(_ release: ReleaseInfo, onProgress: ((String) -> Void)? = nil) async throws {
+        guard !isInstalling else { return }
+        isInstalling = true
+        defer { isInstalling = false }
         guard let zipAsset = release.preferredZipAsset(arch: currentArch) else {
             NSWorkspace.shared.open(release.htmlURL)
             return
@@ -186,14 +191,42 @@ enum AboutAndUpdateController {
             throw error
         }
 
+        // 替换完成后立即清理临时目录：下面进程退出不会执行 defer，提前删掉避免在 /private/tmp 残留大体积压缩包。
+        try? FileManager.default.removeItem(at: workDir)
+
         let relaunch = Process()
         relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
-        relaunch.arguments = ["-c", "(sleep 0.5; /usr/bin/open -n \"$1\") >/dev/null 2>&1 &", "sh", target.path]
+        relaunch.arguments = relaunchShellArguments(
+            targetPath: target.path,
+            launchArguments: UILanguage.launchArguments(for: UILanguage.stored())
+        )
+        relaunch.standardInput = FileHandle.nullDevice
+        relaunch.standardOutput = FileHandle.nullDevice
+        relaunch.standardError = FileHandle.nullDevice
         // 先释放单实例锁再启动新版，避免新版启动时撞到旧进程持有的 manager.lock。
         try ManagerGUI.withLockReleasedForRelaunch(workspace: ManagerApp.workspace) {
             try relaunch.run()
+            relaunch.waitUntilExit()
+            guard relaunch.terminationStatus == 0 else {
+                throw InstallError.commandFailed("sh", L10n.text("退出码 %lld", Int(relaunch.terminationStatus)))
+            }
         }
-        NSApp.terminate(nil)
+        ManagerGUI.terminateForRelaunch()
+    }
+
+    /// 构造重启脚本参数：忽略 HUP 并在后台等待旧进程退出（最多 5 秒）后再拉起新版，避免新旧实例同框；
+    /// 保留 `-n` 以便浏览器 Runner 仍在运行时也能拉起新的管理器进程，并在设置了 `SAFARIER_HOME` 或界面语言时一并透传。
+    static func relaunchShellArguments(
+        targetPath: String,
+        oldPID: Int32 = getpid(),
+        safarierHome: String? = ProcessInfo.processInfo.environment["SAFARIER_HOME"],
+        launchArguments: [String] = []
+    ) -> [String] {
+        let normalizedHome = safarierHome?.isEmpty == false ? safarierHome! : ""
+        let script = """
+        trap '' HUP; (target=$1; pid=$2; home=$3; shift 3; i=0; while [ $i -lt 50 ] && kill -0 "$pid" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done; if [ -n "$home" ]; then if [ $# -gt 0 ]; then /usr/bin/open -n --env "SAFARIER_HOME=$home" "$target" --args "$@"; else /usr/bin/open -n --env "SAFARIER_HOME=$home" "$target"; fi; else if [ $# -gt 0 ]; then /usr/bin/open -n "$target" --args "$@"; else /usr/bin/open -n "$target"; fi; fi) </dev/null >/dev/null 2>&1 &
+        """
+        return ["-c", script, "sh", targetPath, String(oldPID), normalizedHome] + launchArguments
     }
 
     private static func download(_ url: URL, session: URLSession) async throws -> Data {

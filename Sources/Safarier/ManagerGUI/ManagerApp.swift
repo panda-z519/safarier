@@ -9,8 +9,11 @@ enum ManagerGUI {
     private(set) static var managerLock: ManagerLock?
 
     static func start() -> Never {
-        // 保存的界面语言要在建窗口前套用：没按它启动过就带 -AppleLanguages 重启自己。
-        UILanguage.applyAtLaunch()
+        // 保存的界面语言要在建窗口前套用：没按它启动过就带 -AppleLanguages 重启自己，
+        // 触发重启后直接退出，避免抢占 manager.lock 把新实例撞退。
+        if UILanguage.applyAtLaunch() {
+            exit(0)
+        }
         let workspace: SafarierWorkspace
         do {
             workspace = try SafarierWorkspace.default()
@@ -66,6 +69,62 @@ enum ManagerGUI {
         } catch {
             if let workspace { _ = acquireManagerLock(for: workspace) }
             throw error
+        }
+    }
+
+    /// 关闭所有会拦截 `NSApp.terminate(nil)` 的模态窗口与附属 sheet（按由内到外的顺序摘除，防嵌套残留）。
+    static func dismissBlockingSheetsAndModals(in app: NSApplication? = nil) {
+        let application = app ?? NSApp
+        guard let application else { return }
+        if application.modalWindow != nil {
+            application.abortModal()
+        }
+        for window in application.windows {
+            dismissAttachedSheets(on: window)
+        }
+    }
+
+    private static func dismissAttachedSheets(on window: NSWindow) {
+        var seen: Set<ObjectIdentifier> = [ObjectIdentifier(window)]
+        dismissSheetsRecursively(on: window, seen: &seen)
+    }
+
+    private static func dismissSheetsRecursively(on window: NSWindow, seen: inout Set<ObjectIdentifier>) {
+        // 同时覆盖正在展示的 attachedSheet 与 window.sheets 中排队等待的 sheet，从最内层向外逐一摘除。
+        var children: [NSWindow] = window.sheets
+        if let attached = window.attachedSheet, !children.contains(where: { $0 === attached }) {
+            children.append(attached)
+        }
+        for sheet in children.reversed() {
+            guard seen.insert(ObjectIdentifier(sheet)).inserted else { continue }
+            dismissSheetsRecursively(on: sheet, seen: &seen)
+            window.endSheet(sheet)
+            sheet.orderOut(nil)
+        }
+    }
+
+    /// 重启拉起新实例后结束旧进程：先摘除会阻断退出的 sheet/模态窗，再走正常 `NSApp?.terminate(nil)`；
+    /// 若 `terminate` 仍意外返回，兜底释放单实例锁并退出，避免新旧两个管理器同时存活。
+    static func terminateForRelaunch(
+        dismissUI: (() -> Void)? = nil,
+        terminate: (() -> Void)? = nil,
+        fallbackExit: (() -> Void)? = nil
+    ) {
+        if let dismissUI {
+            dismissUI()
+        } else {
+            dismissBlockingSheetsAndModals()
+        }
+        if let terminate {
+            terminate()
+        } else {
+            NSApp?.terminate(nil)
+        }
+        releaseManagerLock()
+        if let fallbackExit {
+            fallbackExit()
+        } else {
+            exit(0)
         }
     }
 
