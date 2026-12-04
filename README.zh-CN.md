@@ -4,7 +4,7 @@
   <p><strong>专为 macOS 打造的原生 Safari 多环境指纹浏览器</strong></p>
   <p>基于 Apple 真 Safari 内核与 Safari 无痕隐私护盾构建 — 支持多账号独立沙盒、34 款真实 Mac 机型模拟、语言时区自动跟随代理、内置全协议订阅引擎。</p>
   <p>
-    <a href="https://github.com/panda-z519/safarier/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.12-0A84FF?style=flat-square" alt="Release v1.5.12" /></a>
+    <a href="https://github.com/panda-z519/safarier/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.13-0A84FF?style=flat-square" alt="Release v1.5.13" /></a>
     <img src="https://img.shields.io/badge/macOS-14.0%2B-1d1d1f?style=flat-square&logo=apple" alt="macOS 14.0+" />
     <img src="https://img.shields.io/badge/Apple%20Silicon%20%26%20Intel-Universal-34C759?style=flat-square" alt="Universal" />
     <img src="https://img.shields.io/badge/Engine-Native%20Safari-007AFF?style=flat-square&logo=safari" alt="Native Safari" />
@@ -28,13 +28,14 @@
 | 改动项 | 主要内容 | 上游 PR 状态 |
 |---|---|---|
 | **多启动页签列表与逐项暂停** | 每个环境支持配置多个启动网址、调整顺序与逐项暂停自动打开（详见[启动页签说明](docs/startup-tabs.md)）；本 Fork 额外包含设置界面重构、空行失焦闭环、删除聚焦行防越界闪退等交互优化。 | 核心功能已提交并合入上游：[Cd1s/safarier#44](https://github.com/Cd1s/safarier/pull/44)（后续界面重构与边界修复为本 Fork 增量优化，暂未提 PR） |
-| **管理窗口关闭留驻与多路径唤醒** | 点击管理窗口红叉（或 `⌘W`）关闭后管理器留在后台不退出（`⌘Q` 退出）；支持点击管理器程序坞图标、`⌘\`` 切回、浏览器菜单「窗口 → 打开环境管理器」（`⌥⌘0`）与任意程序坞图标右键菜单随时唤醒或重新拉起管理器，同时具备单实例锁与重启防竞态保护。 | 已提交 PR：[Cd1s/safarier#45](https://github.com/Cd1s/safarier/pull/45)（审查与实测通过，待合并） |
-| **浏览器 `⌘D` 原生弹窗添加启动页签** | 在浏览器窗口按 `⌘D`（或「文件 → 添加到启动页签…」）呼出原生 Safari 风格下拉确认表单，支持编辑/一键去掉参数/仅保留域名、选择追加到末尾或设为首页（同步 `⇧⌘H`）、识别重复与暂停项、跨进程锁内原子写入并实时同步管理器，底部支持一键撤销。 | 已提交 PR：[Cd1s/safarier#46](https://github.com/Cd1s/safarier/pull/46)（审查与实测通过，待合并） |
-| **直连模式强制使用本机网络** | 直连出站新增「强制使用本机网络」开关与 CLI `--bypass-system-proxy` / `--no-bypass-system-proxy`，通过环境专属本地 `sing-box` 自动绑定活跃物理网卡与本地真实 DNS，跳过 macOS 系统代理与 Clash / VPN 虚拟网卡（TUN），不影响其他软件与其他环境；无可用物理网卡时 Fail-Closed 阻断不回退。 | 已提交 PR：[Cd1s/safarier#48](https://github.com/Cd1s/safarier/pull/48)（审查与实测通过，待合并） |
+| **管理窗口关闭留驻与多路径唤醒** | 点击管理窗口红叉（或 `⌘W`）关闭后管理器留在后台不退出（`⌘Q` 退出）；支持点击管理器程序坞图标、`⌘\`` 切回、浏览器菜单「窗口 → 打开环境管理器」（`⌥⌘0`）与任意程序坞图标右键菜单随时唤醒或重新拉起管理器，同时具备单实例锁与重启防竞态保护。 | 已合入上游：[Cd1s/safarier#45](https://github.com/Cd1s/safarier/pull/45) |
+| **浏览器 `⌘D` 原生弹窗添加启动页签** | 在浏览器窗口按 `⌘D`（或「文件 → 添加到启动页签…」）呼出原生 Safari 风格下拉确认表单，支持编辑/一键去掉参数/仅保留域名、选择追加到末尾或设为首页（同步 `⇧⌘H`）、识别重复与暂停项、跨进程锁内原子写入并实时同步管理器，底部支持一键撤销。 | 已合入上游：[Cd1s/safarier#46](https://github.com/Cd1s/safarier/pull/46) |
+| **直连模式强制使用本机网络** | 直连出站新增「强制使用本机网络」开关与 CLI `--bypass-system-proxy` / `--no-bypass-system-proxy`，通过环境专属本地 `sing-box` 自动绑定活跃物理网卡与本地真实 DNS，跳过 macOS 系统代理与 Clash / VPN 虚拟网卡（TUN），不影响其他软件与其他环境；无可用物理网卡时 Fail-Closed 阻断不回退。 | 已合入上游：[Cd1s/safarier#48](https://github.com/Cd1s/safarier/pull/48) |
 | **侧边栏环境拖拽排序与分组管理** | 支持通过鼠标拖拽或右键菜单调整环境与分组顺序，支持新建/编辑/折叠/解散带色标的环境分组（持久化至 `profile-groups.json`，解散分组安全保留环境），详情页支持无冲突即时切换分组，CLI `profile list` 同步展示分组列。 | 本 Fork 新增功能（已测试，暂未提 PR） |
 | **侧边栏风格与配色独立切换、独立代理工作台与自有更新源** | 顶栏调色盘支持将 4 种侧边栏风格（经典原生 / 分组胶囊 / 抽屉卡片 / 紧凑极客）与 4 种配色主题（跟随系统 / 苹果蓝 / 极客暗黑 / 暖纸工坊）自由组合，右侧主表单保持原样；新增侧边栏实时搜索与键盘导航、底栏平齐单排操作条及独立「代理与订阅」工作台，并将应用内自动更新与 Homebrew Cask 切换至本仓库（`panda-z519/safarier`）。 | 本 Fork 新增功能（已测试） |
 | **多窗口 `⌘Z` 整窗还原与打开网页性能优化** | 同环境误关多标签或单标签独立窗口后支持按 `⌘Z` / `⇧⌘T` 以原标签顺序、选中态与后台标签惰性加载还原为独立窗口（地址栏、查找栏及网页输入框优先撤销文字编辑）；通过历史记录后台防抖异步原子落盘、起始页按需惰性创建、地址栏差分刷新与 `CALayer` 进度条以及引擎方法签名核验缓存，消除打开网址与加载时的主线程卡顿。 | 已提交 PR：[Cd1s/safarier#55](https://github.com/Cd1s/safarier/pull/55)（审查与实测通过，待合并） |
-| **应用内更新与语言重启稳定化** | 重启退出前统一摘除会拦截退出的弹窗（含嵌套/排队 Sheet 与模态框）并提供兜底退出，避免旧版进程滞留导致双开；重启脚本改为等待旧进程彻底退出后再拉起新版并透传 `SAFARIER_HOME` 与已保存界面语言，替换完成后立即清理临时更新包、防并发重入，并修复启动期切换语言的抢锁竞态。 | 本 Fork 修复（已测试） |
+| **应用内更新与语言重启稳定化** | 重启退出前统一摘除会拦截退出的弹窗（含嵌套/排队 Sheet 与模态框）并提供兜底退出，避免旧版进程滞留导致双开；重启脚本改为等待旧进程彻底退出后再拉起新版并透传 `SAFARIER_HOME` 与已保存界面语言，替换完成后立即清理临时更新包、防并发重入，并修复启动期切换语言的抢锁竞态及开发态更新横幅误报。 | 本 Fork 修复（已测试） |
+| **原生 Web 扩展、本机发现与 Userscripts 兼容** | 基于苹果公开 `WKWebExtension` 支持多格式（目录 / `.app` / `.appex` / `.zip` / `.crx`）安全导入与版本原地升级；新增独立「扩展工作台」、本机 Safari / Chromium 多浏览器去重发现与隐私目录一键授权扫描、全局默认启用与单环境单独禁用、对齐原生 Safari 位置的工具栏扩展按钮/弹窗/热管理面板与 `safarier ext` CLI；内置 Userscripts 完整原生消息宿主兼容（支持原版脚本目录探测与拖放关联，代理环境严禁旁路拉取）；环境详情页重构为 4 分区并补齐英俄双语。 | 本 Fork 新增功能（已测试，暂未提 PR） |
 | **GitHub Actions 自动打包发布** | 推送 `vX.Y.Z` 标签或手动触发工作流自动构建并发布 Apple Silicon / Intel / Universal 安装包与 SHA-256 校验文件，支持手动切换云端构建机。 | 未提交 PR（仅用于本 Fork 发版） |
 
 ---
@@ -74,9 +75,9 @@ Cask 会自动选择 Apple Silicon 或 Intel 版本，后续用 `brew upgrade --
 
 | 版本 | 适用电脑 | 下载安装包 |
 |---|---|---|
-| **Apple Silicon 版** | 搭载 **Apple Silicon** 芯片的 Mac | [**`Safarier-v1.5.12-macOS-arm64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
-| **Intel 版** | 搭载 **Intel** 处理器的 Mac | [**`Safarier-v1.5.12-macOS-x86_64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
-| **Universal 通用版** | 双架构合一（Apple Silicon 与 Intel 通用） | [**`Safarier-v1.5.12-macOS-universal.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Apple Silicon 版** | 搭载 **Apple Silicon** 芯片的 Mac | [**`Safarier-v1.5.13-macOS-arm64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Intel 版** | 搭载 **Intel** 处理器的 Mac | [**`Safarier-v1.5.13-macOS-x86_64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Universal 通用版** | 双架构合一（Apple Silicon 与 Intel 通用） | [**`Safarier-v1.5.13-macOS-universal.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
 
 1. 解压下载的压缩包，将 **`Safarier.app`** 拖入「**应用程序**」（`/Applications`）文件夹。
 2. 首次打开如果系统弹出安全提示，在「终端」粘贴运行这一行命令即可正常打开：
@@ -95,6 +96,7 @@ Cask 会自动选择 Apple Silicon 或 Intel 版本，后续用 `brew upgrade --
 | **多环境隔离与一键复制** | 支持 **持久环境**（长期保持账号登录态）与 **临时无痕环境**（关窗即焚）。支持右键或按 **`⌘D`** 一键复制环境配置，秒开新沙盒。 |
 | **环境拖拽排序与分组管理** | 侧边栏支持直接拖动调整环境与分组顺序，支持新建、编辑、折叠与解散带色标的环境分组（解散时组内环境安全保留至「未分组」），并支持跨分组拖拽、右键快速移动与详情页无冲突即时换组；CLI `profile list` 同步展示分组列。 |
 | **启动页签列表** | 每个环境可配置多个网址、调整顺序，并逐项暂停自动打开；启动时在同一窗口按顺序打开已启用项，并将首个启用项作为主页。详见[启动页签说明](docs/startup-tabs.md)。 |
+| **原生 Web 扩展与 Userscripts 兼容** | 基于苹果公开 `WKWebExtension`（macOS 15.4+）支持离线导入目录 / `.app` / `.appex` / `.zip` / `.crx` 扩展包及自动版本升级，支持自动发现本机 Safari / Chrome / Edge / Arc / Brave 扩展并按环境或全局独立开关，内置 Userscripts 完整原生脚本宿主兼容（支持原版目录关联与热生效）及 `safarier ext` CLI 管理。 |
 | **34 款真实 Mac 机型模拟** | 内置 **MacBook Pro 16" & 14"**（Apple Silicon XDR）、**MacBook Air 15" & 13"**、**iMac 24" 4.5K**、**Mac Studio（搭配 5K Studio Display）**、**Mac mini（4K Retina）**、**Mac Pro（搭配 6K Pro Display XDR）** 真实预设，自动对齐视口比例、Retina 像素比、P3 广色域与 HDR 屏幕特性。 |
 | **语言与时区自动跟随代理** | 开启「**跟随代理**」后，启动时自动识别出口地区与时区；语言默认按生效时区匹配（如美国时区使用 en-US）。仅手动配置时区也会同步语言，自定义语言优先。 |
 | **真机级系统字体隔离** | 默认开启：屏蔽第三方字体，并按生效语言过滤内置及下载的中日韩专用字体；英文环境隐藏宋体、冬青黑体、苹方及其本地化别名，保留常用字体和通用字符回退。修改语言、时区或字体设置后需重启环境。 |
