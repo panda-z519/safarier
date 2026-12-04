@@ -11,8 +11,13 @@ enum AboutAndUpdateController {
         case browser
     }
 
-    static let fallbackVersion = "1.2.4"
+    static let fallbackVersion = "1.5.13"
     static let notesLimit = 600
+
+    /// 当前进程是否从正式 `.app` 应用包启动；开发构建与单元测试运行态返回 `false`。
+    nonisolated static var isBundledApp: Bool {
+        Bundle.main.bundleURL.pathExtension == "app"
+    }
 
     static var currentVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? fallbackVersion
@@ -178,7 +183,7 @@ enum AboutAndUpdateController {
         try await run("/usr/bin/codesign", ["--verify", "--deep", "--strict", newApp.path])
 
         onProgress?(L10n.text("正在替换并重启…"))
-        let target = Bundle.main.bundleURL.pathExtension == "app"
+        let target = isBundledApp
             ? Bundle.main.bundleURL
             : URL(fileURLWithPath: "/Applications/Safarier.app", isDirectory: true)
         // 先在同一目录里摆好新包再原子替换，中途失败不会丢掉旧版本。

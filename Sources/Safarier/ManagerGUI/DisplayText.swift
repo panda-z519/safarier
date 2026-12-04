@@ -268,8 +268,11 @@ enum DisplayText {
             case .invalidExtensionManifest: return L10n.text("扩展的 manifest.json 无效或缺失。")
             case .unsupportedExtensionManifestVersion(let version): return L10n.text("不支持的扩展 manifest 版本：%@。", String(describing: version))
             case .extensionAlreadyInstalled(let name): return L10n.text("扩展已经安装：%@。", name)
+            case .extensionDowngradeNotAllowed(let name, let installedVersion, let candidateVersion):
+                return L10n.text("不允许将扩展「%@」从 %@ 降级到 %@。", name, ExtensionVersion.displayString(installedVersion), ExtensionVersion.displayString(candidateVersion))
             case .extensionNotFound(let id): return L10n.text("扩展不存在：%@。", id.uuidString)
             case .extensionNameNotFound(let name): return L10n.text("找不到扩展：%@。", name)
+            case .extensionAmbiguousName(let name): return L10n.text("找到多个同名扩展「%@」，请改用扩展 ID 指定。", name)
             }
         case let error as SingboxProcessError:
             return error.description

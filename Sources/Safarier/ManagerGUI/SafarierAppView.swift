@@ -99,6 +99,8 @@ struct SafarierAppView: View {
         switch model.selection {
         case .proxy, .subscription, .networkResources:
             NetworkResourcesView(model: model)
+        case .extensions:
+            ExtensionsWorkspaceView(model: model)
         case .profile(let id):
             if let profile = model.profile(id) {
                 ProfileDetailView(model: model, profile: profile)

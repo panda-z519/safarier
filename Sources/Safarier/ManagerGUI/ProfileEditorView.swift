@@ -2,6 +2,14 @@ import SwiftUI
 import SafarierCore
 import SafarierNetwork
 
+/// 环境详情页的 4 分区原生分段标签。
+enum ProfileDetailTab: Hashable, CaseIterable {
+    case general
+    case environment
+    case privacy
+    case extensions
+}
+
 /// 新建 / 编辑环境并选择出站；模式创建后不能改（数据目录跟着 id 走）。
 struct ProfileEditorView: View {
     enum OutboundKind: Hashable {
@@ -58,24 +66,58 @@ struct ProfileEditorView: View {
                     Section {
                         ProfileDetailHeader(model: model, profile: original, editor: editor)
                     }
-                }
-                if inline, let original, !model.profileGroups.isEmpty {
+
+                    let currentTab = model.detailTab(for: original.id)
                     Section {
-                        Picker("所属分组", selection: Binding(
-                            get: { model.effectiveGroupID(for: original) },
-                            set: { newGroupID in
-                                guard newGroupID != model.effectiveGroupID(for: original) else { return }
-                                model.moveProfile(original.id, toGroup: newGroupID)
-                            }
+                        Picker("配置分区", selection: Binding(
+                            get: { model.detailTab(for: original.id) },
+                            set: { model.setDetailTab($0, for: original.id) }
                         )) {
-                            Text("未分组").tag(UUID?.none)
-                            ForEach(model.profileGroups) { group in
-                                Text(group.name).tag(UUID?.some(group.id))
+                            Text("常规与网络").tag(ProfileDetailTab.general)
+                            Text("环境与伪装").tag(ProfileDetailTab.environment)
+                            Text("隐私与沙盒").tag(ProfileDetailTab.privacy)
+                            Text(L10n.text("扩展 (%lld)", model.effectiveExtensionCount(for: original.id)))
+                                .tag(ProfileDetailTab.extensions)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(maxWidth: .infinity)
+                    }
+
+                    switch currentTab {
+                    case .general:
+                        if !model.profileGroups.isEmpty {
+                            Section {
+                                Picker("所属分组", selection: Binding(
+                                    get: { model.effectiveGroupID(for: original) },
+                                    set: { newGroupID in
+                                        guard newGroupID != model.effectiveGroupID(for: original) else { return }
+                                        model.moveProfile(original.id, toGroup: newGroupID)
+                                    }
+                                )) {
+                                    Text("未分组").tag(UUID?.none)
+                                    ForEach(model.profileGroups) { group in
+                                        Text(group.name).tag(UUID?.some(group.id))
+                                    }
+                                }
                             }
                         }
+                        networkSection
+                        StartupTabsSection(tabs: $editor.values.startupTabs, showsAllValidationErrors: editor.errorText != nil)
+                        otherSection(original: original)
+
+                    case .environment:
+                        regionSection
+                        deviceModelSection
+
+                    case .privacy:
+                        privacySection
+                        ProfileMetadataSections(model: model, profile: original)
+
+                    case .extensions:
+                        ProfileExtensionsSection(model: model, profile: original)
                     }
-                }
-                if !inline {
+                } else {
                     Section {
                         TextField("名称", text: $editor.values.name, prompt: Text("例如：美国-工作"))
                         Picker("沙盒模式", selection: $editor.values.mode) {
@@ -97,208 +139,49 @@ struct ProfileEditorView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                }
 
-                Section {
-                    if inline {
-                        outboundPicker.pickerStyle(.menu)
-                    } else {
-                        outboundPicker.pickerStyle(.segmented)
-                    }
-                    switch editor.values.outboundKind {
-                    case .direct:
-                        Toggle(isOn: $editor.values.bypassSystemProxy) {
-                            Text("强制使用本机网络")
-                            Text("即使电脑开着 Clash 等代理软件或 VPN，这个窗口也直接走本地 Wi-Fi / 网线，不影响其他软件。")
-                        }
-                    case .custom:
-                        CustomOutboundJSONEditor(json: $editor.values.customJSON)
-                    case .proxy:
-                        Picker("代理", selection: $editor.values.proxyID) {
-                            Text("选择代理").tag(UUID?.none)
-                            ForEach(model.proxies) { proxy in
-                                Text(verbatim: "\(proxy.name) — \(DisplayText.proxyKind(proxy.kind)) \(proxy.host):\(proxy.port)")
-                                    .tag(UUID?.some(proxy.id))
-                            }
-                            if let proxyID = editor.values.proxyID, !model.proxies.contains(where: { $0.id == proxyID }) {
-                                Text(L10n.text("已被删除的代理（%@）", String(proxyID.uuidString.prefix(8)))).tag(UUID?.some(proxyID))
-                            }
-                        }
-                        if model.proxies.isEmpty {
-                            Text("还没有独立代理。请先在管理窗口左侧的「代理」中添加 HTTP 或 SOCKS5 代理。")
-                                .foregroundStyle(.secondary)
-                        }
-                        if let proxy = editor.values.proxyID.flatMap(model.proxy), proxy.upstream != nil {
-                            Text(model.connectionPath(proxy)).font(.caption).foregroundStyle(.secondary)
-                        }
-                    case .node:
-                        Picker("订阅", selection: $editor.values.subscriptionID) {
-                            Text("选择订阅").tag(UUID?.none)
-                            ForEach(model.subscriptions) { subscription in
-                                Text(L10n.text("%@（%lld 个节点）", subscription.name, subscription.nodes.count)).tag(UUID?.some(subscription.id))
-                            }
-                        }
-                        LabeledContent("节点") {
-                            Button { showNodePicker = true } label: {
-                                HStack(spacing: 6) {
-                                    if let node = selectedNode {
-                                        Text(node.name).lineLimit(1)
-                                        ProtocolBadge(type: node.type)
-                                    } else {
-                                        Text(editor.values.nodeName.map { L10n.text("「%@」已不在订阅里", $0) } ?? L10n.text("选择节点…"))
-                                    }
-                                    Image(systemName: "chevron.up.chevron.down").font(.caption)
-                                }
-                            }
-                            .disabled(selectedSubscription == nil)
-                            .popover(isPresented: $showNodePicker, arrowEdge: .trailing) {
-                                NodePickerView(model: model, subscriptionID: selectedSubscription?.id, nodes: selectedSubscription?.nodes ?? [], selection: editor.values.nodeName) { name in
-                                    editor.values.nodeName = name
-                                    showNodePicker = false
-                                }
-                            }
-                        }
-                    }
-                } header: {
-                    Text("网络")
-                } footer: {
-                    if showsOutboundFooter {
-                        Text(outboundFooter)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Section {
-                    regionSourcePicker(L10n.text("语言"), selection: $editor.values.languageSource, isLanguage: true)
-                    if editor.values.languageSource == .custom {
-                        LabeledContent("语言标签") {
-                            HStack(spacing: 6) {
-                                TextField("语言标签", text: $editor.values.languages, prompt: Text("例如 en-US, en"))
-                                    .labelsHidden()
-                                    .autocorrectionDisabled()
-                                Menu {
-                                    ForEach(Self.languagePresets, id: \.value) { preset in
-                                        Button(L10n.text(preset.title) + "  " + preset.value) { editor.values.languages = preset.value }
-                                    }
-                                } label: {
-                                    Image(systemName: "character.bubble")
-                                }
-                                .menuStyle(.borderlessButton)
-                                .fixedSize()
-                                .help("常用语言")
-                            }
-                        }
-                    }
-                    regionSourcePicker(L10n.text("时区"), selection: $editor.values.timeZoneSource)
-                    if editor.values.timeZoneSource == .custom {
-                        LabeledContent("时区标识") {
-                            HStack(spacing: 6) {
-                                TextField("时区标识", text: $editor.values.timeZone, prompt: Text("例如 America/Los_Angeles"))
-                                    .labelsHidden()
-                                    .autocorrectionDisabled()
-                                TimeZoneMenu(selection: $editor.values.timeZone)
-                            }
-                        }
-                    }
-                } header: {
-                    Text("区域与语言")
-                } footer: {
-                    if !inline {
-                        Text(regionFooter)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Section {
-                    Picker(inline ? L10n.text("机型") : L10n.text("模拟机型"), selection: $editor.values.deviceModel) {
-                        Text("跟随系统（默认）").tag(String?.none)
-                        ForEach(MacDeviceModel.categories, id: \.self) { category in
-                            Section(L10n.text(category)) {
-                                ForEach(MacDeviceModel.presets.filter { $0.category == category }) { preset in
-                                    Text(preset.name).tag(String?.some(preset.id))
-                                }
-                            }
-                        }
-                    }
-                    if let preset = editor.values.deviceModel.flatMap(MacDeviceModel.preset) {
-                        LabeledContent("芯片规格", value: DisplayText.hardware(preset))
-                        LabeledContent("屏幕", value: DisplayText.screen(preset))
-                        LabeledContent("网页看到的", value: DisplayText.webVisible(preset))
-                        LabeledContent("推荐视口", value: DisplayText.viewport(preset))
-                    }
-                } header: {
-                    Text("机型模拟")
-                } footer: {
-                    Text(DisplayText.deviceModelNote)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Section {
-                    ForEach(SPIFeatures.tokens, id: \.name) { token in
-                        let text = DisplayText.spi(token.feature)
-                        Toggle(isOn: binding(for: token.feature)) {
-                            Text(text.title)
-                            Text(text.detail)
-                        }
-                    }
-                    Toggle(isOn: $editor.values.hideApplePayCardStatus) {
-                        Text("隐藏 Apple Pay 银行卡状态")
-                        Text("仅在 Safari 专有接口开启时生效。关闭银行卡状态查询以改善检测兼容性；不提供 Apple Pay 支付权限。修改后重启环境生效。")
-                    }
-                    .disabled(!editor.values.spi.contains(.safariAPIs))
-                } header: {
-                    Text("隐私与指纹保护")
-                } footer: {
-                    Text("基于系统 WebKit 原生能力实现，不向网页注入任何篡改脚本。高级隐私保护、Safari 专有接口与字体、按语言收窄字体已默认开启；配置代理或节点时默认一并关闭 WebRTC，防止 STUN 泄露真实 IP。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                if inline, let original {
-                    ProfileMetadataSections(model: model, profile: original)
-                }
-
-                StartupTabsSection(tabs: $editor.values.startupTabs, showsAllValidationErrors: editor.errorText != nil)
-
-                Section("其他") {
-                    TextField("备注", text: $editor.values.notes, prompt: Text("可选"), axis: .vertical)
-                        .lineLimit(2...4)
-                    if inline, let original {
-                        LabeledContent("创建时间", value: original.createdAt.formatted(date: .long, time: .shortened))
-                        LabeledContent("环境 ID") {
-                            Text(original.id.uuidString).font(.system(.body, design: .monospaced)).textSelection(.enabled)
-                        }
-                    }
+                    networkSection
+                    regionSection
+                    deviceModelSection
+                    privacySection
+                    StartupTabsSection(tabs: $editor.values.startupTabs, showsAllValidationErrors: editor.errorText != nil)
+                    otherSection(original: nil)
                 }
             }
             .formStyle(.grouped)
 
             Divider()
+            let isCleanExtensionsTab = inline
+                && original.map { model.detailTab(for: $0.id) == .extensions } == true
+                && !editor.hasChanges
+                && editor.errorText == nil
             HStack(spacing: 10) {
                 if let errorText = editor.errorText {
                     Label(errorText, systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
                         .lineLimit(2)
+                } else if isCleanExtensionsTab {
+                    Label("扩展开关与卸载立即生效", systemImage: "checkmark.circle")
+                        .foregroundStyle(.secondary)
                 } else if let original, model.runState(original.id) != .stopped {
                     Label("这个环境正在运行，修改在下次启动时生效", systemImage: "info.circle")
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
                 if editor.isSaving { ProgressView().controlSize(.small) }
-                if inline, let original {
-                    if editor.hasChanges { Text("未保存的修改").foregroundStyle(.secondary) }
-                    Button("还原") { editor.reset(to: model.profile(original.id) ?? original) }
-                        .disabled(!editor.hasChanges && editor.errorText == nil)
-                } else {
-                    Button("取消", role: .cancel) { dismiss() }
-                        .keyboardShortcut(.cancelAction)
+                if !isCleanExtensionsTab {
+                    if inline, let original {
+                        if editor.hasChanges { Text("未保存的修改").foregroundStyle(.secondary) }
+                        Button("还原") { editor.reset(to: model.profile(original.id) ?? original) }
+                            .disabled(!editor.hasChanges && editor.errorText == nil)
+                    } else {
+                        Button("取消", role: .cancel) { dismiss() }
+                            .keyboardShortcut(.cancelAction)
+                    }
+                    Button(original == nil ? L10n.text("创建") : L10n.text("保存")) { save() }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(editor.values.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (inline && !editor.hasChanges))
                 }
-                Button(original == nil ? L10n.text("创建") : L10n.text("保存")) { save() }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(editor.values.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (inline && !editor.hasChanges))
             }
             .padding(16)
         }
@@ -363,6 +246,187 @@ struct ProfileEditorView: View {
             Text("独立代理").tag(OutboundKind.proxy)
             Text("订阅节点").tag(OutboundKind.node)
             Text("高级 JSON").tag(OutboundKind.custom)
+        }
+    }
+
+    // MARK: - 表单分区
+
+    private var networkSection: some View {
+        Section {
+            if inline {
+                outboundPicker.pickerStyle(.menu)
+            } else {
+                outboundPicker.pickerStyle(.segmented)
+            }
+            switch editor.values.outboundKind {
+            case .direct:
+                Toggle(isOn: $editor.values.bypassSystemProxy) {
+                    Text("强制使用本机网络")
+                    Text("即使电脑开着 Clash 等代理软件或 VPN，这个窗口也直接走本地 Wi-Fi / 网线，不影响其他软件。")
+                }
+            case .custom:
+                CustomOutboundJSONEditor(json: $editor.values.customJSON)
+            case .proxy:
+                Picker("代理", selection: $editor.values.proxyID) {
+                    Text("选择代理").tag(UUID?.none)
+                    ForEach(model.proxies) { proxy in
+                        Text(verbatim: "\(proxy.name) — \(DisplayText.proxyKind(proxy.kind)) \(proxy.host):\(proxy.port)")
+                            .tag(UUID?.some(proxy.id))
+                    }
+                    if let proxyID = editor.values.proxyID, !model.proxies.contains(where: { $0.id == proxyID }) {
+                        Text(L10n.text("已被删除的代理（%@）", String(proxyID.uuidString.prefix(8)))).tag(UUID?.some(proxyID))
+                    }
+                }
+                if model.proxies.isEmpty {
+                    Text("还没有独立代理。请先在管理窗口左侧的「代理」中添加 HTTP 或 SOCKS5 代理。")
+                        .foregroundStyle(.secondary)
+                }
+                if let proxy = editor.values.proxyID.flatMap(model.proxy), proxy.upstream != nil {
+                    Text(model.connectionPath(proxy)).font(.caption).foregroundStyle(.secondary)
+                }
+            case .node:
+                Picker("订阅", selection: $editor.values.subscriptionID) {
+                    Text("选择订阅").tag(UUID?.none)
+                    ForEach(model.subscriptions) { subscription in
+                        Text(L10n.text("%@（%lld 个节点）", subscription.name, subscription.nodes.count)).tag(UUID?.some(subscription.id))
+                    }
+                }
+                LabeledContent("节点") {
+                    Button { showNodePicker = true } label: {
+                        HStack(spacing: 6) {
+                            if let node = selectedNode {
+                                Text(node.name).lineLimit(1)
+                                ProtocolBadge(type: node.type)
+                            } else {
+                                Text(editor.values.nodeName.map { L10n.text("「%@」已不在订阅里", $0) } ?? L10n.text("选择节点…"))
+                            }
+                            Image(systemName: "chevron.up.chevron.down").font(.caption)
+                        }
+                    }
+                    .disabled(selectedSubscription == nil)
+                    .popover(isPresented: $showNodePicker, arrowEdge: .trailing) {
+                        NodePickerView(model: model, subscriptionID: selectedSubscription?.id, nodes: selectedSubscription?.nodes ?? [], selection: editor.values.nodeName) { name in
+                            editor.values.nodeName = name
+                            showNodePicker = false
+                        }
+                    }
+                }
+            }
+        } header: {
+            Text("网络")
+        } footer: {
+            if showsOutboundFooter {
+                Text(outboundFooter)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var regionSection: some View {
+        Section {
+            regionSourcePicker(L10n.text("语言"), selection: $editor.values.languageSource, isLanguage: true)
+            if editor.values.languageSource == .custom {
+                LabeledContent("语言标签") {
+                    HStack(spacing: 6) {
+                        TextField("语言标签", text: $editor.values.languages, prompt: Text("例如 en-US, en"))
+                            .labelsHidden()
+                            .autocorrectionDisabled()
+                        Menu {
+                            ForEach(Self.languagePresets, id: \.value) { preset in
+                                Button(L10n.text(preset.title) + "  " + preset.value) { editor.values.languages = preset.value }
+                            }
+                        } label: {
+                            Image(systemName: "character.bubble")
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .help("常用语言")
+                    }
+                }
+            }
+            regionSourcePicker(L10n.text("时区"), selection: $editor.values.timeZoneSource)
+            if editor.values.timeZoneSource == .custom {
+                LabeledContent("时区标识") {
+                    HStack(spacing: 6) {
+                        TextField("时区标识", text: $editor.values.timeZone, prompt: Text("例如 America/Los_Angeles"))
+                            .labelsHidden()
+                            .autocorrectionDisabled()
+                        TimeZoneMenu(selection: $editor.values.timeZone)
+                    }
+                }
+            }
+        } header: {
+            Text("区域与语言")
+        } footer: {
+            if !inline {
+                Text(regionFooter)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var deviceModelSection: some View {
+        Section {
+            Picker(inline ? L10n.text("机型") : L10n.text("模拟机型"), selection: $editor.values.deviceModel) {
+                Text("跟随系统（默认）").tag(String?.none)
+                ForEach(MacDeviceModel.categories, id: \.self) { category in
+                    Section(L10n.text(category)) {
+                        ForEach(MacDeviceModel.presets.filter { $0.category == category }) { preset in
+                            Text(preset.name).tag(String?.some(preset.id))
+                        }
+                    }
+                }
+            }
+            if let preset = editor.values.deviceModel.flatMap(MacDeviceModel.preset) {
+                LabeledContent("芯片规格", value: DisplayText.hardware(preset))
+                LabeledContent("屏幕", value: DisplayText.screen(preset))
+                LabeledContent("网页看到的", value: DisplayText.webVisible(preset))
+                LabeledContent("推荐视口", value: DisplayText.viewport(preset))
+            }
+        } header: {
+            Text("机型模拟")
+        } footer: {
+            Text(DisplayText.deviceModelNote)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var privacySection: some View {
+        Section {
+            ForEach(SPIFeatures.tokens, id: \.name) { token in
+                let text = DisplayText.spi(token.feature)
+                Toggle(isOn: binding(for: token.feature)) {
+                    Text(text.title)
+                    Text(text.detail)
+                }
+            }
+            Toggle(isOn: $editor.values.hideApplePayCardStatus) {
+                Text("隐藏 Apple Pay 银行卡状态")
+                Text("仅在 Safari 专有接口开启时生效。关闭银行卡状态查询以改善检测兼容性；不提供 Apple Pay 支付权限。修改后重启环境生效。")
+            }
+            .disabled(!editor.values.spi.contains(.safariAPIs))
+        } header: {
+            Text("隐私与指纹保护")
+        } footer: {
+            Text("基于系统 WebKit 原生能力实现，不向网页注入任何篡改脚本。高级隐私保护、Safari 专有接口与字体、按语言收窄字体已默认开启；配置代理或节点时默认一并关闭 WebRTC，防止 STUN 泄露真实 IP。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func otherSection(original: Profile?) -> some View {
+        Section("其他") {
+            TextField("备注", text: $editor.values.notes, prompt: Text("可选"), axis: .vertical)
+                .lineLimit(3...6)
+            if inline, let original {
+                LabeledContent("创建时间", value: original.createdAt.formatted(date: .long, time: .shortened))
+                LabeledContent("环境 ID") {
+                    Text(original.id.uuidString).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                }
+            }
         }
     }
 

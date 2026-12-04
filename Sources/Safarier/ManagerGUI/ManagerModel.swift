@@ -5,22 +5,15 @@ import SafarierNetwork
 import SafarierWebKit
 
 enum RunState {
-    case stopped
-    /// 已经起了 Runner 进程，还没拿到 profile 锁。
-    case starting
-    case running
+    case stopped, starting, running
 }
 
 /// profile 的出站：直连、独立代理，或订阅节点（启动时经 sing-box 转成本地 SOCKS5）。
 enum ProxyBinding {
-    case direct
-    case localDirect
-    case custom
+    case direct, localDirect, custom
     case proxy(ProxySettings)
-    /// proxyID 指向的代理已经被删除。
     case missing(UUID)
     case node(Subscription, SubscriptionNode)
-    /// 绑定的订阅被删了，或刷新后没有这个名字的节点了。
     case missingNode(subscription: String?, node: String)
 }
 
@@ -29,30 +22,22 @@ enum ProxyBinding {
 @MainActor
 final class ManagerModel: ObservableObject {
     enum ProxyTestState: Equatable {
-        case queued
-        case running
+        case queued, running
         case success(ProxyConnectionResult)
         case failure(String)
     }
 
-    struct NodeTestKey: Hashable {
-        let subscriptionID: UUID
-        let nodeID: UUID
-    }
+    struct NodeTestKey: Hashable { let subscriptionID: UUID; let nodeID: UUID }
 
     enum Selection: Hashable {
-        case profile(UUID)
-        case subscription(UUID)
-        case proxy(UUID)
-        case networkResources
+        case profile(UUID), subscription(UUID), proxy(UUID), networkResources, extensions
     }
 
     enum Sheet: Identifiable {
         case newProfile(groupID: UUID? = nil)
         case newGroup(assigningProfileID: UUID?)
         case editGroup(ProfileGroup)
-        case newSubscription
-        case newProxy
+        case newSubscription, newProxy
         case editProxy(ProxySettings)
 
         var id: String {
@@ -68,18 +53,11 @@ final class ManagerModel: ObservableObject {
     }
 
     enum Confirmation {
-        case deleteProfile(Profile)
-        case purgeProfile(Profile)
-        case dissolveGroup(ProfileGroup)
-        case deleteSubscription(Subscription)
-        case deleteProxy(ProxySettings)
+        case deleteProfile(Profile), purgeProfile(Profile), dissolveGroup(ProfileGroup)
+        case deleteSubscription(Subscription), deleteProxy(ProxySettings)
     }
 
-    struct Message: Identifiable {
-        let id = UUID()
-        var title: String
-        var detail: String
-    }
+    struct Message: Identifiable { let id = UUID(); var title: String; var detail: String }
 
     let workspace: SafarierWorkspace
     private let credentials: any CredentialStore
@@ -97,6 +75,16 @@ final class ManagerModel: ObservableObject {
     @Published var collapsedGroupKeys: Set<String> = []
     @Published private(set) var proxies: [ProxySettings] = []
     @Published private(set) var subscriptions: [Subscription] = []
+    /// 扩展库与发现状态（读写逻辑集中在 `ManagerModel+Extensions.swift`）。
+    @Published var extensions: [SafarierExtensionRecord] = []
+    @Published private(set) var profileDetailTabs: [UUID: ProfileDetailTab] = [:]
+    @Published var extensionsWorkspaceTab: ExtensionsWorkspaceTab = .installed
+    @Published var discoveredExtensions: [DiscoveredLocalExtension] = []
+    @Published var restrictedExtensionSources: [RestrictedLocalExtensionSource] = []
+    @Published var isDiscoveringExtensions = false
+    @Published var hasCompletedExtensionDiscovery = false
+    @Published var lastExtensionDiscoveryDurationMs: Int?
+    @Published var userscriptsDirectoryStatus: UserscriptsDirectoryStatus?
     @Published private(set) var running: Set<UUID> = []
     @Published private(set) var starting: Set<UUID> = []
     /// 正在拉取的订阅。
@@ -104,11 +92,7 @@ final class ManagerModel: ObservableObject {
     /// 正在清理网站数据的 profile。
     @Published private(set) var purging: Set<UUID> = []
     @Published var selection: Selection? {
-        didSet {
-            if case .profile(let id) = selection {
-                lastSelectedProfileID = id
-            }
-        }
+        didSet { if case .profile(let id) = selection { lastSelectedProfileID = id } }
     }
     private(set) var lastSelectedProfileID: UUID?
     @Published var sheet: Sheet?
@@ -131,6 +115,12 @@ final class ManagerModel: ObservableObject {
         return editor
     }
 
+    func detailTab(for profileID: UUID) -> ProfileDetailTab { profileDetailTabs[profileID] ?? .general }
+
+    func setDetailTab(_ tab: ProfileDetailTab, for profileID: UUID) {
+        if profileDetailTabs[profileID] != tab { profileDetailTabs[profileID] = tab }
+    }
+
     private func requireSavedProfile(_ profile: Profile) -> Bool {
         guard let editor = profileEditors[profile.id], editor.hasChanges || editor.isSaving else { return true }
         message = Message(title: L10n.text("环境还有未保存的修改"), detail: L10n.text("请先在详情页保存或还原修改。"))
@@ -139,17 +129,31 @@ final class ManagerModel: ObservableObject {
 
     private var didCheckForUpdate = false
     private var orphanCleanupTask: Task<Void, Never>?
+    let extensionDiscoveryReport: @Sendable ([URL]) -> LocalExtensionDiscoveryReport
+    var authorizedExtensionScanDirectories: [URL] = []
+    var discoveryTask: Task<Void, Never>?
+    var discoveryGeneration: UInt64 = 0
     private var monitor: Timer?
     private var activationObserver: NSObjectProtocol?
     private var profilesSyncObserver: NSObjectProtocol?
+    var extensionsSyncObserver: NSObjectProtocol?
+    var userscriptsSyncObserver: NSObjectProtocol?
+    var userscriptsStatusTask: Task<Void, Never>?
 
     init(workspace: SafarierWorkspace, credentials: any CredentialStore = KeychainCredentialStore(),
          proxyTester: @escaping ProxyConnectionTester.Test = { try await ProxyConnectionTester.check(proxy: $0, password: $1) },
          nodeTester: ProxyConnectionTester.NodeTest? = nil,
-         nodeBatchTester: ProxyConnectionTester.NodeBatchTest? = nil) {
+         nodeBatchTester: ProxyConnectionTester.NodeBatchTest? = nil,
+         extensionDiscovery: (@Sendable () -> [DiscoveredLocalExtension])? = nil,
+         extensionDiscoveryReport: (@Sendable ([URL]) -> LocalExtensionDiscoveryReport)? = nil) {
         self.workspace = workspace
         self.credentials = credentials
         self.proxyTester = proxyTester
+        self.extensionDiscoveryReport = Self.makeExtensionDiscoveryReport(
+            extensionDiscovery: extensionDiscovery,
+            extensionDiscoveryReport: extensionDiscoveryReport
+        )
+        self.authorizedExtensionScanDirectories = Self.loadAuthorizedExtensionScanDirectories(for: workspace)
         if let nodeBatchTester { self.nodeBatchTester = nodeBatchTester }
         else if let nodeTester {
             self.nodeBatchTester = { nodes, update in
@@ -165,15 +169,15 @@ final class ManagerModel: ObservableObject {
 
     deinit {
         orphanCleanupTask?.cancel()
+        discoveryTask?.cancel()
+        userscriptsStatusTask?.cancel()
         for task in proxyTestTasks.values { task.cancel() }
         for task in nodeTestTasks.values { task.cancel() }
         monitor?.invalidate()
-        if let activationObserver {
-            NotificationCenter.default.removeObserver(activationObserver)
-        }
-        if let profilesSyncObserver {
-            DistributedNotificationCenter.default().removeObserver(profilesSyncObserver)
-        }
+        if let activationObserver { NotificationCenter.default.removeObserver(activationObserver) }
+        if let profilesSyncObserver { DistributedNotificationCenter.default().removeObserver(profilesSyncObserver) }
+        if let extensionsSyncObserver { DistributedNotificationCenter.default().removeObserver(extensionsSyncObserver) }
+        if let userscriptsSyncObserver { DistributedNotificationCenter.default().removeObserver(userscriptsSyncObserver) }
     }
 
     // MARK: - 读取
@@ -191,6 +195,8 @@ final class ManagerModel: ObservableObject {
                     profileEditors.removeValue(forKey: id)
                 }
             }
+            let validProfileIDs = Set(profiles.map(\.id))
+            profileDetailTabs = profileDetailTabs.filter { validProfileIDs.contains($0.key) }
             if profiles != self.profiles { self.profiles = profiles }
             if profileGroups != self.profileGroups { self.profileGroups = profileGroups }
             if proxies != self.proxies {
@@ -217,6 +223,7 @@ final class ManagerModel: ObservableObject {
         } catch {
             report(L10n.text("读取数据失败"), error)
         }
+        reloadExtensions()
         refreshRunningState()
         switch selection {
         case .profile(let id) where profile(id) == nil: selection = nil
@@ -243,7 +250,7 @@ final class ManagerModel: ObservableObject {
         startObservingProfilesSync()
     }
 
-    /// 监听同工作目录的跨进程环境配置变更通知（例如浏览器按 ⌘D 新增/撤销启动页签后即时刷新）。
+    /// 监听同工作目录的跨进程环境配置与扩展库变更通知（例如浏览器按 ⌘D 或增删扩展后即时刷新）。
     func startObservingProfilesSync() {
         stopObservingProfilesSync()
         profilesSyncObserver = DistributedNotificationCenter.default().addObserver(
@@ -253,6 +260,7 @@ final class ManagerModel: ObservableObject {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.reload() }
         }
+        startObservingExtensionsSync()
     }
 
     func stopObservingProfilesSync() {
@@ -260,12 +268,14 @@ final class ManagerModel: ObservableObject {
             DistributedNotificationCenter.default().removeObserver(profilesSyncObserver)
             self.profilesSyncObserver = nil
         }
+        stopObservingExtensionsSync()
     }
 
-    /// 启动后静默查一次；失败（断网、限流）不打扰用户。
-    func checkForUpdateOnLaunch() {
+    /// 启动后静默查一次；非 `.app` bundle 运行态（开发构建 / 测试）跳过自动检查，消除开发版误报；失败不打扰用户。
+    func checkForUpdateOnLaunch(isBundledApp: Bool? = nil) {
         guard !didCheckForUpdate else { return }
         didCheckForUpdate = true
+        guard isBundledApp ?? AboutAndUpdateController.isBundledApp else { return }
         let current = AboutAndUpdateController.currentVersion
         Task { @MainActor [weak self] in
             guard let status = try? await UpdateChecker.checkLatest(currentVersion: current),
@@ -566,37 +576,28 @@ final class ManagerModel: ObservableObject {
 
     var isViewingNetworkResources: Bool {
         switch selection {
-        case .networkResources, .proxy, .subscription:
-            return true
-        case .profile, nil:
-            return false
+        case .networkResources, .proxy, .subscription: return true
+        case .profile, .extensions, nil: return false
         }
     }
 
     /// 打开独立的「代理与订阅」工作台，优先聚焦当前已有的代理或订阅。
     func openNetworkResources() {
-        if let firstProxy = proxies.first {
-            selection = .proxy(firstProxy.id)
-        } else if let firstSubscription = subscriptions.first {
-            selection = .subscription(firstSubscription.id)
-        } else {
-            selection = .networkResources
-        }
+        if let firstProxy = proxies.first { selection = .proxy(firstProxy.id) }
+        else if let firstSubscription = subscriptions.first { selection = .subscription(firstSubscription.id) }
+        else { selection = .networkResources }
     }
 
     /// 在环境详情与「代理与订阅」工作台之间切换，返回时尽量恢复上次选中的环境。
     func toggleNetworkResources() {
-        if isViewingNetworkResources {
-            if let lastID = lastSelectedProfileID, profile(lastID) != nil {
-                selection = .profile(lastID)
-            } else if let first = profiles.first {
-                selection = .profile(first.id)
-            } else {
-                selection = nil
-            }
-        } else {
-            openNetworkResources()
-        }
+        if isViewingNetworkResources { restoreLastSelectedProfile() }
+        else { openNetworkResources() }
+    }
+
+    func restoreLastSelectedProfile() {
+        if let lastID = lastSelectedProfileID, profile(lastID) != nil { selection = .profile(lastID) }
+        else if let first = profiles.first { selection = .profile(first.id) }
+        else { selection = nil }
     }
 
     func runState(_ id: UUID) -> RunState {

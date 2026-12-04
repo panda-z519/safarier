@@ -20,7 +20,7 @@ struct NetworkResourcesView: View {
             return .proxies
         case .subscription:
             return .subscriptions
-        case .networkResources, .profile, nil:
+        case .networkResources, .profile, .extensions, nil:
             return emptyTab
         }
     }

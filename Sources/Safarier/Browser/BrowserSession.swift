@@ -14,6 +14,11 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     let outboundDescription: String
     let configuration: WKWebViewConfiguration
     let extensionRuntime: (any WebExtensionRuntimeProtocol)?
+    private var extensionBridgeStorage: AnyObject?
+    @available(macOS 15.4, *)
+    var extensionBridge: BrowserExtensionBridge? {
+        extensionBridgeStorage as? BrowserExtensionBridge
+    }
     let device: MacDeviceModel?
     let isPrivate: Bool
     let accent: NSColor
@@ -42,6 +47,8 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     private var closedHistory = ClosedItemStack()
     /// 正在整窗批量关闭中的标签控制器，防止 windowWillClose 拆散重复记入关闭栈。
     private var closingWindowBatch: Set<ObjectIdentifier> = []
+    /// 正在整窗批量关闭中的标签控制器集合（供扩展事件准确上报 `windowIsClosing`）。
+    private var closingExtensionWindowBatch: Set<ObjectIdentifier> = []
     var closedItems: [ClosedItem] { closedHistory.items }
     /// 兼容视图：按关闭顺序展开的可恢复网址列表（供诊断与既有测试使用）。
     var closedTabURLs: [URL] { closedHistory.allURLs }
@@ -57,6 +64,10 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     /// 写入或撤销启动页签后广播跨进程同步通知（测试可注入拦截）。
     var onProfilesDidChange: (String) -> Void = { scope in
         ProfilesSyncNotification.post(scope: scope)
+    }
+    /// 扩展库或启用态变更后广播跨进程同步通知（测试可注入拦截）。
+    var onExtensionsDidChange: (String) -> Void = { scope in
+        ExtensionsSyncNotification.post(scope: scope)
     }
 
     /// 和管理器里环境头像一样的配色（按 id 固定），方便认出窗口属于哪个环境。
@@ -102,6 +113,9 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         }
         self.startPageDetails = details
         super.init()
+        if #available(macOS 15.4, *), let runtime = output.extensionRuntime as? WebExtensionRuntime {
+            extensionBridgeStorage = BrowserExtensionBridge(session: self, runtime: runtime)
+        }
         downloads.onChange = { [weak self] in self?.controllers.forEach { $0.downloadsChanged() } }
     }
 
@@ -146,6 +160,7 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         let controller = makeController(configuration: nil, contentSize: host.window.contentLayoutRect.size)
         attachTab(controller, after: host)
         show(controller, url: url, popup: false, background: true)
+        notifyExtensionTabOpened(controller, inWindowOf: host, active: false)
         return controller
     }
 
@@ -168,47 +183,72 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     }
 
     /// 新窗口。`configuration` 来自网页的 window.open（必须用它，opener 关系才在）；`contentSize` 是弹窗要求的尺寸。
+    /// `alignPopup` 为 false 时用于打开扩展内部页面（直接复用扩展专属配置并调用 `controller.load`）。
     @discardableResult
-    func openWindow(url: URL?, configuration popupConfiguration: WKWebViewConfiguration? = nil, contentSize: NSSize? = nil, background: Bool = false) -> BrowserWindowController {
+    func openWindow(
+        url: URL?,
+        configuration popupConfiguration: WKWebViewConfiguration? = nil,
+        contentSize: NSSize? = nil,
+        isPopup: Bool? = nil,
+        alignPopup: Bool = true,
+        background: Bool = false
+    ) -> BrowserWindowController {
         // 级联的参照窗口要在新窗口建出来之前取；当前是源代码窗口时退回最前面的浏览窗口，一个都没有就居中。
         let anchor = (keyController ?? frontmostController)?.window
-        let controller = makeController(configuration: popupConfiguration, contentSize: contentSize ?? newWindowContentSize())
+        let controller = makeController(
+            configuration: popupConfiguration,
+            contentSize: contentSize ?? newWindowContentSize(),
+            isPopup: isPopup,
+            alignPopup: alignPopup
+        )
         if let anchor {
             controller.window.setFrameTopLeftPoint(anchor.cascadeTopLeft(from: NSPoint(x: anchor.frame.minX, y: anchor.frame.maxY)))
         } else {
             controller.window.center()
         }
+        // 先向扩展控制器登记新窗口与标签，再激活窗口，避免 windowDidBecomeKey 抢先触发造成事件乱序或孤儿窗口。
+        notifyExtensionWindowOpened(controller)
         // 系统设置「首选标签页打开文稿」为「始终」时，.automatic 会把新窗口并进当前窗口当标签：
         // 显示前临时禁止合并，显示后恢复（⌘T、拖动合并、合并所有窗口照常），⌘N 永远是独立窗口。
         controller.window.tabbingMode = .disallowed
-        if background {
-            controller.window.orderBack(nil)
-        } else {
-            controller.window.makeKeyAndOrderFront(nil)
-        }
+        if background { controller.window.orderBack(nil) } else { controller.window.makeKeyAndOrderFront(nil) }
         controller.window.tabbingMode = .automatic
-        show(controller, url: url, popup: popupConfiguration != nil, background: background)
+        show(controller, url: url, popup: alignPopup && popupConfiguration != nil, background: background)
+        if !background && controller.window.isKeyWindow { notifyExtensionControllerFocused(controller) }
         return controller
     }
 
     /// 在 `host` 所在窗口里加一个标签。`background` 为 true 时不切过去（⌘点按链接）。
+    /// `alignPopup` 为 false 时用于以扩展专属配置打开扩展内部页面（如选项页）。
     @discardableResult
-    func openTab(in host: BrowserWindowController?, url: URL?, configuration popupConfiguration: WKWebViewConfiguration? = nil, background: Bool = false) -> BrowserWindowController {
-        guard let host else { return openWindow(url: url, configuration: popupConfiguration, background: background) }
-        let controller = makeController(configuration: popupConfiguration, contentSize: host.window.contentLayoutRect.size)
+    func openTab(
+        in host: BrowserWindowController?,
+        url: URL?,
+        configuration popupConfiguration: WKWebViewConfiguration? = nil,
+        isPopup: Bool? = nil,
+        alignPopup: Bool = true,
+        background: Bool = false
+    ) -> BrowserWindowController {
+        guard let host else {
+            return openWindow(url: url, configuration: popupConfiguration, isPopup: isPopup, alignPopup: alignPopup, background: background)
+        }
+        let controller = makeController(
+            configuration: popupConfiguration,
+            contentSize: host.window.contentLayoutRect.size,
+            isPopup: isPopup,
+            alignPopup: alignPopup
+        )
         attachTab(controller, after: host)
+        // 先登记新标签再切换窗口焦点，确保 didOpenTab 严格先于 didActivateTab / didFocusWindow。
+        notifyExtensionTabOpened(controller, inWindowOf: host, active: !background)
         // 显式设选中的标签：后台打开时留在原标签，前台打开时切到新标签。
         host.window.tabGroup?.selectedWindow = background ? host.window : controller.window
         if background {
-            if host.window.isKeyWindow {
-                host.window.makeKeyAndOrderFront(nil)
-            } else {
-                host.window.orderBack(nil)
-            }
+            if host.window.isKeyWindow { host.window.makeKeyAndOrderFront(nil) } else { host.window.orderBack(nil) }
         } else {
             controller.window.makeKeyAndOrderFront(nil)
         }
-        show(controller, url: url, popup: popupConfiguration != nil, background: background)
+        show(controller, url: url, popup: alignPopup && popupConfiguration != nil, background: background)
         return controller
     }
 
@@ -220,9 +260,15 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         if !background { controller.window.makeFirstResponder(controller.webView) }
     }
 
-    private func makeController(configuration popupConfiguration: WKWebViewConfiguration?, contentSize: NSSize) -> BrowserWindowController {
-        let webView = makeWebView(configuration: popupConfiguration)
-        let controller = BrowserWindowController(session: self, webView: webView, contentSize: contentSize, isPopup: popupConfiguration != nil)
+    private func makeController(
+        configuration customConfiguration: WKWebViewConfiguration?,
+        contentSize: NSSize,
+        isPopup: Bool? = nil,
+        alignPopup: Bool = true
+    ) -> BrowserWindowController {
+        let resolvedPopup = isPopup ?? (customConfiguration != nil)
+        let webView = makeWebView(configuration: customConfiguration, alignPopup: alignPopup)
+        let controller = BrowserWindowController(session: self, webView: webView, contentSize: contentSize, isPopup: resolvedPopup)
         if let deviceSimulation {
             let state = deviceSimulation.apply(to: webView)
             if deviceSimulationState == nil {
@@ -239,10 +285,10 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         return controller
     }
 
-    private func makeWebView(configuration popupConfiguration: WKWebViewConfiguration?) -> BrowserWebView {
+    private func makeWebView(configuration customConfiguration: WKWebViewConfiguration?, alignPopup: Bool = true) -> BrowserWebView {
         // 网页打开的视图必须原样用 WebKit 交来的配置（window.opener 在里面），只在它上面补齐页面级设置。
-        if let popupConfiguration { alignPopupConfiguration(popupConfiguration) }
-        let webView = BrowserWebView(frame: NSRect(origin: .zero, size: Self.defaultContentSize), configuration: popupConfiguration ?? configuration)
+        if alignPopup, let customConfiguration { alignPopupConfiguration(customConfiguration) }
+        let webView = BrowserWebView(frame: NSRect(origin: .zero, size: Self.defaultContentSize), configuration: customConfiguration ?? configuration)
         webView.allowsBackForwardNavigationGestures = true
         webView.allowsMagnification = true
         webView.isInspectable = inspectable
@@ -324,7 +370,77 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     var openControllers: [BrowserWindowController] { controllers }
 
     func controllerClosed(_ controller: BrowserWindowController) {
+        // 先从活跃控制器列表移除，再通知扩展桥接清理，防止 reconcileWindows() 把正在关闭的标签重新复活。
         controllers.removeAll { $0 === controller }
+        let batchClosing = closingExtensionWindowBatch.remove(ObjectIdentifier(controller)) != nil
+        if #available(macOS 15.4, *) {
+            extensionBridge?.willCloseController(controller, batchWindowClosing: batchClosing)
+        }
+    }
+
+    // MARK: - 扩展生命周期同步
+
+    func notifyExtensionWindowOpened(_ controller: BrowserWindowController) {
+        if #available(macOS 15.4, *) { extensionBridge?.didOpenWindow(controller) }
+    }
+
+    func notifyExtensionTabOpened(_ controller: BrowserWindowController, inWindowOf host: BrowserWindowController, active: Bool) {
+        if #available(macOS 15.4, *) { extensionBridge?.didOpenTab(controller, inWindowOf: host, active: active) }
+    }
+
+    func notifyExtensionControllerFocused(_ controller: BrowserWindowController) {
+        if #available(macOS 15.4, *) { extensionBridge?.didFocusController(controller) }
+    }
+
+    @available(macOS 15.4, *)
+    func notifyExtensionTabProperties(_ properties: WKWebExtension.TabChangedProperties, for controller: BrowserWindowController) {
+        extensionBridge?.didChangeTabProperties(properties, for: controller)
+    }
+
+    func refreshAllExtensionToolbars(includeSheets: Bool = true) {
+        for controller in controllers {
+            controller.refreshExtensionToolbar()
+            if includeSheets {
+                controller.extensionsSheet?.reloadFromExternalChange()
+            }
+        }
+    }
+
+    func notifyExtensionsChanged() {
+        onExtensionsDidChange(ExtensionsSyncNotification.workspaceScope(for: workspace.root))
+    }
+
+    @discardableResult
+    func openExtensionOptionsPage(for recordID: UUID, preferredHost: BrowserWindowController? = nil) -> BrowserWindowController? {
+        if #available(macOS 15.4, *) {
+            return extensionBridge?.openOptionsPage(for: recordID, preferredHost: preferredHost)
+        }
+        return nil
+    }
+
+    /// 在当前环境启用并立即热加载指定扩展，同步通知环境管理器刷新。
+    @discardableResult
+    func enableAndLoadExtension(id: UUID) async throws -> SafarierExtensionRecord? {
+        try workspace.enableExtension(id, for: profile.id)
+        notifyExtensionsChanged()
+        let record = try workspace.extensionRecords().first(where: { $0.id == id })
+        if let record, let runtime = extensionRuntime {
+            await runtime.load(record)
+        } else {
+            refreshAllExtensionToolbars()
+        }
+        return record
+    }
+
+    /// 在当前环境停用并立即热卸载指定扩展，同步通知环境管理器并刷新全部浏览窗口工具栏。
+    func disableAndUnloadExtension(id: UUID) throws {
+        try workspace.disableExtension(id, for: profile.id)
+        notifyExtensionsChanged()
+        let hadTrackedRuntime = extensionRuntime?.states[id] != nil
+        extensionRuntime?.unload(id)
+        if extensionRuntime == nil || !hadTrackedRuntime {
+            refreshAllExtensionToolbars()
+        }
     }
 
     // MARK: - 最近关闭的窗口与标签
@@ -348,7 +464,11 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         }
         let batchIDs = group.map(ObjectIdentifier.init)
         closingWindowBatch.formUnion(batchIDs)
-        defer { closingWindowBatch.subtract(batchIDs) }
+        closingExtensionWindowBatch.formUnion(batchIDs)
+        defer {
+            closingWindowBatch.subtract(batchIDs)
+            closingExtensionWindowBatch.subtract(batchIDs)
+        }
         for controller in group where controller.window !== hostWindow {
             controller.window.close()
         }
@@ -433,8 +553,13 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         if restored.count > 1 {
             first.window.tabGroup?.selectedWindow = active.window
         }
+        notifyExtensionWindowOpened(first)
+        for next in restored.dropFirst() {
+            notifyExtensionTabOpened(next, inWindowOf: first, active: next === active)
+        }
         active.window.makeKeyAndOrderFront(nil)
         active.load(closedWindow.urls[selectedIndex])
+        notifyExtensionControllerFocused(active)
         return active
     }
 
@@ -598,35 +723,20 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
 
     @objc func newWindow(_ sender: Any?) { openWindow(url: nil) }
     /// 当前是源代码窗口时，⌘T / ⌘L 交给最前面的浏览窗口；一个浏览窗口都没有才新建窗口。
-    @objc func newTab(_ sender: Any?) {
-        if let host = frontmostController {
-            openTab(in: host, url: nil)
-        } else {
-            openWindow(url: nil)
-        }
-    }
+    @objc func newTab(_ sender: Any?) { openTab(in: frontmostController, url: nil) }
     @objc func focusLocation(_ sender: Any?) {
-        if let host = frontmostController {
-            host.window.makeKeyAndOrderFront(nil)
-            host.focusLocation(sender)
-        } else {
-            openWindow(url: nil)
-        }
+        guard let host = frontmostController else { openWindow(url: nil); return }
+        host.window.makeKeyAndOrderFront(nil)
+        host.focusLocation(sender)
     }
     @objc func reopenClosedTab(_ sender: Any?) { reopenLastClosed(in: nil) }
     @objc func performUndo(_ sender: Any?) { reopenLastClosed(in: nil) }
     @objc func restoreLastSession(_ sender: Any?) { restoreLastSession(in: nil) }
     /// 没有浏览窗口时：⌘Y 新开一个窗口显示历史记录，最近访问在新窗口里打开。
-    @objc func showHistory(_ sender: Any?) {
-        (frontmostController ?? openWindow(url: nil)).displayHistory()
-    }
+    @objc func showHistory(_ sender: Any?) { (frontmostController ?? openWindow(url: nil)).displayHistory() }
     @objc func openHistoryEntry(_ sender: Any?) {
         guard let url = (sender as? NSMenuItem)?.representedObject as? URL else { return }
-        if let host = frontmostController {
-            host.openURL(url)
-        } else {
-            openWindow(url: url)
-        }
+        if let host = frontmostController { host.openURL(url) } else { openWindow(url: url) }
     }
     @objc func clearHistory(_ sender: Any?) {
         if let host = frontmostController { return host.clearHistory(sender) }
@@ -634,9 +744,7 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     }
     @objc func cycleWindowsForward(_ sender: Any?) { cycleWindows(forward: true) }
     @objc func cycleWindowsBackward(_ sender: Any?) { cycleWindows(forward: false) }
-    @objc func openManager(_ sender: Any?) {
-        ManagerLauncher.openOrWakeManager(workspace: workspace)
-    }
+    @objc func openManager(_ sender: Any?) { ManagerLauncher.openOrWakeManager(workspace: workspace) }
 
     // MARK: - ⌘D 启动页签写入与撤销
 
@@ -652,72 +760,64 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         position: StartupTabInsertionPosition,
         reenableTabID: UUID? = nil
     ) throws -> StartupTabSaveResult {
-        do {
-            let result = try workspace.profiles.mutate(id: profile.id) { persisted -> StartupTabSaveResult in
-                if let reenableTabID,
-                   let existingIndex = persisted.startupTabs.firstIndex(where: { $0.id == reenableTabID && !$0.isEnabled }) {
-                    var tab = persisted.startupTabs[existingIndex]
-                    tab.isEnabled = true
-                    if position == .home && existingIndex != 0 {
-                        persisted.startupTabs.remove(at: existingIndex)
-                        persisted.startupTabs.insert(tab, at: 0)
-                    } else {
-                        persisted.startupTabs[existingIndex] = tab
-                    }
-                    return StartupTabSaveResult(
-                        undoToken: .reenabled(tabID: tab.id, previousIndex: existingIndex),
-                        totalCount: persisted.startupTabs.count,
-                        wasReenabled: true,
-                        setAsHome: position == .home,
-                        updatedTabs: persisted.startupTabs
-                    )
-                }
-
-                let newTab = StartupTab(url: url, isEnabled: true)
-                if position == .home {
-                    persisted.startupTabs.insert(newTab, at: 0)
+        let result = try mutateStartupTabs { persisted -> StartupTabSaveResult in
+            if let reenableTabID,
+               let existingIndex = persisted.startupTabs.firstIndex(where: { $0.id == reenableTabID && !$0.isEnabled }) {
+                var tab = persisted.startupTabs[existingIndex]
+                tab.isEnabled = true
+                if position == .home && existingIndex != 0 {
+                    persisted.startupTabs.remove(at: existingIndex)
+                    persisted.startupTabs.insert(tab, at: 0)
                 } else {
-                    persisted.startupTabs.append(newTab)
+                    persisted.startupTabs[existingIndex] = tab
                 }
                 return StartupTabSaveResult(
-                    undoToken: .added(tabID: newTab.id),
+                    undoToken: .reenabled(tabID: tab.id, previousIndex: existingIndex),
                     totalCount: persisted.startupTabs.count,
-                    wasReenabled: false,
+                    wasReenabled: true,
                     setAsHome: position == .home,
                     updatedTabs: persisted.startupTabs
                 )
             }
-            profile.startupTabs = result.updatedTabs
-            onProfilesDidChange(ProfilesSyncNotification.workspaceScope(for: workspace.root))
-            return result
-        } catch RepositoryError.notFound {
-            throw StartupTabShortcutError.profileNotFound
-        } catch {
-            throw StartupTabShortcutError.saveFailed(error.localizedDescription)
+            let newTab = StartupTab(url: url, isEnabled: true)
+            if position == .home { persisted.startupTabs.insert(newTab, at: 0) } else { persisted.startupTabs.append(newTab) }
+            return StartupTabSaveResult(
+                undoToken: .added(tabID: newTab.id),
+                totalCount: persisted.startupTabs.count,
+                wasReenabled: false,
+                setAsHome: position == .home,
+                updatedTabs: persisted.startupTabs
+            )
         }
+        profile.startupTabs = result.updatedTabs
+        return result
     }
 
     /// 原子回滚最近一次 ⌘D 启动页签写入（按 tabID 精准撤销，不影响管理器期间修改的其他条目）。
     @discardableResult
     func undoStartupTabChange(_ token: StartupTabUndoToken) throws -> [StartupTab] {
-        do {
-            let updatedTabs = try workspace.profiles.mutate(id: profile.id) { persisted -> [StartupTab] in
-                switch token {
-                case .added(let tabID):
-                    persisted.startupTabs.removeAll { $0.id == tabID }
-                case .reenabled(let tabID, let previousIndex):
-                    if let currentIndex = persisted.startupTabs.firstIndex(where: { $0.id == tabID }) {
-                        var tab = persisted.startupTabs.remove(at: currentIndex)
-                        tab.isEnabled = false
-                        let targetIndex = min(max(0, previousIndex), persisted.startupTabs.count)
-                        persisted.startupTabs.insert(tab, at: targetIndex)
-                    }
+        let updatedTabs = try mutateStartupTabs { persisted -> [StartupTab] in
+            switch token {
+            case .added(let tabID):
+                persisted.startupTabs.removeAll { $0.id == tabID }
+            case .reenabled(let tabID, let previousIndex):
+                if let currentIndex = persisted.startupTabs.firstIndex(where: { $0.id == tabID }) {
+                    var tab = persisted.startupTabs.remove(at: currentIndex)
+                    tab.isEnabled = false
+                    persisted.startupTabs.insert(tab, at: min(max(0, previousIndex), persisted.startupTabs.count))
                 }
-                return persisted.startupTabs
             }
-            profile.startupTabs = updatedTabs
+            return persisted.startupTabs
+        }
+        profile.startupTabs = updatedTabs
+        return updatedTabs
+    }
+
+    private func mutateStartupTabs<T>(_ body: (inout Profile) -> T) throws -> T {
+        do {
+            let output = try workspace.profiles.mutate(id: profile.id, body)
             onProfilesDidChange(ProfilesSyncNotification.workspaceScope(for: workspace.root))
-            return updatedTabs
+            return output
         } catch RepositoryError.notFound {
             throw StartupTabShortcutError.profileNotFound
         } catch {
@@ -726,13 +826,12 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     }
 
     /// 打开后右键菜单里有「检查元素」。对网页不可见。
-    @objc func toggleInspectable(_ sender: Any?) {
-        setInspectable(!inspectable)
-    }
+    @objc func toggleInspectable(_ sender: Any?) { setInspectable(!inspectable) }
 
     /// 改所有已开标签的 isInspectable 和 developerExtras；之后新开的窗口在 makeWebView 里跟着这个值。
     func setInspectable(_ value: Bool) {
         inspectable = value
+        extensionRuntime?.setInspectable(value)
         WebViewSPI.setDeveloperExtrasEnabled(value, on: configuration.preferences)
         controllers.forEach {
             $0.webView.isInspectable = value
@@ -805,6 +904,7 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     func applicationWillTerminate(_ notification: Notification) {
         // ⌘Q 时窗口都还开着：记下全部标签。关掉最后一个窗口时已经在关窗口那里记过了。
         if !controllers.isEmpty { saveLastSession(openTabURLs) }
+        if #available(macOS 15.4, *) { extensionBridge?.shutdown() }
         history.flush()
         stopAgentBridge()
         RunnerMain.stopSingbox()

@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 import WebKit
 import SafarierCore
 import SafarierWebKit
@@ -53,12 +54,19 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     private(set) var historyPage: HistoryPageView?
     /// 当前标签正显示历史记录（盖在网页上，下面的网页保留）。
     private(set) var showingHistory = false
-    /// 正在显示的关闭确认 / 清除历史确认 / 添加启动页签表单（测试用）。
+    /// 正在显示的关闭确认 / 清除历史确认 / 添加启动页签表单 / 扩展管理面板（测试用）。
     private(set) var closeConfirmation: NSAlert?
     private(set) var clearHistoryConfirmation: NSAlert?
     private(set) var addStartupTabSheet: AddStartupTabSheetController?
+    var extensionsSheet: BrowserExtensionsSheetController?
     private(set) var startupTabToast: StartupTabToastView?
     private var toastDismissWorkItem: DispatchWorkItem?
+    /// 工具栏上的动态扩展按钮容器；零扩展时不插入工具栏，保持空态清爽。
+    let extensionsToolbarContainer = ExtensionToolbarContainerView()
+    /// 最近一次扩展加载/操作反馈文案（测试用）。
+    var lastExtensionMessage: String?
+    /// 可注入的扩展消息展示钩子（单测使用，避免卡在模态 NSAlert）。
+    var extensionMessagePresenter: ((String) -> Void)?
 
     struct NavigationDiagnostics: Equatable {
         /// 最近一次主框架响应的 HTTP 状态码；新导航开始时清空，非 HTTP 响应（about:、出错页）没有。
@@ -70,12 +78,13 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         var lastErrorCode: Int?
     }
 
-    private enum Item {
+    enum Item {
         static let profile = NSToolbarItem.Identifier("profile")
         static let back = NSToolbarItem.Identifier("back")
         static let forward = NSToolbarItem.Identifier("forward")
         static let privacyReport = NSToolbarItem.Identifier("privacyReport")
         static let address = NSToolbarItem.Identifier("address")
+        static let extensions = NSToolbarItem.Identifier("extensions")
         static let share = NSToolbarItem.Identifier("share")
         static let downloads = NSToolbarItem.Identifier("downloads")
         static let newTab = NSToolbarItem.Identifier("newTab")
@@ -117,6 +126,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         toolbar.allowsUserCustomization = false
         toolbar.centeredItemIdentifiers = [Item.address]
         window.toolbar = toolbar
+        refreshExtensionToolbar()
 
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -185,9 +195,33 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
 
     private func observe() {
         observations = [
-            webView.observe(\.url, options: [.new]) { [weak self] _, _ in MainActor.assumeIsolated { self?.updateState() } },
-            webView.observe(\.title, options: [.new]) { [weak self] _, _ in MainActor.assumeIsolated { self?.titleChanged() } },
-            webView.observe(\.isLoading, options: [.new]) { [weak self] _, _ in MainActor.assumeIsolated { self?.updateState() } },
+            webView.observe(\.url, options: [.new]) { [weak self] _, _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.updateState()
+                    if #available(macOS 15.4, *) {
+                        self.session.notifyExtensionTabProperties(.URL, for: self)
+                    }
+                }
+            },
+            webView.observe(\.title, options: [.new]) { [weak self] _, _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.titleChanged()
+                    if #available(macOS 15.4, *) {
+                        self.session.notifyExtensionTabProperties(.title, for: self)
+                    }
+                }
+            },
+            webView.observe(\.isLoading, options: [.new]) { [weak self] _, _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.updateState()
+                    if #available(macOS 15.4, *) {
+                        self.session.notifyExtensionTabProperties(.loading, for: self)
+                    }
+                }
+            },
             webView.observe(\.estimatedProgress, options: [.new]) { [weak self] _, _ in MainActor.assumeIsolated { self?.updateProgress() } },
             webView.observe(\.hasOnlySecureContent, options: [.new]) { [weak self] _, _ in MainActor.assumeIsolated { self?.updateState() } },
             webView.observe(\.canGoBack, options: [.new]) { [weak self] _, _ in MainActor.assumeIsolated { self?.window.toolbar?.validateVisibleItems() } },
@@ -477,52 +511,6 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         operation.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
     }
 
-    @objc func loadExtension(_ sender: Any?) {
-        let panel = NSOpenPanel()
-        panel.title = L10n.text("加载扩展")
-        panel.message = L10n.text("选择包含 manifest.json 的扩展目录或 .appex 扩展包")
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = true
-        panel.allowsMultipleSelection = false
-        panel.beginSheetModal(for: window) { [weak self] response in
-            guard let self, response == .OK, let url = panel.url else { return }
-            do {
-                let record = try self.session.workspace.importExtension(from: url)
-                try self.session.workspace.enableExtension(record.id, for: self.session.profile.id)
-                Task { @MainActor in
-                    if let runtime = self.session.extensionRuntime {
-                        await runtime.load(record)
-                        self.presentExtensionMessage(L10n.text("已加载扩展：%@", record.name))
-                    } else {
-                        self.presentExtensionMessage(L10n.text("已安装扩展：%@；当前 WebKit 不提供扩展运行时，重启环境后仍会保留。", record.name))
-                    }
-                }
-            } catch {
-                self.presentExtensionMessage(L10n.text("扩展加载失败：%@", error.localizedDescription))
-            }
-        }
-    }
-
-    @objc func manageExtensions(_ sender: Any?) {
-        do {
-            let records = try session.workspace.extensionRecords()
-            let enabled = Set(try session.workspace.enabledExtensions(for: session.profile.id).map(\.id))
-            let text = records.isEmpty ? L10n.text("当前没有已安装扩展。") : records.map { record in
-                L10n.text("%@ %@ — %@", record.name, record.version, enabled.contains(record.id) ? L10n.text("已启用") : L10n.text("未启用"))
-            }.joined(separator: "\n")
-            presentExtensionMessage(text)
-        } catch {
-            presentExtensionMessage(L10n.text("无法读取扩展列表：%@", error.localizedDescription))
-        }
-    }
-
-    private func presentExtensionMessage(_ text: String) {
-        let alert = NSAlert()
-        alert.messageText = L10n.text("Safarier 扩展")
-        alert.informativeText = text
-        alert.addButton(withTitle: L10n.text("好"))
-        alert.beginSheetModal(for: window)
-    }
     @objc func showFind(_ sender: Any?) {
         findBar.isHidden = false
         window.makeFirstResponder(findBar.searchField)
@@ -566,12 +554,15 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     @objc func actualSizePage(_ sender: Any?) {
         webView.pageZoom = 1
         WebViewSPI.setTextZoomFactor(1, on: webView)
+        if #available(macOS 15.4, *) { session.notifyExtensionTabProperties(.zoomFactor, for: self) }
     }
     @objc func zoomInPage(_ sender: Any?) {
         webView.pageZoom = Self.zoomLevels.first { $0 > webView.pageZoom + 0.001 } ?? webView.pageZoom
+        if #available(macOS 15.4, *) { session.notifyExtensionTabProperties(.zoomFactor, for: self) }
     }
     @objc func zoomOutPage(_ sender: Any?) {
         webView.pageZoom = Self.zoomLevels.last { $0 < webView.pageZoom - 0.001 } ?? webView.pageZoom
+        if #available(macOS 15.4, *) { session.notifyExtensionTabProperties(.zoomFactor, for: self) }
     }
     /// ⌥⌘+ / ⌥⌘-：只放大缩小文字（原生引擎桥接），档位和页面缩放一样。
     @objc func zoomTextIn(_ sender: Any?) { stepTextZoom(up: true) }
@@ -876,7 +867,10 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         guard let target = Self.tab(number: number, in: tabs) else { return }
         window.tabGroup?.selectedWindow = target
         target.makeKeyAndOrderFront(nil)
-        session.openControllers.first { $0.window === target }?.loadDeferredIfNeeded()
+        if let targetController = session.openControllers.first(where: { $0.window === target }) {
+            targetController.loadDeferredIfNeeded()
+            session.notifyExtensionControllerFocused(targetController)
+        }
     }
 
     static func tab<T>(number: Int, in tabs: [T]) -> T? {
@@ -996,7 +990,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        toolbarDefaultItemIdentifiers(toolbar) + [Item.downloads]
+        toolbarDefaultItemIdentifiers(toolbar) + [Item.extensions, Item.downloads]
     }
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
@@ -1020,6 +1014,14 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
             item.isBordered = false
             item.label = L10n.text("地址")
             item.visibilityPriority = .high
+            return item
+        case Item.extensions:
+            let item = NSToolbarItem(itemIdentifier: identifier)
+            item.view = extensionsToolbarContainer
+            // 与相邻的隐私报告按钮一致，使用系统原生工具栏边框/玻璃胶囊外观。
+            item.isBordered = true
+            item.label = L10n.text("扩展")
+            item.toolTip = L10n.text("扩展")
             return item
         case Item.share:
             let item = NSSharingServicePickerToolbarItem(itemIdentifier: identifier)
@@ -1059,6 +1061,13 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         session.syncTabGroupMembers(for: window)
         loadDeferredIfNeeded()
         focusAddressIfWanted()
+        session.notifyExtensionControllerFocused(self)
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        if #available(macOS 15.4, *) {
+            session.notifyExtensionTabProperties(.size, for: self)
+        }
     }
 
     /// 只有空白的新标签 / 新窗口才把焦点放进地址栏；网页打开的视图、已经开始载入的标签不抢焦点。
@@ -1108,6 +1117,8 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     func windowWillClose(_ notification: Notification) {
         addStartupTabSheet?.dismiss(result: nil)
         addStartupTabSheet = nil
+        extensionsSheet?.dismiss()
+        extensionsSheet = nil
         dismissStartupTabToast()
         session.recordClosingController(self)
         observations.removeAll()

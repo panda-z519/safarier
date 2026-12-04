@@ -1,0 +1,496 @@
+import CryptoKit
+import Darwin
+import Foundation
+
+/// Userscripts 兼容原生消息宿主的持久化配置（全局共用同一套脚本目录与开关，便于在多环境间共享脚本）。
+public struct UserscriptsHostSettings: Codable, Equatable, Sendable {
+    public var saveLocationPath: String?
+    public var isActive: Bool
+    public var disabledFilenames: [String]
+    public var blacklist: [String]
+
+    public init(saveLocationPath: String? = nil, isActive: Bool = true, disabledFilenames: [String] = [], blacklist: [String] = []) {
+        self.saveLocationPath = saveLocationPath
+        self.isActive = isActive
+        self.disabledFilenames = disabledFilenames
+        self.blacklist = blacklist
+    }
+}
+
+/// Userscripts 脚本目录当前状态（供管理器展示已加载脚本数与一键关联原版目录）。
+public struct UserscriptsDirectoryStatus: Equatable, Sendable {
+    public let directoryURL: URL
+    public let scriptCount: Int
+    public let isCustomDirectory: Bool
+    public let detectedRestrictedNativeContainer: Bool
+    public let suggestedNativeContainerURL: URL?
+    public let nativeAppURL: URL?
+
+    public init(
+        directoryURL: URL, scriptCount: Int, isCustomDirectory: Bool,
+        detectedRestrictedNativeContainer: Bool, suggestedNativeContainerURL: URL?, nativeAppURL: URL? = nil
+    ) {
+        self.directoryURL = directoryURL
+        self.scriptCount = scriptCount
+        self.isCustomDirectory = isCustomDirectory
+        self.detectedRestrictedNativeContainer = detectedRestrictedNativeContainer
+        self.suggestedNativeContainerURL = suggestedNativeContainerURL
+        self.nativeAppURL = nativeAppURL
+    }
+}
+
+/// Userscripts 存储与缓存层：管理配置原子持久化、只读目录探测、mtime 脚本列表缓存、安全写删与远程 `@require` 本地缓存。
+internal final class UserscriptsStore: @unchecked Sendable {
+    private struct FileFingerprint: Equatable { let filename: String; let modificationDate: Date?; let fileSize: Int? }
+    private struct ScriptsCacheEntry {
+        let canonicalDirectoryPath: String
+        let directoryModDate: Date?
+        let fingerprints: [FileFingerprint]
+        let parsedByFilename: [String: (fingerprint: FileFingerprint, script: ParsedUserscriptFile)]
+        let scripts: [ParsedUserscriptFile]
+    }
+
+    let workspaceRoot, settingsURL, defaultScriptsDirectory, requireCacheDirectory, homeDirectory: URL
+    let fileManager: FileManager
+    var maxRequireCacheEntryBytes, maxRequireCacheTotalBytes: Int
+
+    private let lock = NSLock()
+    private var scriptsCache: ScriptsCacheEntry?
+    private var lastKnownGoodSettings: UserscriptsHostSettings?
+    private(set) var scriptsCacheHitCount: Int = 0
+
+    init(
+        workspaceRoot: URL,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        fileManager: FileManager = .default,
+        maxRequireCacheEntryBytes: Int = 2 * 1024 * 1024,
+        maxRequireCacheTotalBytes: Int = 20 * 1024 * 1024
+    ) {
+        self.workspaceRoot = workspaceRoot
+        self.settingsURL = workspaceRoot.appendingPathComponent("userscripts-host.json", isDirectory: false)
+        self.defaultScriptsDirectory = workspaceRoot.appendingPathComponent("userscripts", isDirectory: true)
+        self.requireCacheDirectory = workspaceRoot.appendingPathComponent("userscripts-require-cache", isDirectory: true)
+        self.homeDirectory = homeDirectory
+        self.fileManager = fileManager
+        self.maxRequireCacheEntryBytes = max(1, maxRequireCacheEntryBytes)
+        self.maxRequireCacheTotalBytes = max(1, maxRequireCacheTotalBytes)
+    }
+
+    func withLock<T>(_ body: () throws -> T) rethrows -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body()
+    }
+
+    // MARK: - 配置读写（区分不存在与读取/解码异常，绝不以空默认覆盖损坏配置）
+
+    func loadSettingsBestEffort() -> UserscriptsHostSettings {
+        withLock { (try? loadSettingsStrictUnlocked()) ?? lastKnownGoodSettings ?? UserscriptsHostSettings() }
+    }
+
+    func loadSettingsStrictUnlocked() throws -> UserscriptsHostSettings {
+        do {
+            let decoded = try JSONDecoder().decode(UserscriptsHostSettings.self, from: try Data(contentsOf: settingsURL))
+            lastKnownGoodSettings = decoded
+            return decoded
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return UserscriptsHostSettings()
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+            return UserscriptsHostSettings()
+        }
+    }
+
+    func saveSettingsUnlocked(_ settings: UserscriptsHostSettings) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try FileSystemSecurity.writePrivateAtomically(try encoder.encode(settings), to: settingsURL, fileManager: fileManager)
+        lastKnownGoodSettings = settings
+    }
+
+    @discardableResult
+    func mutateSettings(_ transform: (inout UserscriptsHostSettings) throws -> Void) throws -> UserscriptsHostSettings {
+        try withLock {
+            var settings = try loadSettingsStrictUnlocked()
+            try transform(&settings)
+            try saveSettingsUnlocked(settings)
+            return settings
+        }
+    }
+
+    func updateDisabledFilenameUnlocked(removing oldName: String, adding newName: String? = nil) {
+        guard var settings = try? loadSettingsStrictUnlocked() else { return }
+        var disabled = Set(settings.disabledFilenames)
+        guard disabled.remove(oldName) != nil else { return }
+        if let newName { disabled.insert(newName) }
+        settings.disabledFilenames = disabled.sorted()
+        try? saveSettingsUnlocked(settings)
+    }
+
+    // MARK: - 目录解析与纯只读状态查询
+
+    func currentScriptsDirectory() throws -> URL {
+        try withLock { try currentScriptsDirectoryUnlocked() }
+    }
+
+    /// 明确初始化/加载时在锁内解析目录：按需自动挂接原生可读脚本目录或创建 `0700` 默认目录。
+    func currentScriptsDirectoryUnlocked() throws -> URL {
+        try resolveScriptsDirectoryUnlocked(allowSideEffects: true)
+    }
+
+    /// 纯只读查询目录状态：严禁创建目录或改写 `userscripts-host.json`。
+    func directoryStatus() -> UserscriptsDirectoryStatus {
+        withLock {
+            let currentDir = (try? resolveScriptsDirectoryUnlocked(allowSideEffects: false)) ?? defaultScriptsDirectory
+            let isCustom = currentDir.resolvingSymlinksInPath().standardizedFileURL.path
+                != defaultScriptsDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+            let scriptCount = countScriptsLightly(in: currentDir)
+            let nativeProbe = (isCustom || scriptCount > 0) ? (false, nil as URL?) : probeNativeContainerAccess()
+            return UserscriptsDirectoryStatus(
+                directoryURL: currentDir, scriptCount: scriptCount, isCustomDirectory: isCustom,
+                detectedRestrictedNativeContainer: nativeProbe.0, suggestedNativeContainerURL: nativeProbe.1,
+                nativeAppURL: detectInstalledNativeUserscriptsApp()
+            )
+        }
+    }
+
+    private func resolveScriptsDirectoryUnlocked(allowSideEffects: Bool) throws -> URL {
+        var settings = allowSideEffects
+            ? try loadSettingsStrictUnlocked()
+            : ((try? loadSettingsStrictUnlocked()) ?? lastKnownGoodSettings ?? UserscriptsHostSettings())
+        if let customPath = settings.saveLocationPath?.trimmingCharacters(in: .whitespacesAndNewlines), !customPath.isEmpty {
+            let customURL = URL(fileURLWithPath: customPath, isDirectory: true)
+            var isDir: ObjCBool = false
+            if fileManager.fileExists(atPath: customURL.path, isDirectory: &isDir), isDir.boolValue { return customURL }
+            if allowSideEffects { throw CocoaError(.fileReadNoSuchFile) }
+            return defaultScriptsDirectory
+        }
+        if countScriptsLightly(in: defaultScriptsDirectory) == 0,
+           let detected = detectReadableNativeScriptsDirectoryUnlocked() {
+            if allowSideEffects { settings.saveLocationPath = detected.path; try? saveSettingsUnlocked(settings) }
+            return detected
+        }
+        if allowSideEffects { try FileSystemSecurity.ensurePrivateDirectory(defaultScriptsDirectory, fileManager: fileManager) }
+        return defaultScriptsDirectory
+    }
+
+    func setSaveLocation(_ directoryURL: URL) throws {
+        var isDir: ObjCBool = false
+        let standardized = directoryURL.standardizedFileURL
+        guard fileManager.fileExists(atPath: standardized.path, isDirectory: &isDir), isDir.boolValue else {
+            throw CocoaError(.fileReadNoSuchFile)
+        }
+        try withLock {
+            var settings = try loadSettingsStrictUnlocked()
+            settings.saveLocationPath = standardized.path
+            try saveSettingsUnlocked(settings)
+            scriptsCache = nil
+        }
+    }
+
+    // MARK: - 统一脚本加载与 mtime 内存缓存
+
+    func loadAllScripts() throws -> [ParsedUserscriptFile] {
+        try withLock { try loadAllScriptsUnlocked() }
+    }
+
+    func loadAllScriptsUnlocked() throws -> [ParsedUserscriptFile] {
+        let dir = try currentScriptsDirectoryUnlocked()
+        let canonicalDir = dir.resolvingSymlinksInPath().standardizedFileURL
+        let dirModDate = try? canonicalDir.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        let candidates = try scanScriptCandidatesUnlocked(in: dir, canonicalRoot: canonicalDir)
+        let fingerprints = candidates.map(\.fp)
+
+        if let cached = scriptsCache,
+           cached.canonicalDirectoryPath == canonicalDir.path,
+           cached.directoryModDate == dirModDate,
+           cached.fingerprints == fingerprints {
+            scriptsCacheHitCount += 1
+            return cached.scripts
+        }
+
+        let reusable = (scriptsCache?.canonicalDirectoryPath == canonicalDir.path)
+            ? (scriptsCache?.parsedByFilename ?? [:])
+            : [:]
+
+        var result: [ParsedUserscriptFile] = []
+        var nextParsedByFilename: [String: (fingerprint: FileFingerprint, script: ParsedUserscriptFile)] = [:]
+        result.reserveCapacity(candidates.count)
+        nextParsedByFilename.reserveCapacity(candidates.count)
+        for item in candidates {
+            if let prev = reusable[item.fp.filename], prev.fingerprint == item.fp {
+                result.append(prev.script)
+                nextParsedByFilename[item.fp.filename] = prev
+                continue
+            }
+            guard let data = try? Data(contentsOf: item.url), let text = String(data: data, encoding: .utf8),
+                  let parsed = UserscriptParser.parse(content: text, filename: item.fp.filename, fileURL: item.url, lastModified: item.fp.modificationDate ?? Date()) else {
+                continue
+            }
+            result.append(parsed)
+            nextParsedByFilename[item.fp.filename] = (item.fp, parsed)
+        }
+        scriptsCache = ScriptsCacheEntry(
+            canonicalDirectoryPath: canonicalDir.path,
+            directoryModDate: dirModDate,
+            fingerprints: fingerprints,
+            parsedByFilename: nextParsedByFilename,
+            scripts: result
+        )
+        return result
+    }
+
+    private func scanScriptCandidatesUnlocked(in dir: URL, canonicalRoot: URL) throws -> [(url: URL, fp: FileFingerprint)] {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileSizeKey]
+        let entries = try fileManager.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
+        var candidates: [(url: URL, fp: FileFingerprint)] = []
+        candidates.reserveCapacity(entries.count)
+        for url in entries {
+            let filename = url.lastPathComponent
+            // 统一口径：仅认可 .user.js 与 .user.css，避免误将 @require 依赖库计为正式用户脚本。
+            guard UserscriptParser.isUserscriptFilename(filename),
+                  let values = try? url.resourceValues(forKeys: keys),
+                  values.isRegularFile == true || values.isSymbolicLink == true,
+                  isSafeFileWithinDirectory(url, root: canonicalRoot) else { continue }
+            let meta: URLResourceValues
+            if values.isSymbolicLink == true {
+                guard let resolved = try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]),
+                      resolved.isRegularFile == true else { continue }
+                meta = resolved
+            } else {
+                meta = values
+            }
+            candidates.append((url, FileFingerprint(filename: filename, modificationDate: meta.contentModificationDate, fileSize: meta.fileSize)))
+        }
+        return candidates.sorted { $0.fp.filename.localizedStandardCompare($1.fp.filename) == .orderedAscending }
+    }
+
+    func findScriptUnlocked(identity: UserscriptIdentity) throws -> ParsedUserscriptFile? {
+        try loadAllScriptsUnlocked().first { $0.identityKey == identity }
+    }
+
+    func allocateFilenameUnlocked(name: String, namespace: String?, type: String, in directory: URL) throws -> String {
+        let preferred = UserscriptParser.sanitizedFilename(name: name, type: type)
+        if !fileManager.fileExists(atPath: (try validatedChildURL(filename: preferred, in: directory)).path) { return preferred }
+        for attempt in 0..<10_000 {
+            let candidate = UserscriptParser.disambiguatedFilename(name: name, namespace: namespace, type: type, collisionIndex: attempt)
+            if !fileManager.fileExists(atPath: (try validatedChildURL(filename: candidate, in: directory)).path) { return candidate }
+        }
+        throw CocoaError(.fileWriteFileExists)
+    }
+
+    // MARK: - 安全路径校验、原子写盘、重命名与删除
+
+    func validatedChildURL(filename: String, in directory: URL) throws -> URL {
+        guard !filename.isEmpty, !filename.contains("/"), !filename.contains("\\"),
+              !filename.contains("\0"), filename != ".", filename != ".." else {
+            throw CocoaError(.fileReadInvalidFileName)
+        }
+        let canonicalDir = directory.resolvingSymlinksInPath().standardizedFileURL
+        let candidate = directory.appendingPathComponent(filename, isDirectory: false).standardizedFileURL
+        guard FileSystemSecurity.isWithinCanonicalRoot(candidate.deletingLastPathComponent(), root: canonicalDir) else {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        if fileManager.fileExists(atPath: candidate.path) || (try? fileManager.destinationOfSymbolicLink(atPath: candidate.path)) != nil {
+            guard isSafeFileWithinDirectory(candidate, root: canonicalDir) else { throw CocoaError(.fileReadNoPermission) }
+        }
+        return candidate
+    }
+
+    /// 原子安全写盘：默认私有目录走 `FileSystemSecurity.writePrivateAtomically`；自定义目录走同目录 `0600` 临时文件 + `rename`。
+    func writeScriptAtomicallyUnlocked(_ content: String, to targetURL: URL, in directory: URL) throws {
+        let canonicalDir = directory.resolvingSymlinksInPath().standardizedFileURL
+        guard isSafeFileWithinDirectory(targetURL, root: canonicalDir) else { throw CocoaError(.fileWriteNoPermission) }
+        let data = Data(content.utf8)
+        if canonicalDir.path == defaultScriptsDirectory.resolvingSymlinksInPath().standardizedFileURL.path {
+            try FileSystemSecurity.writePrivateAtomically(data, to: targetURL, fileManager: fileManager)
+        } else {
+            let temp = directory.appendingPathComponent(".\(targetURL.lastPathComponent).\(UUID().uuidString).tmp")
+            var moved = false
+            defer { if !moved { try? fileManager.removeItem(at: temp) } }
+            guard fileManager.createFile(atPath: temp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+                throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: temp.path])
+            }
+            guard rename(temp.path, targetURL.path) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: targetURL.path])
+            }
+            moved = true
+        }
+        scriptsCache = nil
+    }
+
+    /// 兼容 APFS 大小写不敏感的重命名并原子写入；写入失败自动回滚文件名。
+    func renameAndWriteScriptUnlocked(
+        content: String, oldFilename: String?, targetFilename: String, isTemp: Bool, in dir: URL
+    ) throws -> (targetURL: URL, renamedFrom: String?) {
+        let targetURL = try validatedChildURL(filename: targetFilename, in: dir)
+        let existsErr = CocoaError(.fileWriteFileExists, userInfo: [NSLocalizedDescriptionKey: "A file named \(targetFilename) already exists"])
+        var renamedOldURL: URL?
+        var renamedCaseOnly = false
+        if !isTemp, let oldFilename, !oldFilename.isEmpty, oldFilename != targetFilename {
+            let oldURL = try validatedChildURL(filename: oldFilename, in: dir)
+            let isCaseOnly = oldFilename.lowercased() == targetFilename.lowercased()
+            if fileManager.fileExists(atPath: oldURL.path) {
+                if !isCaseOnly, fileManager.fileExists(atPath: targetURL.path) { throw existsErr }
+                try moveItemHandlingCaseOnlyRename(from: oldURL, to: targetURL, isCaseOnly: isCaseOnly, in: dir)
+                renamedOldURL = oldURL
+                renamedCaseOnly = isCaseOnly
+            } else if fileManager.fileExists(atPath: targetURL.path) { throw existsErr }
+        } else if isTemp, fileManager.fileExists(atPath: targetURL.path) { throw existsErr }
+
+        do { try writeScriptAtomicallyUnlocked(content, to: targetURL, in: dir) } catch {
+            if let oldURL = renamedOldURL {
+                try? moveItemHandlingCaseOnlyRename(from: targetURL, to: oldURL, isCaseOnly: renamedCaseOnly, in: dir)
+            }
+            throw error
+        }
+        return (targetURL, renamedOldURL != nil ? oldFilename : nil)
+    }
+
+    private func moveItemHandlingCaseOnlyRename(from sourceURL: URL, to destinationURL: URL, isCaseOnly: Bool, in dir: URL) throws {
+        if isCaseOnly {
+            let tempURL = dir.appendingPathComponent(".\(UUID().uuidString).rename.tmp")
+            try fileManager.moveItem(at: sourceURL, to: tempURL)
+            do { try fileManager.moveItem(at: tempURL, to: destinationURL) } catch {
+                try? fileManager.moveItem(at: tempURL, to: sourceURL)
+                throw error
+            }
+        } else {
+            try fileManager.moveItem(at: sourceURL, to: destinationURL)
+        }
+    }
+
+    func trashScriptUnlocked(filename: String) throws -> String? {
+        let dir = try currentScriptsDirectoryUnlocked()
+        let fileURL = try validatedChildURL(filename: filename, in: dir)
+        guard fileManager.fileExists(atPath: fileURL.path) else { return "File not found: \(filename)" }
+        do { try fileManager.trashItem(at: fileURL, resultingItemURL: nil) } catch { try fileManager.removeItem(at: fileURL) }
+        scriptsCache = nil
+        updateDisabledFilenameUnlocked(removing: filename)
+        return nil
+    }
+
+    // MARK: - 远程 @require 本地目录缓存（受体积上限与 LRU 淘汰保护）
+
+    func readCachedRemoteRequire(for url: URL) -> String? {
+        withLock {
+            let cacheFile = requireCacheFileURL(for: url)
+            guard fileManager.fileExists(atPath: cacheFile.path),
+                  isSafeFileWithinDirectory(cacheFile, root: requireCacheDirectory),
+                  let v = try? cacheFile.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+                  v.isRegularFile == true, v.isSymbolicLink != true, (v.fileSize ?? 0) <= maxRequireCacheEntryBytes,
+                  let data = try? Data(contentsOf: cacheFile), let text = String(data: data, encoding: .utf8) else { return nil }
+            try? fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: cacheFile.path)
+            return text
+        }
+    }
+
+    func writeCachedRemoteRequire(_ text: String, for url: URL) {
+        let data = Data(text.utf8)
+        guard data.count <= min(maxRequireCacheEntryBytes, maxRequireCacheTotalBytes) else { return }
+        withLock {
+            let cacheFile = requireCacheFileURL(for: url)
+            guard (try? FileSystemSecurity.writePrivateAtomically(data, to: cacheFile, fileManager: fileManager)) != nil else { return }
+            pruneRequireCacheUnlocked(preserving: cacheFile.lastPathComponent)
+        }
+    }
+
+    private func requireCacheFileURL(for url: URL) -> URL {
+        let hex = SHA256.hash(data: Data(url.absoluteString.utf8)).map { String(format: "%02x", $0) }.joined()
+        return requireCacheDirectory.appendingPathComponent("\(hex).cache", isDirectory: false)
+    }
+
+    private func pruneRequireCacheUnlocked(preserving keepFilename: String) {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]
+        guard let items = try? fileManager.contentsOfDirectory(at: requireCacheDirectory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]) else { return }
+        var entries: [(url: URL, modDate: Date, size: Int)] = []
+        var totalBytes = 0
+        for item in items where item.pathExtension == "cache" {
+            guard let v = try? item.resourceValues(forKeys: keys), v.isRegularFile == true else { continue }
+            let size = v.fileSize ?? 0
+            totalBytes += size
+            entries.append((item, v.contentModificationDate ?? .distantPast, size))
+        }
+        guard totalBytes > maxRequireCacheTotalBytes else { return }
+        for entry in entries.sorted(by: { $0.modDate < $1.modDate }) where totalBytes > maxRequireCacheTotalBytes {
+            if entry.url.lastPathComponent == keepFilename { continue }
+            if (try? fileManager.removeItem(at: entry.url)) != nil { totalBytes -= entry.size }
+        }
+    }
+
+    // MARK: - 内部边界校验与原生 Userscripts 容器探测
+
+    private func isSafeFileWithinDirectory(_ candidate: URL, root: URL) -> Bool {
+        let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL
+        guard FileSystemSecurity.isWithinCanonicalRoot(candidate, root: canonicalRoot) else { return false }
+        if let dest = try? fileManager.destinationOfSymbolicLink(atPath: candidate.path) {
+            guard !dest.isEmpty, !dest.contains("\0") else { return false }
+            let target = dest.hasPrefix("/")
+                ? URL(fileURLWithPath: dest).standardizedFileURL
+                : candidate.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.appendingPathComponent(dest).standardizedFileURL
+            guard FileSystemSecurity.isWithinCanonicalRoot(target, root: canonicalRoot) else { return false }
+        }
+        return true
+    }
+
+    private func countScriptsLightly(in directory: URL) -> Int {
+        (try? scanScriptCandidatesUnlocked(in: directory, canonicalRoot: directory.resolvingSymlinksInPath().standardizedFileURL).count) ?? 0
+    }
+
+    private func detectInstalledNativeUserscriptsApp() -> URL? {
+        [URL(fileURLWithPath: "/Applications/Userscripts.app", isDirectory: true),
+         homeDirectory.appendingPathComponent("Applications/Userscripts.app", isDirectory: true)]
+            .first { fileManager.fileExists(atPath: $0.path) }
+    }
+
+    private func detectReadableNativeScriptsDirectoryUnlocked() -> URL? {
+        let groupPrefs = homeDirectory.appendingPathComponent(
+            "Library/Group Containers/J74Q8V8V8N.com.userscripts.macos/Library/Preferences/J74Q8V8V8N.com.userscripts.macos.plist", isDirectory: false
+        )
+        if let data = try? Data(contentsOf: groupPrefs),
+           let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+            for key in ["saveLocation", "US_SAVE_LOCATION", "saveLocationBookmark", "bookmark"] {
+                if let candidate = resolvedPlistDirectory(plist[key]),
+                   isReadableDirectory(candidate), countScriptsLightly(in: candidate) > 0 { return candidate }
+            }
+        }
+        let lib = homeDirectory.appendingPathComponent("Library", isDirectory: true)
+        return [
+            lib.appendingPathComponent("Containers/com.userscripts.macos/Data/Documents/scripts", isDirectory: true),
+            lib.appendingPathComponent("Containers/com.userscripts.macos/Data/Documents", isDirectory: true),
+            lib.appendingPathComponent("Mobile Documents/iCloud~com~userscripts~macos/Documents", isDirectory: true),
+            lib.appendingPathComponent("Mobile Documents/com~apple~CloudDocs/Userscripts", isDirectory: true),
+            homeDirectory.appendingPathComponent("Documents/Userscripts", isDirectory: true),
+            homeDirectory.appendingPathComponent("Userscripts", isDirectory: true),
+        ].first { countScriptsLightly(in: $0) > 0 }?.standardizedFileURL
+    }
+
+    private func resolvedPlistDirectory(_ value: Any?) -> URL? {
+        if let raw = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            if raw.hasPrefix("file://"), let url = URL(string: raw), url.isFileURL { return url.standardizedFileURL }
+            if raw.hasPrefix("/") { return URL(fileURLWithPath: raw, isDirectory: true).standardizedFileURL }
+        } else if let bookmarkData = value as? Data {
+            var isStale = false
+            return try? URL(resolvingBookmarkData: bookmarkData, options: [.withoutUI, .withoutMounting], relativeTo: nil, bookmarkDataIsStale: &isStale).standardizedFileURL
+        }
+        return nil
+    }
+
+    private func probeNativeContainerAccess() -> (Bool, URL?) {
+        let lib = homeDirectory.appendingPathComponent("Library", isDirectory: true)
+        let docs = lib.appendingPathComponent("Containers/com.userscripts.macos/Data/Documents", isDirectory: true)
+        let group = lib.appendingPathComponent("Group Containers/J74Q8V8V8N.com.userscripts.macos", isDirectory: true)
+        var restricted = false
+        for probe in [docs, group] where fileManager.fileExists(atPath: probe.path) {
+            do { _ = try fileManager.contentsOfDirectory(at: probe, includingPropertiesForKeys: nil, options: []) } catch {
+                if FileSystemSecurity.isPermissionDeniedError(error) { restricted = true }
+            }
+        }
+        return (restricted, fileManager.fileExists(atPath: docs.path) ? docs : homeDirectory.appendingPathComponent("Documents", isDirectory: true))
+    }
+
+    private func isReadableDirectory(_ url: URL) -> Bool {
+        var isDir: ObjCBool = false
+        guard fileManager.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { return false }
+        return (try? fileManager.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) != nil
+    }
+}

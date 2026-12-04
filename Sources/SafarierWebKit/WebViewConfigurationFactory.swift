@@ -95,13 +95,6 @@ public struct WebViewConfigurationFactory {
         report.set(.unverified(PrivacyCapabilityReport.webAuthenticationBoundary), for: .webAuthentication)
         report.set(.notRequested, for: .legacyDOMEvents)
         let configuration = WKWebViewConfiguration()
-        let extensionMount: (runtime: (any WebExtensionRuntimeProtocol)?, state: CapabilityState)
-        if let extensionWorkspace {
-            extensionMount = WebExtensionSupport.attach(profile: profile, workspace: extensionWorkspace, to: configuration)
-        } else {
-            extensionMount = (nil, .notRequested)
-        }
-        report.set(extensionMount.state, for: .webExtensions)
 
         // 开着 Safari 专有接口时照 Safari 建数据存储（无痕配置、智能防跟踪）；否则只用公开 API。
         let store: WKWebsiteDataStore
@@ -167,6 +160,21 @@ public struct WebViewConfigurationFactory {
         } else {
             report.set(.unavailable(L10n.text("找不到 /Applications/Safari.app，保持 WebKit 默认 UA")), for: .safariUserAgent)
         }
+
+        // 在数据存储、代理（含 Fail-Closed 校验）、公开偏好设置与 UA 全部配置完成后再挂载扩展控制器，
+        // 确保扩展后台与页面共享同一隔离存储与代理链路。
+        let extensionMount: (runtime: (any WebExtensionRuntimeProtocol)?, state: CapabilityState)
+        if let extensionWorkspace {
+            extensionMount = WebExtensionSupport.attach(
+                profile: profile,
+                workspace: extensionWorkspace,
+                store: store,
+                to: configuration
+            )
+        } else {
+            extensionMount = (nil, .notRequested)
+        }
+        report.set(extensionMount.state, for: .webExtensions)
 
         report.set(
             profile.deviceModel == nil ? .notRequested : .unverified(L10n.text("像素比要在 WebView 创建后设置")),

@@ -214,6 +214,33 @@ struct ManagerSidebar: View {
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(model.isViewingNetworkResources ? palette.accentForeground : (hovered ? palette.primaryText : palette.secondaryText))
                 }
+
+                SidebarFooterButton(
+                    isActive: model.isViewingExtensions,
+                    helpText: "扩展工作台",
+                    accessibilityText: "扩展工作台",
+                    action: { model.toggleExtensionsWorkspace() }
+                ) { hovered in
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "puzzlepiece.extension")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(model.isViewingExtensions ? palette.accentForeground : (hovered ? palette.primaryText : palette.secondaryText))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        if !model.extensions.isEmpty {
+                            Text(verbatim: model.extensions.count > 99 ? "99+" : "\(model.extensions.count)")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .monospacedDigit()
+                                .foregroundStyle(model.isViewingExtensions ? palette.accentColor : palette.accentForeground)
+                                .padding(.horizontal, 3.5)
+                                .frame(minWidth: 13, minHeight: 12)
+                                .background(
+                                    Capsule().fill(model.isViewingExtensions ? palette.accentForeground : palette.accentColor)
+                                )
+                                .offset(x: 4, y: -4)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                }
             }
             .padding(.horizontal, 12)
         }

@@ -194,6 +194,12 @@ enum ManagerColorTheme: String, CaseIterable, Identifiable, Sendable {
                 persistentPillText: isDark ? Color(red: 0.58, green: 0.78, blue: 1.0) : Color(red: 0.04, green: 0.33, blue: 0.72),
                 ephemeralPillBackground: Color.orange.opacity(isDark ? 0.24 : 0.15),
                 ephemeralPillText: isDark ? Color(red: 1.0, green: 0.80, blue: 0.42) : Color(red: 0.60, green: 0.29, blue: 0.0),
+                positiveBadgeText: isDark ? Color(red: 0.45, green: 0.91, blue: 0.61) : Color(red: 0.08, green: 0.46, blue: 0.22),
+                positiveBadgeBackground: Color(red: 0.133, green: 0.773, blue: 0.369).opacity(isDark ? 0.18 : 0.13),
+                positiveBadgeBorder: Color(red: 0.133, green: 0.773, blue: 0.369).opacity(isDark ? 0.34 : 0.28),
+                warningBadgeText: isDark ? Color(red: 0.99, green: 0.78, blue: 0.38) : Color(red: 0.62, green: 0.27, blue: 0.02),
+                warningBadgeBackground: Color(red: 0.92, green: 0.55, blue: 0.06).opacity(isDark ? 0.22 : 0.14),
+                warningBadgeBorder: Color(red: 0.92, green: 0.55, blue: 0.06).opacity(isDark ? 0.38 : 0.30),
                 runningDotColor: Color(red: 0.133, green: 0.773, blue: 0.369),
                 startingDotColor: .orange
             )
@@ -229,6 +235,12 @@ enum ManagerColorTheme: String, CaseIterable, Identifiable, Sendable {
                 persistentPillText: Color(red: 0.200, green: 0.255, blue: 0.333),
                 ephemeralPillBackground: Color(red: 0.996, green: 0.953, blue: 0.780),
                 ephemeralPillText: Color(red: 0.573, green: 0.251, blue: 0.055),
+                positiveBadgeText: Color(red: 0.075, green: 0.447, blue: 0.216),
+                positiveBadgeBackground: Color(red: 0.863, green: 0.988, blue: 0.906),
+                positiveBadgeBorder: Color(red: 0.525, green: 0.937, blue: 0.675),
+                warningBadgeText: Color(red: 0.608, green: 0.263, blue: 0.031),
+                warningBadgeBackground: Color(red: 0.996, green: 0.941, blue: 0.835),
+                warningBadgeBorder: Color(red: 0.969, green: 0.780, blue: 0.451),
                 runningDotColor: Color(red: 0.133, green: 0.773, blue: 0.369),
                 startingDotColor: .orange
             )
@@ -263,6 +275,12 @@ enum ManagerColorTheme: String, CaseIterable, Identifiable, Sendable {
                 persistentPillText: Color(red: 0.796, green: 0.835, blue: 0.882),
                 ephemeralPillBackground: Color(red: 0.961, green: 0.620, blue: 0.043).opacity(0.20),
                 ephemeralPillText: Color(red: 0.988, green: 0.827, blue: 0.302),
+                positiveBadgeText: Color(red: 0.525, green: 0.937, blue: 0.675),
+                positiveBadgeBackground: emerald.opacity(0.18),
+                positiveBadgeBorder: emerald.opacity(0.35),
+                warningBadgeText: Color(red: 0.992, green: 0.812, blue: 0.349),
+                warningBadgeBackground: Color(red: 0.961, green: 0.580, blue: 0.043).opacity(0.20),
+                warningBadgeBorder: Color(red: 0.961, green: 0.580, blue: 0.043).opacity(0.38),
                 runningDotColor: emerald,
                 startingDotColor: Color(red: 0.984, green: 0.749, blue: 0.141)
             )
@@ -297,6 +315,12 @@ enum ManagerColorTheme: String, CaseIterable, Identifiable, Sendable {
                 persistentPillText: Color(red: 0.298, green: 0.267, blue: 0.231),
                 ephemeralPillBackground: Color(red: 0.992, green: 0.922, blue: 0.816),
                 ephemeralPillText: Color(red: 0.604, green: 0.204, blue: 0.071),
+                positiveBadgeText: Color(red: 0.118, green: 0.412, blue: 0.247),
+                positiveBadgeBackground: Color(red: 0.886, green: 0.953, blue: 0.906),
+                positiveBadgeBorder: Color(red: 0.620, green: 0.824, blue: 0.690),
+                warningBadgeText: Color(red: 0.592, green: 0.247, blue: 0.047),
+                warningBadgeBackground: Color(red: 0.988, green: 0.929, blue: 0.831),
+                warningBadgeBorder: Color(red: 0.906, green: 0.729, blue: 0.467),
                 runningDotColor: Color(red: 0.231, green: 0.510, blue: 0.345),
                 startingDotColor: Color(red: 0.851, green: 0.467, blue: 0.024)
             )
@@ -348,6 +372,12 @@ struct ManagerAppearancePalette {
     let persistentPillText: Color
     let ephemeralPillBackground: Color
     let ephemeralPillText: Color
+    let positiveBadgeText: Color
+    let positiveBadgeBackground: Color
+    let positiveBadgeBorder: Color
+    let warningBadgeText: Color
+    let warningBadgeBackground: Color
+    let warningBadgeBorder: Color
     let runningDotColor: Color
     let startingDotColor: Color
 }
@@ -468,6 +498,48 @@ private struct ThemedWindowBackgroundModifier: ViewModifier {
                 .scrollContentBackground(.hidden)
                 .background(palette.windowBackground)
         }
+    }
+}
+
+/// 统一语义状态徽章（直接消费色板语义令牌，适配 4 套主题明暗对比度）。
+struct SemanticStatusBadge: View {
+    enum Tone {
+        case positive
+        case warning
+        case neutral
+    }
+
+    let title: String
+    let systemImage: String
+    let tone: Tone
+
+    @Environment(\.managerAppearancePalette) private var palette
+
+    private var colors: (fg: Color, bg: Color, border: Color) {
+        switch tone {
+        case .positive:
+            return (palette.positiveBadgeText, palette.positiveBadgeBackground, palette.positiveBadgeBorder)
+        case .warning:
+            return (palette.warningBadgeText, palette.warningBadgeBackground, palette.warningBadgeBorder)
+        case .neutral:
+            return (palette.secondaryText, palette.cardSecondaryBackground, palette.borderColor)
+        }
+    }
+
+    var body: some View {
+        let style = colors
+        HStack(spacing: 4) {
+            Image(systemName: systemImage)
+                .font(.system(size: 10, weight: .semibold))
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2.5)
+        .foregroundStyle(style.fg)
+        .background(Capsule().fill(style.bg))
+        .overlay(Capsule().strokeBorder(style.border, lineWidth: 0.75))
     }
 }
 
