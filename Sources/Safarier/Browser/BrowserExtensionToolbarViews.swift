@@ -7,13 +7,81 @@ private final class NonInteractiveBadgeView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
-/// 浏览器工具栏上的单个扩展动作按钮：支持自定义图标、角标徽标、禁用态及左右键交互。
+/// 无图标扩展的首字圆角徽章生成器：避免与工具栏「拼图收纳按钮」撞脸，同时保持清晰高对比可读性。
+@MainActor
+enum ExtensionMonogramIcon {
+    private static let palette: [NSColor] = [
+        NSColor(calibratedRed: 0.16, green: 0.45, blue: 0.86, alpha: 1.0),
+        NSColor(calibratedRed: 0.35, green: 0.34, blue: 0.84, alpha: 1.0),
+        NSColor(calibratedRed: 0.56, green: 0.27, blue: 0.78, alpha: 1.0),
+        NSColor(calibratedRed: 0.08, green: 0.53, blue: 0.62, alpha: 1.0),
+        NSColor(calibratedRed: 0.15, green: 0.56, blue: 0.34, alpha: 1.0),
+        NSColor(calibratedRed: 0.80, green: 0.43, blue: 0.10, alpha: 1.0),
+        NSColor(calibratedRed: 0.78, green: 0.24, blue: 0.27, alpha: 1.0),
+        NSColor(calibratedRed: 0.33, green: 0.41, blue: 0.50, alpha: 1.0),
+    ]
+
+    /// 提取扩展名称中的首字/首字母（跳过前导符号、表情与空白）。
+    static func monogramText(for label: String) -> String {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "E" }
+        for scalar in trimmed.unicodeScalars where CharacterSet.alphanumerics.contains(scalar) {
+            return String(scalar).uppercased()
+        }
+        return String(trimmed.prefix(1)).uppercased()
+    }
+
+    static func make(for label: String, size: NSSize = NSSize(width: 16, height: 16)) -> NSImage {
+        let letter = monogramText(for: label)
+        let colorIndex = stableHash(label) % palette.count
+        let backgroundColor = palette[colorIndex]
+
+        let image = NSImage(size: size, flipped: false) { rect in
+            let insetRect = rect.insetBy(dx: 0.5, dy: 0.5)
+            let radius = max(3, min(insetRect.width, insetRect.height) * 0.25)
+            let path = NSBezierPath(roundedRect: insetRect, xRadius: radius, yRadius: radius)
+            backgroundColor.setFill()
+            path.fill()
+
+            let fontSize = max(9, floor(min(rect.width, rect.height) * 0.62))
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: fontSize, weight: .bold),
+                .foregroundColor: NSColor.white,
+            ]
+            let attrString = NSAttributedString(string: letter, attributes: attributes)
+            let textSize = attrString.size()
+            let drawOrigin = NSPoint(
+                x: (rect.width - textSize.width) / 2,
+                y: (rect.height - textSize.height) / 2
+            )
+            attrString.draw(at: drawOrigin)
+            return true
+        }
+        image.isTemplate = false
+        image.accessibilityDescription = label
+        return image
+    }
+
+    private static func stableHash(_ text: String) -> Int {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        return Int(hash & 0x7FFF_FFFF)
+    }
+}
+
+/// 浏览器工具栏上的单个扩展动作按钮：支持自定义图标、无图标首字徽章、角标徽标、运行告警点、禁用态及左右键交互。
 @MainActor
 final class ExtensionActionButton: NSButton {
     let recordID: UUID
     private(set) var badgeText: String = ""
+    private(set) var hasWarningBadge = false
+    private(set) var usesFallbackMonogramIcon = false
     private let badgeContainer = NonInteractiveBadgeView()
     private let badgeLabel = NSTextField(labelWithString: "")
+    private let warningDot = NonInteractiveBadgeView()
 
     var onActivate: (() -> Void)?
     var contextMenuProvider: (() -> NSMenu)?
@@ -44,8 +112,15 @@ final class ExtensionActionButton: NSButton {
         badgeLabel.lineBreakMode = .byTruncatingTail
         badgeLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        warningDot.wantsLayer = true
+        warningDot.layer?.cornerRadius = 3.0
+        warningDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
+        warningDot.translatesAutoresizingMaskIntoConstraints = false
+        warningDot.isHidden = true
+
         badgeContainer.addSubview(badgeLabel)
         addSubview(badgeContainer)
+        addSubview(warningDot)
 
         NSLayoutConstraint.activate([
             widthAnchor.constraint(equalToConstant: 26),
@@ -60,16 +135,38 @@ final class ExtensionActionButton: NSButton {
             badgeContainer.heightAnchor.constraint(equalToConstant: 11),
             badgeContainer.widthAnchor.constraint(greaterThanOrEqualToConstant: 11),
             badgeContainer.widthAnchor.constraint(lessThanOrEqualToConstant: 24),
+            warningDot.widthAnchor.constraint(equalToConstant: 6),
+            warningDot.heightAnchor.constraint(equalToConstant: 6),
+            warningDot.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -1),
+            warningDot.topAnchor.constraint(equalTo: topAnchor, constant: 1),
         ])
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    func configure(label: String, icon: NSImage?, badgeText: String, isEnabled: Bool) {
-        let fallback = NSImage(systemSymbolName: "puzzlepiece.extension", accessibilityDescription: label)
-        let resolved = (icon ?? fallback)?.copy() as? NSImage ?? (icon ?? fallback)
-        resolved?.size = NSSize(width: 16, height: 16)
+    func configure(
+        label: String,
+        icon: NSImage?,
+        badgeText: String,
+        isEnabled: Bool,
+        hasWarning: Bool = false,
+        fallbackIconName: String? = nil
+    ) {
+        let targetSize = NSSize(width: 16, height: 16)
+        let resolved: NSImage
+        if let icon {
+            let copied = (icon.copy() as? NSImage) ?? icon
+            copied.size = targetSize
+            resolved = copied
+            usesFallbackMonogramIcon = false
+        } else {
+            let monogramSource = (fallbackIconName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? fallbackIconName!
+                : label
+            resolved = ExtensionMonogramIcon.make(for: monogramSource, size: targetSize)
+            usesFallbackMonogramIcon = true
+        }
         self.image = resolved
         self.toolTip = label
         self.setAccessibilityLabel(label)
@@ -77,8 +174,10 @@ final class ExtensionActionButton: NSButton {
         self.alphaValue = isEnabled ? 1.0 : 0.45
 
         self.badgeText = badgeText
+        self.hasWarningBadge = hasWarning
         badgeLabel.stringValue = badgeText
         badgeContainer.isHidden = badgeText.isEmpty
+        warningDot.isHidden = !hasWarning || !badgeText.isEmpty
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -156,8 +255,32 @@ final class ExtensionToolbarContainerView: NSView {
         let icon: NSImage?
         let badgeText: String
         let isEnabled: Bool
+        let hasWarning: Bool
+        let fallbackIconName: String?
         let onActivate: () -> Void
         let contextMenuProvider: () -> NSMenu
+
+        init(
+            recordID: UUID,
+            label: String,
+            icon: NSImage?,
+            badgeText: String,
+            isEnabled: Bool,
+            hasWarning: Bool = false,
+            fallbackIconName: String? = nil,
+            onActivate: @escaping () -> Void,
+            contextMenuProvider: @escaping () -> NSMenu
+        ) {
+            self.recordID = recordID
+            self.label = label
+            self.icon = icon
+            self.badgeText = badgeText
+            self.isEnabled = isEnabled
+            self.hasWarning = hasWarning
+            self.fallbackIconName = fallbackIconName
+            self.onActivate = onActivate
+            self.contextMenuProvider = contextMenuProvider
+        }
     }
 
     private let stack = NSStackView()
@@ -208,7 +331,14 @@ final class ExtensionToolbarContainerView: NSView {
         var nextButtons: [ExtensionActionButton] = []
         for item in items {
             let button = existingByID[item.recordID] ?? ExtensionActionButton(recordID: item.recordID)
-            button.configure(label: item.label, icon: item.icon, badgeText: item.badgeText, isEnabled: item.isEnabled)
+            button.configure(
+                label: item.label,
+                icon: item.icon,
+                badgeText: item.badgeText,
+                isEnabled: item.isEnabled,
+                hasWarning: item.hasWarning,
+                fallbackIconName: item.fallbackIconName
+            )
             button.onActivate = item.onActivate
             button.contextMenuProvider = item.contextMenuProvider
             stack.addArrangedSubview(button)

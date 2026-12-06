@@ -2544,4 +2544,80 @@ final class BrowserExtensionTests: XCTestCase {
         XCTAssertTrue(opened.isPopup)
         XCTAssertNil(session.lastPopupReport, "扩展弹窗不得误走网页 alignPopupConfiguration")
     }
+
+    func testExtensionActionButtonUsesMonogramFallbackAndWarningDot() {
+        XCTAssertEqual(ExtensionMonogramIcon.monogramText(for: "⚡ Google 验证降级助手"), "G")
+        XCTAssertEqual(ExtensionMonogramIcon.monogramText(for: "中文扩展"), "中")
+        XCTAssertEqual(ExtensionMonogramIcon.monogramText(for: "   "), "E")
+
+        let recordID = UUID()
+        let button = ExtensionActionButton(recordID: recordID)
+        button.configure(
+            label: "⚡ Google 验证降级助手",
+            icon: nil,
+            badgeText: "",
+            isEnabled: true,
+            hasWarning: true
+        )
+        XCTAssertTrue(button.usesFallbackMonogramIcon, "无图标扩展必须回退到首字圆角徽章而非拼图图标")
+        XCTAssertEqual(button.image?.isTemplate, false)
+        XCTAssertTrue(button.hasWarningBadge)
+        XCTAssertTrue(button.toolTip?.contains("Google 验证降级助手") == true)
+
+        let customIcon = NSImage(size: NSSize(width: 16, height: 16))
+        button.configure(label: "Cookie-Editor", icon: customIcon, badgeText: "2", isEnabled: true, hasWarning: false)
+        XCTAssertFalse(button.usesFallbackMonogramIcon)
+        XCTAssertFalse(button.hasWarningBadge)
+        XCTAssertEqual(button.badgeText, "2")
+    }
+
+    func testExtensionPuzzlePopoverExpandsAndCopiesDiagnostics() throws {
+        let recordID = UUID()
+        let errorLine = "The header `Sec-CH-UA` is not recognized. (background.js:11:50)"
+        let item = ExtensionPuzzleMenuItem(
+            recordID: recordID,
+            name: "Header Rule Ext",
+            icon: nil,
+            hasAction: true,
+            isPinned: true,
+            hasOptionsPage: false,
+            isActionEnabled: true,
+            hasWarning: true,
+            subtitle: L10n.text("有 %lld 项运行告警", 1),
+            diagnosticMessages: [errorLine],
+            onActivate: nil,
+            onTogglePin: nil,
+            onOpenOptions: nil
+        )
+
+        let controller = ExtensionPuzzlePopoverViewController(
+            items: [item],
+            onManageExtensions: {},
+            onLoadExtension: {},
+            onDismiss: {}
+        )
+        let privatePasteboard = NSPasteboard.withUniqueName()
+        defer { privatePasteboard.releaseGlobally() }
+        controller.diagnosticsPasteboard = privatePasteboard
+
+        _ = controller.view
+        let collapsedHeight = controller.preferredContentSize.height
+        XCTAssertEqual(controller.rowViews.count, 1)
+        XCTAssertNil(controller.rowViews[0].diagnosticsContainer, "初始状态应保持折叠，避免弹窗过长")
+        XCTAssertNotNil(controller.rowViews[0].warningButton, "含诊断详情的告警行必须提供可点击的告警展开按钮")
+
+        controller.toggleDiagnostics(for: recordID)
+        XCTAssertTrue(controller.expandedDiagnosticsIDs.contains(recordID))
+        let expandedRow = try XCTUnwrap(controller.rowViews.first)
+        XCTAssertNotNil(expandedRow.diagnosticsContainer, "点击后应原地展开诊断详情容器")
+        XCTAssertEqual(expandedRow.diagnosticsTextLabel?.stringValue, errorLine)
+        XCTAssertGreaterThan(controller.preferredContentSize.height, collapsedHeight)
+
+        let copyButton = try XCTUnwrap(expandedRow.copyDiagnosticsButton)
+        copyButton.performClick(nil)
+        let copied = privatePasteboard.string(forType: .string) ?? ""
+        XCTAssertTrue(copied.contains("Header Rule Ext"))
+        XCTAssertTrue(copied.contains(errorLine))
+        XCTAssertEqual(copyButton.title, L10n.text("已复制"))
+    }
 }

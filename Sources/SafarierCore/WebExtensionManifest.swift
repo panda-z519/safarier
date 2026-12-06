@@ -180,6 +180,7 @@ public struct WebExtensionManifest: Equatable, Sendable {
         let hasOverrideNewTab = declaresOverrideNewTab(in: manifest)
         let compatibility = analyzeCompatibility(
             in: manifest,
+            resourceRoot: resourceRoot,
             resolvedName: resolvedName,
             permissions: permissions,
             optionalPermissions: optionalPermissions,
@@ -384,6 +385,7 @@ public struct WebExtensionManifest: Equatable, Sendable {
 
     private static func analyzeCompatibility(
         in manifest: [String: Any],
+        resourceRoot: URL,
         resolvedName: String,
         permissions: [String],
         optionalPermissions: [String],
@@ -435,7 +437,20 @@ public struct WebExtensionManifest: Equatable, Sendable {
             recordFeature("nativeMessaging", warning: "声明了本机原生消息通信（nativeMessaging），缺少外部原生宿主时功能可能受限")
         }
 
-        // 4. 综合判定兼容等级：区分纯 Web 兼容、部分兼容降级与核心入口/能力不受支持。
+        // 4. 对声明了 declarativeNetRequest 的扩展轻量扫描静态规则与后台脚本，提前识别 WebKit 不支持的 Chrome 专属 Client Hints 请求头。
+        let declaresDNR = requiredSet.contains("declarativeNetRequest")
+            || requiredSet.contains("declarativeNetRequestWithHostAccess")
+            || optionalSet.contains("declarativeNetRequest")
+            || optionalSet.contains("declarativeNetRequestWithHostAccess")
+            || manifest["declarative_net_request"] != nil
+        if declaresDNR && detectsUnsupportedSecChUaHeaderRules(in: manifest, resourceRoot: resourceRoot) {
+            recordFeature(
+                "declarativeNetRequest.secChUaHeaders",
+                warning: "网络规则引用了 Chrome 专属请求头（Sec-CH-UA*），WebKit 内核不识别此类请求头，可能导致后台规则加载失败"
+            )
+        }
+
+        // 5. 综合判定兼容等级：区分纯 Web 兼容、部分兼容降级与核心入口/能力不受支持。
         let hasContentScripts = (manifest["content_scripts"] as? [Any])?.isEmpty == false
         let hasDeclarativeNetRequest = manifest["declarative_net_request"] != nil
         let hasActionUI = manifest["action"] != nil || manifest["browser_action"] != nil || manifest["page_action"] != nil
@@ -470,6 +485,63 @@ public struct WebExtensionManifest: Equatable, Sendable {
         pattern: "__MSG_([A-Za-z0-9_@]+)__",
         options: []
     )
+
+    private static let maxCompatibilityScanFileBytes = 256 * 1024
+
+    /// 轻量扫描声明的静态规则文件与后台脚本中是否包含 `Sec-CH-UA*` 请求头修改规则（单文件上限 256 KB，严格限制在扩展根目录内）。
+    private static func detectsUnsupportedSecChUaHeaderRules(
+        in manifest: [String: Any],
+        resourceRoot: URL
+    ) -> Bool {
+        var candidateRelativePaths: [String] = []
+
+        if let dnr = manifest["declarative_net_request"] as? [String: Any],
+           let ruleResources = dnr["rule_resources"] as? [[String: Any]] {
+            for resource in ruleResources.prefix(8) {
+                if let path = resource["path"] as? String {
+                    candidateRelativePaths.append(path)
+                }
+            }
+        }
+        if let background = manifest["background"] as? [String: Any] {
+            if let worker = background["service_worker"] as? String {
+                candidateRelativePaths.append(worker)
+            }
+            if let scripts = background["scripts"] as? [String] {
+                candidateRelativePaths.append(contentsOf: scripts.prefix(4))
+            }
+        }
+
+        var visited = Set<String>()
+        for rawPath in candidateRelativePaths {
+            guard let fileURL = validatedIconURL(rawPath, inside: resourceRoot) else {
+                continue
+            }
+            let resolvedURL = fileURL.resolvingSymlinksInPath()
+            guard FileSystemSecurity.isWithinCanonicalRoot(resolvedURL, root: resourceRoot),
+                  visited.insert(resolvedURL.path).inserted else {
+                continue
+            }
+            guard let values = try? resolvedURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true,
+                  let fileSize = values.fileSize,
+                  fileSize > 0,
+                  fileSize <= maxCompatibilityScanFileBytes,
+                  let data = try? Data(contentsOf: resolvedURL),
+                  let content = String(data: strippingUTF8BOM(data), encoding: .utf8) else {
+                continue
+            }
+            let lowered = content.lowercased()
+            let hasHeaderRuleContext = lowered.contains("modifyheaders")
+                || lowered.contains("requestheaders")
+                || lowered.contains("updatedynamicrules")
+                || lowered.contains("updatesessionrules")
+            if hasHeaderRuleContext && lowered.contains("sec-ch-ua") {
+                return true
+            }
+        }
+        return false
+    }
 
     private static func isUnresolvedMessagePlaceholder(_ value: String) -> Bool {
         guard let regex = messagePlaceholderRegex else {

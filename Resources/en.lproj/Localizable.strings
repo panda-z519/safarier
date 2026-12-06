@@ -1409,3 +1409,8 @@
 "更多" = "More";
 "检查更新、关于 Safarier 与 GitHub 页面" = "Check for updates, About Safarier, and GitHub pages";
 "环境名称不能为空。" = "Profile name cannot be empty.";
+"%@（查看详情）" = "%@ (Show Details)";
+"%@（收起）" = "%@ (Hide)";
+"查看运行告警" = "Show Runtime Warnings";
+"收起运行告警" = "Hide Runtime Warnings";
+"已复制" = "Copied";

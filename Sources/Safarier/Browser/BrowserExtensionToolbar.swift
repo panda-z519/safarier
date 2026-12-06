@@ -99,7 +99,18 @@ extension BrowserWindowController {
                 ?? record.flatMap { Self.loadDiskExtensionIcon(for: $0, in: session.workspace) }
             let isPinned = session.isExtensionPinnedToToolbar(recordID)
             let hasFailure: Bool
-            if case .failed = snapshot.state { hasFailure = true } else { hasFailure = false }
+            var diagnosticMessages: [String] = []
+            if case .failed(let reason) = snapshot.state {
+                hasFailure = true
+                if !reason.isEmpty {
+                    diagnosticMessages.append(L10n.text("加载失败：%@", reason))
+                }
+            } else {
+                hasFailure = false
+            }
+            for message in snapshot.runtimeErrors where !message.isEmpty && !diagnosticMessages.contains(message) {
+                diagnosticMessages.append(message)
+            }
             let hasWarning = hasFailure || !snapshot.runtimeErrors.isEmpty
             let subtitle: String?
             if case .failed(let reason) = snapshot.state {
@@ -125,6 +136,7 @@ extension BrowserWindowController {
                     isActionEnabled: action?.isEnabled ?? true,
                     hasWarning: hasWarning,
                     subtitle: subtitle,
+                    diagnosticMessages: diagnosticMessages,
                     onActivate: context.map { ctx in
                         { [weak self, weak ctx] in
                             guard let self, let ctx else { return }
@@ -183,19 +195,31 @@ extension BrowserWindowController {
         }
 
         let tab = session.extensionBridge?.tab(for: self)
+        let recordsByID = Dictionary(
+            uniqueKeysWithValues: ((try? session.workspace.extensionRecords()) ?? []).map { ($0.id, $0) }
+        )
         let descriptors: [ExtensionToolbarContainerView.ItemDescriptor] = loaded.compactMap { entry in
             let recordID = entry.id
             // 直接复用本次已取的 `snapshotsByID`，避免循环内重复调用 `runtime.snapshot(for:)` 反复运行错误脱敏正则。
-            guard snapshotsByID[recordID]?.hasAction == true,
+            guard let snapshot = snapshotsByID[recordID],
+                  snapshot.hasAction,
                   session.isExtensionPinnedToToolbar(recordID) else {
                 return nil
             }
             let context = entry.context
+            let record = recordsByID[recordID]
             let action = context.action(for: tab) ?? context.action(for: nil)
             let icon = action?.icon(for: CGSize(width: 18, height: 18))
+                ?? record.flatMap { Self.loadDiskExtensionIcon(for: $0, in: session.workspace) }
             let actionLabel = action?.label.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let displayName = context.webExtension.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let label = !actionLabel.isEmpty ? actionLabel : (!displayName.isEmpty ? displayName : (context.inspectionName ?? L10n.text("扩展")))
+            let itemHasWarning: Bool
+            if case .failed = snapshot.state {
+                itemHasWarning = true
+            } else {
+                itemHasWarning = !snapshot.runtimeErrors.isEmpty
+            }
 
             return ExtensionToolbarContainerView.ItemDescriptor(
                 recordID: recordID,
@@ -203,6 +227,8 @@ extension BrowserWindowController {
                 icon: icon,
                 badgeText: action?.badgeText ?? "",
                 isEnabled: action?.isEnabled ?? true,
+                hasWarning: itemHasWarning,
+                fallbackIconName: snapshot.displayName,
                 onActivate: { [weak self, weak context] in
                     guard let self, let context else { return }
                     let currentTab = self.session.extensionBridge?.tab(for: self)
@@ -235,9 +261,13 @@ extension BrowserWindowController {
         refreshExtensionsPuzzlePopoverIfShown()
     }
 
-    private func makeExtensionsPuzzlePopoverViewController(items: [ExtensionPuzzleMenuItem]) -> ExtensionPuzzlePopoverViewController {
+    private func makeExtensionsPuzzlePopoverViewController(
+        items: [ExtensionPuzzleMenuItem],
+        expandedDiagnosticsIDs: Set<UUID> = []
+    ) -> ExtensionPuzzlePopoverViewController {
         ExtensionPuzzlePopoverViewController(
             items: items,
+            expandedDiagnosticsIDs: expandedDiagnosticsIDs,
             onManageExtensions: { [weak self] in self?.manageExtensions(nil) },
             onLoadExtension: { [weak self] in self?.loadExtension(nil) },
             onDismiss: { [weak self] in
@@ -273,7 +303,11 @@ extension BrowserWindowController {
             extensionsPuzzlePopover = nil
             return
         }
-        popover.contentViewController = makeExtensionsPuzzlePopoverViewController(items: items)
+        let previousExpanded = (popover.contentViewController as? ExtensionPuzzlePopoverViewController)?.expandedDiagnosticsIDs ?? []
+        popover.contentViewController = makeExtensionsPuzzlePopoverViewController(
+            items: items,
+            expandedDiagnosticsIDs: previousExpanded
+        )
     }
 
     private func removeExtensionsToolbarItemIfPresent(from toolbar: NSToolbar) {

@@ -98,8 +98,8 @@ final class ExtensionManagementRowView: NSView {
         layer?.borderWidth = 0.5
         layer?.borderColor = NSColor.separatorColor.cgColor
 
-        let resolvedIcon = icon ?? NSImage(systemSymbolName: "puzzlepiece.extension", accessibilityDescription: record.name)
-        resolvedIcon?.size = NSSize(width: 22, height: 22)
+        let resolvedIcon = icon ?? ExtensionMonogramIcon.make(for: record.name, size: NSSize(width: 22, height: 22))
+        resolvedIcon.size = NSSize(width: 22, height: 22)
         iconView.image = resolvedIcon
         iconView.imageScaling = .scaleProportionallyDown
         iconView.translatesAutoresizingMaskIntoConstraints = false

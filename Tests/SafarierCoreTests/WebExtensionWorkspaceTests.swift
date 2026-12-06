@@ -1473,6 +1473,56 @@ final class WebExtensionWorkspaceTests: XCTestCase {
         )
         XCTAssertFalse(reloaded.disabledProfileIDs.contains(targetProfileID))
     }
+
+    func testManifestCompatibilityWarnsOnDeclarativeNetRequestSecChUaHeaders() throws {
+        let root = try makeTempDirectory("dnr-sec-ch-ua")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 1. 后台脚本通过 declarativeNetRequest 移除 Chrome 专属 Sec-CH-UA 请求头：应标为 .partial 并给出明确告警。
+        let warnExtDir = root.appendingPathComponent("warn-ext", isDirectory: true)
+        try FileManager.default.createDirectory(at: warnExtDir, withIntermediateDirectories: true)
+        try Data("""
+        {
+          "manifest_version": 3,
+          "name": "Header Rule Ext",
+          "version": "1.0.0",
+          "permissions": ["declarativeNetRequest", "declarativeNetRequestWithHostAccess"],
+          "background": { "service_worker": "background.js" }
+        }
+        """.utf8).write(to: warnExtDir.appendingPathComponent("manifest.json"))
+        try Data("""
+        chrome.declarativeNetRequest.updateDynamicRules({
+          addRules: [{ id: 1, action: { type: "modifyHeaders", requestHeaders: [{ header: "Sec-CH-UA", operation: "remove" }] }, condition: { urlFilter: "||example.com/*" } }]
+        });
+        """.utf8).write(to: warnExtDir.appendingPathComponent("background.js"))
+
+        let warnManifest = try WebExtensionManifest.load(from: warnExtDir)
+        XCTAssertEqual(warnManifest.compatibility.level, .partial)
+        XCTAssertTrue(warnManifest.compatibility.unsupportedFeatures.contains("declarativeNetRequest.secChUaHeaders"))
+        XCTAssertTrue(warnManifest.compatibility.warnings.contains(where: { $0.contains("Sec-CH-UA") }))
+
+        // 2. 仅修改标准 User-Agent 请求头的 declarativeNetRequest 扩展：不得误报，应保持 .full。
+        let okExtDir = root.appendingPathComponent("ok-ext", isDirectory: true)
+        try FileManager.default.createDirectory(at: okExtDir, withIntermediateDirectories: true)
+        try Data("""
+        {
+          "manifest_version": 3,
+          "name": "Standard Header Ext",
+          "version": "1.0.0",
+          "permissions": ["declarativeNetRequest"],
+          "background": { "service_worker": "background.js" }
+        }
+        """.utf8).write(to: okExtDir.appendingPathComponent("manifest.json"))
+        try Data("""
+        chrome.declarativeNetRequest.updateDynamicRules({
+          addRules: [{ id: 1, action: { type: "modifyHeaders", requestHeaders: [{ header: "User-Agent", operation: "set", value: "Custom" }] }, condition: { urlFilter: "||example.com/*" } }]
+        });
+        """.utf8).write(to: okExtDir.appendingPathComponent("background.js"))
+
+        let okManifest = try WebExtensionManifest.load(from: okExtDir)
+        XCTAssertEqual(okManifest.compatibility.level, .full)
+        XCTAssertTrue(okManifest.compatibility.warnings.isEmpty)
+    }
 }
 
 private extension SafarierExtensionRecord {
