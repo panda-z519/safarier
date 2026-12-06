@@ -441,8 +441,13 @@ final class LocalExtensionDiscoveryTests: XCTestCase {
     }
 
     func testDefaultPluginkitOutputTimeoutDoesNotCrashUnderRapidStress() {
+        // 复用共享 SubprocessRunner：极短超时压力下安全回收且不崩溃
         for _ in 0..<15 {
             _ = LocalExtensionDiscovery.defaultPluginkitOutput(timeoutSeconds: 0.001)
+        }
+        // 充裕超时下可正常返回字符串输出（或环境缺失时安全返回 nil）
+        if FileManager.default.isExecutableFile(atPath: "/usr/bin/pluginkit") {
+            XCTAssertNotNil(LocalExtensionDiscovery.defaultPluginkitOutput(timeoutSeconds: 5.0))
         }
     }
 
@@ -580,5 +585,85 @@ final class LocalExtensionDiscoveryTests: XCTestCase {
         let sameVerItem = try XCTUnwrap(items.first { $0.logicalID == sameVerID })
         XCTAssertEqual(sameVerItem.source, .chrome)
         XCTAssertEqual(sameVerItem.additionalSources, ["Arc · Default"])
+    }
+
+    func testChromiumCorruptedHighestVersionFallbackCustomProfilesAdditionalBrowsersAndUsernameSafeInference() throws {
+        let root = try makeTempDirectory("local-discovery-robust")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 1. 模拟用户主目录名为 "arc"，验证 Google/Chrome 不会被 inferChromiumSource 误判为 Arc
+        let arcNamedHome = root.appendingPathComponent("Users/arc", isDirectory: true)
+        let defaultRoots = LocalExtensionDiscovery.defaultChromiumRoots(homeDirectory: arcNamedHome)
+        XCTAssertTrue(defaultRoots.contains { $0.displayName == "Google Chrome Beta" && $0.source == .chrome })
+        XCTAssertTrue(defaultRoots.contains { $0.displayName == "Google Chrome Canary" && $0.source == .chrome })
+        XCTAssertTrue(defaultRoots.contains { $0.displayName == "Vivaldi" && $0.source == .vivaldi })
+        XCTAssertTrue(defaultRoots.contains { $0.displayName == "Opera" && $0.source == .opera })
+
+        let chromeRoot = arcNamedHome.appendingPathComponent("Library/Application Support/Google/Chrome", isDirectory: true)
+        let chromeBetaRoot = arcNamedHome.appendingPathComponent("Library/Application Support/Google/Chrome Beta", isDirectory: true)
+        let vivaldiRoot = arcNamedHome.appendingPathComponent("Library/Application Support/Vivaldi", isDirectory: true)
+        let operaRoot = arcNamedHome.appendingPathComponent("Library/Application Support/com.operasoftware.Opera", isDirectory: true)
+
+        // 2. 最高版本目录 2.0.0_0 损坏（非法 JSON），应自动回退到次高有效版本目录 1.5.0_0
+        let fallbackExtID = "cccccccccccccccccccccccccccccccc"
+        let brokenHighest = chromeRoot.appendingPathComponent("Default/Extensions/\(fallbackExtID)/2.0.0_0", isDirectory: true)
+        let validLower = chromeRoot.appendingPathComponent("Default/Extensions/\(fallbackExtID)/1.5.0_0", isDirectory: true)
+        try FileManager.default.createDirectory(at: brokenHighest, withIntermediateDirectories: true)
+        try Data("{ broken json".utf8).write(to: brokenHighest.appendingPathComponent("manifest.json"))
+        try writeManifest(
+            to: validLower,
+            content: #"{"manifest_version":3,"name":"Fallback Survived","version":"1.5.0"}"#
+        )
+
+        // 3. 自定义名称 Profile 目录（非 Default / Profile N，但包含 Extensions 子目录）应被发现
+        let customProfileExt = chromeBetaRoot.appendingPathComponent("WorkTeam/Extensions/dddddddddddddddddddddddddddddddd/1.0.0_0", isDirectory: true)
+        try writeManifest(
+            to: customProfileExt,
+            content: #"{"manifest_version":3,"name":"Beta Custom Profile Ext","version":"1.0.0"}"#
+        )
+
+        // 4. Vivaldi 与 Opera（直挂 Extensions 目录）扩展发现
+        let vivaldiExt = vivaldiRoot.appendingPathComponent("Default/Extensions/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/1.2.0_0", isDirectory: true)
+        try writeManifest(
+            to: vivaldiExt,
+            content: #"{"manifest_version":3,"name":"Vivaldi Helper","version":"1.2.0"}"#
+        )
+        let operaExt = operaRoot.appendingPathComponent("Extensions/ffffffffffffffffffffffffffffffff/2.1.0_0", isDirectory: true)
+        try writeManifest(
+            to: operaExt,
+            content: #"{"manifest_version":3,"name":"Opera Helper","version":"2.1.0"}"#
+        )
+
+        let discovery = LocalExtensionDiscovery(
+            applicationDirectories: [],
+            chromiumRoots: defaultRoots,
+            homeDirectory: arcNamedHome,
+            pluginkitOutputProvider: { nil }
+        )
+
+        // 校验用户名为 arc / edge / brave 时，inferChromiumSource 不会误判 Chrome 目录
+        let inferredChrome = discovery.inferChromiumSource(for: chromeRoot.appendingPathComponent("Default/Extensions", isDirectory: true))
+        XCTAssertEqual(inferredChrome.source, .chrome)
+        let inferredVivaldi = discovery.inferChromiumSource(for: vivaldiRoot.appendingPathComponent("Default/Extensions", isDirectory: true))
+        XCTAssertEqual(inferredVivaldi.source, .vivaldi)
+        let inferredOpera = discovery.inferChromiumSource(for: operaRoot.appendingPathComponent("Extensions", isDirectory: true))
+        XCTAssertEqual(inferredOpera.source, .opera)
+        let edgeNamedHomeChrome = URL(fileURLWithPath: "/Users/edge/Library/Application Support/Google/Chrome/Default/Extensions")
+        XCTAssertEqual(discovery.inferChromiumSource(for: edgeNamedHomeChrome).source, .chrome)
+
+        let items = discovery.discoverAll()
+        let fallbackItem = try XCTUnwrap(items.first { $0.logicalID == fallbackExtID })
+        XCTAssertEqual(fallbackItem.name, "Fallback Survived")
+        XCTAssertEqual(fallbackItem.version, "1.5.0")
+
+        let customProfileItem = try XCTUnwrap(items.first { $0.name == "Beta Custom Profile Ext" })
+        XCTAssertEqual(customProfileItem.source, .chrome)
+        XCTAssertEqual(customProfileItem.sourceDetail, "Google Chrome Beta · WorkTeam")
+
+        let vivaldiItem = try XCTUnwrap(items.first { $0.name == "Vivaldi Helper" })
+        XCTAssertEqual(vivaldiItem.source, .vivaldi)
+
+        let operaItem = try XCTUnwrap(items.first { $0.name == "Opera Helper" })
+        XCTAssertEqual(operaItem.source, .opera)
     }
 }

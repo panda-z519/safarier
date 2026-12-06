@@ -1,6 +1,8 @@
 import AppKit
 import WebKit
 import SafarierCore
+import SafarierNetwork
+import SafarierWebKit
 
 /// WebExtension 原生消息处理协议：由 `BrowserExtensionBridge` 按顺序路由单次消息与长连接端口，避免桥接层硬编码具体扩展宿主。
 @MainActor
@@ -49,27 +51,83 @@ extension WKWebExtensionContext {
     }
 }
 
-/// Userscripts 扩展的原生消息适配器：承载 `UserscriptsNativeHost`、长连接端口广播与脚本目录选择。
+/// Userscripts 扩展的原生消息适配器：承载按环境隔离的 `UserscriptsNativeHost`、代理安全远程拉取、长连接端口广播与脚本目录选择。
 @MainActor
 @available(macOS 15.4, *)
 final class UserscriptsNativeMessagingAdapter: ExtensionNativeMessagingHandler {
     private static var isPresentingDirectoryPicker = false
 
+    /// 跨隔离安全管理跨进程分布式通知观察者令牌，确保 `shutdown` 与 `deinit` 可靠注销。
+    private final class DistributedObserverRegistry: @unchecked Sendable {
+        private let lock = NSLock()
+        private var tokens: [NSObjectProtocol] = []
+
+        func add(_ token: NSObjectProtocol) {
+            lock.lock()
+            tokens.append(token)
+            lock.unlock()
+        }
+
+        func removeAll() {
+            let all: [NSObjectProtocol]
+            lock.lock()
+            all = tokens
+            tokens.removeAll()
+            lock.unlock()
+            for token in all {
+                DistributedNotificationCenter.default().removeObserver(token)
+            }
+        }
+
+        deinit {
+            removeAll()
+        }
+    }
+
     let host: UserscriptsNativeHost
+    private let workspace: SafarierWorkspace
     private let workspaceRoot: URL
     private var messagePorts: [WKWebExtension.MessagePort] = []
-    private var syncObserver: NSObjectProtocol?
+    private let observerRegistry = DistributedObserverRegistry()
+    private var pendingBroadcastTask: Task<Void, Never>?
+    /// 按扩展记录 UUID 缓存 `extensions.json` 中的记录元数据，避免每次原生消息都在主线程加锁读盘。
+    private var cachedRecordsByID: [UUID: SafarierExtensionRecord]?
+    /// 记录从磁盘刷新 `extensions.json` 缓存的次数（供单测验证高频消息不重复读盘）。
+    private(set) var extensionRecordDiskReadCount = 0
+    /// 记录已执行的端口广播次数（供测试与诊断核验无重复广播）。
+    private(set) var saveLocationBroadcastCount = 0
 
-    init(workspaceRoot: URL, allowDirectRemoteFetch: Bool) {
+    init(
+        workspaceRoot: URL,
+        profileID: UUID? = nil,
+        effectiveOutboundProxy: WebViewConfigurationFactory.Output.EffectiveOutboundProxy? = nil,
+        bypassSystemProxy: Bool = false,
+        chooseDirectoryHandler: UserscriptsNativeHost.ChooseDirectoryHandler? = nil
+    ) {
         self.workspaceRoot = workspaceRoot
-        let remoteFetcher: UserscriptsNativeHost.RemoteTextFetcher?
-        if allowDirectRemoteFetch {
-            remoteFetcher = { url in try await Self.fetchRemoteText(url) }
-        } else {
-            remoteFetcher = nil
+        self.workspace = SafarierWorkspace(root: workspaceRoot)
+        let outboundProxy = effectiveOutboundProxy
+        let bypass = bypassSystemProxy
+        // 3A 严格复用当前环境生效代理与 Fail-Closed 策略，绝不绕过代理直连。
+        let remoteFetcher: UserscriptsNativeHost.RemoteTextFetcher = { url in
+            try await ProxyRemoteTextFetcher.fetchText(
+                from: url,
+                proxy: outboundProxy?.proxy,
+                password: outboundProxy?.password,
+                bypassSystemProxy: bypass
+            )
+        }
+        let resolvedChooseDirectoryHandler: UserscriptsNativeHost.ChooseDirectoryHandler = chooseDirectoryHandler ?? { currentDir in
+            await MainActor.run {
+                guard !Self.isPresentingDirectoryPicker else { return nil }
+                Self.isPresentingDirectoryPicker = true
+                defer { Self.isPresentingDirectoryPicker = false }
+                return Self.presentDirectoryPicker(initialDirectory: currentDir)
+            }
         }
         self.host = UserscriptsNativeHost(
             workspaceRoot: workspaceRoot,
+            profileID: profileID,
             remoteFetcher: remoteFetcher,
             openDirectoryHandler: { dirURL in
                 DispatchQueue.main.async {
@@ -77,46 +135,100 @@ final class UserscriptsNativeMessagingAdapter: ExtensionNativeMessagingHandler {
                 }
                 return true
             },
-            chooseDirectoryHandler: { currentDir in
-                await MainActor.run {
-                    guard !Self.isPresentingDirectoryPicker else { return nil }
-                    Self.isPresentingDirectoryPicker = true
-                    defer { Self.isPresentingDirectoryPicker = false }
-                    return Self.presentDirectoryPicker(initialDirectory: currentDir)
-                }
-            }
+            chooseDirectoryHandler: resolvedChooseDirectoryHandler
         )
-        syncObserver = DistributedNotificationCenter.default().addObserver(
+        let scope = UserscriptsNativeHost.notificationScope(for: workspaceRoot)
+        let saveLocationObserver = DistributedNotificationCenter.default().addObserver(
             forName: UserscriptsNativeHost.saveLocationChangedNotification,
-            object: UserscriptsNativeHost.notificationScope(for: workspaceRoot),
+            object: scope,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.broadcastSaveLocationChanged()
+                self?.invalidateExtensionRecordCache()
+                self?.scheduleCoalescedSaveLocationBroadcast()
             }
         }
+        observerRegistry.add(saveLocationObserver)
+
+        let configObserver = DistributedNotificationCenter.default().addObserver(
+            forName: UserscriptsNativeHost.configChangedNotification,
+            object: scope,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.invalidateExtensionRecordCache()
+                self?.scheduleCoalescedSaveLocationBroadcast()
+            }
+        }
+        observerRegistry.add(configObserver)
+
+        let extScope = ExtensionsSyncNotification.workspaceScope(for: workspaceRoot)
+        let extensionsSyncObserver = DistributedNotificationCenter.default().addObserver(
+            forName: ExtensionsSyncNotification.notificationName,
+            object: extScope,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.invalidateExtensionRecordCache()
+            }
+        }
+        observerRegistry.add(extensionsSyncObserver)
+    }
+
+    convenience init(workspaceRoot: URL, allowDirectRemoteFetch: Bool) {
+        self.init(
+            workspaceRoot: workspaceRoot,
+            profileID: nil,
+            effectiveOutboundProxy: nil,
+            bypassSystemProxy: !allowDirectRemoteFetch
+        )
     }
 
     convenience init(session: BrowserSession) {
-        let allowDirectRemoteFetch = !session.profile.hasOutboundProxy && !session.profile.bypassSystemProxy
-        self.init(workspaceRoot: session.workspace.root, allowDirectRemoteFetch: allowDirectRemoteFetch)
+        // 若环境声明了代理/节点/本机直连但有效出口代理缺失，也保持 bypassSystemProxy = true 强制 Fail-Closed。
+        let failClosedIfNoProxy = session.profile.hasOutboundProxy || session.profile.bypassSystemProxy
+        self.init(
+            workspaceRoot: session.workspace.root,
+            profileID: session.profile.id,
+            effectiveOutboundProxy: session.effectiveOutboundProxy,
+            bypassSystemProxy: failClosedIfNoProxy
+        )
     }
 
     deinit {
-        if let syncObserver {
-            DistributedNotificationCenter.default().removeObserver(syncObserver)
-        }
+        observerRegistry.removeAll()
     }
 
     func shutdown() {
-        if let syncObserver {
-            DistributedNotificationCenter.default().removeObserver(syncObserver)
-            self.syncObserver = nil
-        }
+        pendingBroadcastTask?.cancel()
+        pendingBroadcastTask = nil
+        observerRegistry.removeAll()
+        cachedRecordsByID = nil
         for port in messagePorts where !port.isDisconnected {
             port.disconnect()
         }
         messagePorts.removeAll()
+    }
+
+    /// 主动失效扩展记录内存缓存（跨进程扩展变更或配置刷新时调用）。
+    func invalidateExtensionRecordCache() {
+        cachedRecordsByID = nil
+    }
+
+    private func cachedExtensionRecord(for uniqueIdentifier: String) -> SafarierExtensionRecord? {
+        guard let recordUUID = UUID(uuidString: uniqueIdentifier) else { return nil }
+        if let cached = cachedRecordsByID?[recordUUID] {
+            return cached
+        }
+        // 首次查询或缓存未命中该 UUID 时立即回源刷新（消除分布式通知异步窗口期脏缓存），
+        // 且仅在读盘成功时写回缓存，避免瞬时读盘错误永久写入空负缓存。
+        extensionRecordDiskReadCount += 1
+        guard let records = try? workspace.extensionRecords() else {
+            return nil
+        }
+        let updated = Dictionary(uniqueKeysWithValues: records.map { ($0.id, $0) })
+        cachedRecordsByID = updated
+        return updated[recordUUID]
     }
 
     // MARK: - ExtensionNativeMessagingHandler
@@ -182,8 +294,20 @@ final class UserscriptsNativeMessagingAdapter: ExtensionNativeMessagingHandler {
         completionHandler(nil)
     }
 
+    /// 合并短窗口内由单次换目录同时触发的 `saveLocationChanged` 与 `configChanged` 跨进程通知，避免向端口重复广播。
+    private func scheduleCoalescedSaveLocationBroadcast() {
+        guard pendingBroadcastTask == nil else { return }
+        pendingBroadcastTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.pendingBroadcastTask = nil
+            self.broadcastSaveLocationChanged()
+        }
+    }
+
     /// 向所有活跃的 Userscripts 原生消息端口广播脚本目录变更事件，驱动弹窗、编辑器与后台自动刷新。
     func broadcastSaveLocationChanged() {
+        saveLocationBroadcastCount += 1
         messagePorts.removeAll { $0.isDisconnected }
         let payload: [String: Any] = ["name": "SAVE_LOCATION_CHANGED"]
         for port in messagePorts {
@@ -194,26 +318,95 @@ final class UserscriptsNativeMessagingAdapter: ExtensionNativeMessagingHandler {
     // MARK: - 内部路由与辅助
 
     private func handleIncomingMessage(_ message: Any) async -> Any {
-        let root = workspaceRoot
-        return await host.handleMessage(message) {
-            Task { @MainActor in
-                // 跨进程通知立即投递给全部进程（含本进程观察者），统一驱动端口广播。
-                UserscriptsNativeHost.postSaveLocationChanged(for: root)
-            }
-        }
+        // `UserscriptsNativeHost.handleChangeSaveLocation` 内部已统一发出跨进程变更通知，此处不再重复补发。
+        await host.handleMessage(message)
     }
 
-    private func isUserscriptsPortCandidate(
+    /// 严格核验发送方扩展身份为 Userscripts：结合应用标识、manifest 权限与结构特征、工作区记录 logicalID 及精确名称白名单，
+    /// 防止同环境恶意第三方扩展仅靠名称包含 `userscript` 越权访问脚本目录。
+    func isUserscriptsPortCandidate(
         applicationIdentifier: String?,
         extensionContext: WKWebExtensionContext
     ) -> Bool {
-        let appID = applicationIdentifier?.lowercased()
-        let isValidAppID = appID == nil || appID == "" || appID == "app" || appID?.contains("userscripts") == true
+        let record = cachedExtensionRecord(for: extensionContext.uniqueIdentifier)
+        return Self.isTrustedUserscriptsIdentity(
+            applicationIdentifier: applicationIdentifier,
+            displayName: extensionContext.safarierDisplayName,
+            inspectionName: extensionContext.inspectionName,
+            manifest: extensionContext.webExtension.manifest,
+            recordLogicalID: record?.logicalID
+        )
+    }
+
+    static func isTrustedUserscriptsIdentity(
+        applicationIdentifier: String?,
+        displayName: String,
+        inspectionName: String?,
+        manifest: [String: Any],
+        recordLogicalID: String?
+    ) -> Bool {
+        let appID = applicationIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isValidAppID = appID == nil
+            || appID == ""
+            || appID == "app"
+            || appID == "com.userscripts.macos"
+            || appID == "com.quoid.userscripts"
+            || appID?.hasPrefix("com.userscripts.") == true
+            || appID?.hasPrefix("j74q8v8v8n.com.userscripts.") == true
+            || appID?.hasPrefix("com.quoid.userscripts.") == true
         guard isValidAppID else { return false }
-        let name = extensionContext.safarierDisplayName
-        let inspectName = extensionContext.inspectionName ?? ""
-        return UserscriptsNativeHost.isUserscriptsExtensionName(name)
-            || UserscriptsNativeHost.isUserscriptsExtensionName(inspectName)
+
+        // 必须在 manifest 中显式声明 nativeMessaging 权限。
+        let permissions = (manifest["permissions"] as? [String] ?? [])
+            + (manifest["optional_permissions"] as? [String] ?? [])
+        guard permissions.contains("nativeMessaging") else { return false }
+
+        // 合并读取 MV3 `host_permissions` 以及 `content_scripts[].matches`，避免目录/ZIP 导入的 MV3 Userscripts 被误拒。
+        let hostPermissions = manifest["host_permissions"] as? [String] ?? []
+        let contentScripts = manifest["content_scripts"] as? [[String: Any]] ?? []
+        let contentScriptMatches = contentScripts.flatMap { $0["matches"] as? [String] ?? [] }
+        let hasAllURLsPermission = permissions.contains("<all_urls>")
+            || hostPermissions.contains("<all_urls>")
+            || contentScriptMatches.contains("<all_urls>")
+
+        let hasOfficialContentScriptSignature = contentScripts.contains { entry in
+            let jsFiles = (entry["js"] as? [String] ?? []).map { $0.lowercased() }
+            let matches = (entry["matches"] as? [String] ?? []).map { $0.lowercased() }
+            return jsFiles.contains(where: { $0.contains("userscripts.js") || $0.contains("dot-user-js") })
+                || matches.contains(where: { $0.contains(".user.js") || $0.contains(".user.css") })
+        }
+
+        // 若工作区记录存在 logicalID，则仅放行精确白名单或严格锚定前缀，阻断 `com.evil.com.userscripts.x` 等绕过。
+        let normalizedLogicalID = recordLogicalID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let logicalID = normalizedLogicalID, !logicalID.isEmpty {
+            let trustedExactLogicalIDs: Set<String> = [
+                "com.userscripts.macos",
+                "com.quoid.userscripts",
+            ]
+            let trustedLogicalIDPrefixes = [
+                "com.userscripts.",
+                "j74q8v8v8n.com.userscripts.",
+                "com.quoid.userscripts.",
+            ]
+            let isTrustedLogicalID = trustedExactLogicalIDs.contains(logicalID)
+                || trustedLogicalIDPrefixes.contains(where: { logicalID.hasPrefix($0) })
+            return isTrustedLogicalID
+        }
+
+        let normalizedNames = [displayName, inspectionName ?? ""]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        let trustedExactNames: Set<String> = [
+            "userscripts",
+            "userscripts safari",
+        ]
+        if hasOfficialContentScriptSignature && normalizedNames.contains(where: { $0.hasPrefix("userscripts") }) {
+            return true
+        }
+        let hasTrustedExactName = normalizedNames.contains { trustedExactNames.contains($0) }
+        let hasContentScriptStructure = !contentScripts.isEmpty
+            && (hasAllURLsPermission || hasOfficialContentScriptSignature)
+        return hasTrustedExactName && hasContentScriptStructure
     }
 
     static func makeDirectoryOpenPanel(initialDirectory: URL) -> NSOpenPanel {
@@ -234,48 +427,6 @@ final class UserscriptsNativeMessagingAdapter: ExtensionNativeMessagingHandler {
         let panel = makeDirectoryOpenPanel(initialDirectory: initialDirectory)
         return panel.runModal() == .OK ? panel.url : nil
     }
-
-    private final class HTTPOnlyRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-        func urlSession(
-            _ session: URLSession,
-            task: URLSessionTask,
-            willPerformHTTPRedirection response: HTTPURLResponse,
-            newRequest request: URLRequest,
-            completionHandler: @escaping (URLRequest?) -> Void
-        ) {
-            if let scheme = request.url?.scheme?.lowercased(), scheme == "http" || scheme == "https" {
-                completionHandler(request)
-            } else {
-                completionHandler(nil)
-            }
-        }
-    }
-
-    private nonisolated static func fetchRemoteText(_ url: URL) async throws -> String {
-        guard let scheme = url.scheme?.lowercased(),
-              (scheme == "http" || scheme == "https"),
-              let host = url.host, !host.isEmpty else {
-            throw URLError(.unsupportedURL)
-        }
-        let maxBytes = 5 * 1024 * 1024
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 20
-        let redirectDelegate = HTTPOnlyRedirectDelegate()
-        let urlSession = URLSession(configuration: config, delegate: redirectDelegate, delegateQueue: nil)
-        defer { urlSession.finishTasksAndInvalidate() }
-        let (data, response) = try await urlSession.data(from: url)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            throw URLError(.badServerResponse)
-        }
-        guard data.count <= maxBytes else {
-            throw URLError(.dataLengthExceedsMaximum)
-        }
-        guard let text = String(data: data, encoding: .utf8) else {
-            throw CocoaError(.fileReadInapplicableStringEncoding)
-        }
-        return text
-    }
 }
 
 // MARK: - BrowserExtensionBridge 原生消息路由
@@ -291,6 +442,13 @@ extension BrowserExtensionBridge {
     func broadcastUserscriptsSaveLocationChanged() {
         for handler in nativeMessagingHandlers {
             (handler as? UserscriptsNativeMessagingAdapter)?.broadcastSaveLocationChanged()
+        }
+    }
+
+    /// 同步失效原生消息适配器的扩展记录缓存，避免热导入/升级窗口期命中旧缓存。
+    func invalidateNativeMessagingCaches() {
+        for handler in nativeMessagingHandlers {
+            (handler as? UserscriptsNativeMessagingAdapter)?.invalidateExtensionRecordCache()
         }
     }
 

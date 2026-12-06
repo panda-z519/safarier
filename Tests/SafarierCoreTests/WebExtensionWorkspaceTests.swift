@@ -21,7 +21,8 @@ final class WebExtensionWorkspaceTests: XCTestCase {
             workspace.extensionResourceURL(for: record.id),
             workspace.extensionsDirectory.appendingPathComponent(record.id.uuidString, isDirectory: true)
         )
-        XCTAssertTrue(FileManager.default.fileExists(atPath: workspace.extensionResourceURL(for: record.id).appendingPathComponent("manifest.json").path))
+        XCTAssertNotNil(record.revision)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: workspace.extensionResourceDirectory(for: record).appendingPathComponent("manifest.json").path))
         XCTAssertTrue(try workspace.enabledExtensions(for: profileID).isEmpty)
 
         try workspace.enableExtension(record.id, for: profileID)
@@ -69,7 +70,7 @@ final class WebExtensionWorkspaceTests: XCTestCase {
         XCTAssertEqual(flatRecord.name, "Flat Zip Ext")
         XCTAssertEqual(flatRecord.version, "1.0.0")
         XCTAssertEqual(flatRecord.manifestVersion, 3)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: workspace.extensionResourceURL(for: flatRecord.id).appendingPathComponent("background.js").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: workspace.extensionResourceDirectory(for: flatRecord).appendingPathComponent("background.js").path))
 
         // 2. 顶层嵌套唯一文件夹且含 __MACOSX 与 .DS_Store 杂项的 zip。
         let nestedZIPData = makeStoredZIP([
@@ -84,7 +85,7 @@ final class WebExtensionWorkspaceTests: XCTestCase {
         let nestedRecord = try workspace.importExtension(from: nestedZIPURL)
         XCTAssertEqual(nestedRecord.name, "Nested Zip Ext")
         XCTAssertEqual(nestedRecord.version, "2.1.0")
-        let nestedResourceRoot = workspace.extensionResourceURL(for: nestedRecord.id)
+        let nestedResourceRoot = workspace.extensionResourceDirectory(for: nestedRecord)
         XCTAssertTrue(FileManager.default.fileExists(atPath: nestedResourceRoot.appendingPathComponent("manifest.json").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: nestedResourceRoot.appendingPathComponent("content.js").path))
 
@@ -108,7 +109,7 @@ final class WebExtensionWorkspaceTests: XCTestCase {
         let deflatedRecord = try workspace.importExtension(from: deflatedZIPURL)
         XCTAssertEqual(deflatedRecord.name, "Deflated Zip Ext")
         XCTAssertEqual(deflatedRecord.version, "3.2.1")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: workspace.extensionResourceURL(for: deflatedRecord.id).appendingPathComponent("main.js").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: workspace.extensionResourceDirectory(for: deflatedRecord).appendingPathComponent("main.js").path))
 
         // 4. 顶层存在多个同级目录且顶层无 manifest.json 时应拒绝导入。
         let ambiguousZIPData = makeStoredZIP([
@@ -140,7 +141,7 @@ final class WebExtensionWorkspaceTests: XCTestCase {
         XCTAssertEqual(crx2Record.name, "CRX2 Extension")
         XCTAssertEqual(crx2Record.version, "2.0.0")
         XCTAssertEqual(crx2Record.manifestVersion, 2)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: workspace.extensionResourceURL(for: crx2Record.id).appendingPathComponent("popup.html").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: workspace.extensionResourceDirectory(for: crx2Record).appendingPathComponent("popup.html").path))
 
         // 合成 CRX3：Cr24 + version(3) + headerSize + headerBytes + ZIP 负载。
         let crx3ZIP = makeStoredZIP([
@@ -155,7 +156,7 @@ final class WebExtensionWorkspaceTests: XCTestCase {
         XCTAssertEqual(crx3Record.name, "CRX3 Extension")
         XCTAssertEqual(crx3Record.version, "3.0.1")
         XCTAssertEqual(crx3Record.manifestVersion, 3)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: workspace.extensionResourceURL(for: crx3Record.id).appendingPathComponent("worker.js").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: workspace.extensionResourceDirectory(for: crx3Record).appendingPathComponent("worker.js").path))
 
         // 非法 CRX 头：错误魔数、未知版本、头部越界、非 ZIP 负载。
         let badPayloads: [Data] = [
@@ -658,7 +659,7 @@ final class WebExtensionWorkspaceTests: XCTestCase {
         XCTAssertEqual(demoRecord.manifestVersion, 3)
         XCTAssertTrue(
             FileManager.default.fileExists(
-                atPath: workspace.extensionResourceURL(for: demoRecord.id).appendingPathComponent("content.js").path
+                atPath: workspace.extensionResourceDirectory(for: demoRecord).appendingPathComponent("content.js").path
             )
         )
 
@@ -885,9 +886,12 @@ final class WebExtensionWorkspaceTests: XCTestCase {
         XCTAssertTrue(upgradeResult.record.isEnabledGlobally)
         XCTAssertEqual(upgradeResult.record.disabledProfileIDs, [profileB])
 
-        let extDir = workspace.extensionResourceURL(for: originalID)
+        let extDir = workspace.extensionResourceDirectory(for: upgradeResult.record)
         XCTAssertTrue(FileManager.default.fileExists(atPath: extDir.appendingPathComponent("new.js").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: extDir.appendingPathComponent("old.js").path))
+        // 原地升级写入新的 revision 目录，并安全保留上一版目录以免影响运行中的 Runner
+        XCTAssertNotEqual(upgradeResult.record.revision, installResult.record.revision)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: workspace.extensionResourceDirectory(for: installResult.record).appendingPathComponent("old.js").path))
         XCTAssertEqual(try workspace.extensionRecords().count, 1)
 
         // 再用无 logicalID 的更高版本按大小写不敏感名称原地升级，应保留原 logicalID
@@ -1029,6 +1033,445 @@ final class WebExtensionWorkspaceTests: XCTestCase {
         XCTAssertEqual(upgraded.record.id, first.record.id)
         XCTAssertEqual(upgraded.record.version, "3.0.0")
         XCTAssertEqual(try workspace.extensionRecords().count, 2)
+    }
+
+    func testXPIArchiveTopLevelDocsDarwinSymlinkZipBombAndSubprocessTimeout() throws {
+        let root = try makeTempDirectory("extension-archive-hardening")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
+
+        // 1. 支持 .xpi 归档（本质为 ZIP），并允许顶层常见说明文件（README/LICENSE/CHANGELOG）与唯一扩展目录共存
+        let xpiData = makeStoredZIP([
+            .file("README.md", Data("# Extension Readme".utf8)),
+            .file("LICENSE", Data("MIT".utf8)),
+            .file("CHANGELOG.md", Data("## 1.0.0".utf8)),
+            .file("firefox-ext/manifest.json", Data(#"{"manifest_version":3,"name":"Firefox XPI Ext","version":"1.2.0","description":"XPI desc"}"#.utf8)),
+            .file("firefox-ext/bg.js", Data("console.log('xpi');".utf8)),
+        ])
+        let xpiURL = root.appendingPathComponent("sample.xpi")
+        try xpiData.write(to: xpiURL)
+
+        let xpiRecord = try workspace.importExtension(from: xpiURL)
+        XCTAssertEqual(xpiRecord.name, "Firefox XPI Ext")
+        XCTAssertEqual(xpiRecord.sourceKind, "xpi")
+        XCTAssertEqual(xpiRecord.descriptionText, "XPI desc")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: workspace.extensionResourceDirectory(for: xpiRecord).appendingPathComponent("bg.js").path))
+
+        // 2. macOS / Darwin (hostOS == 19) 的逃逸符号链接同样必须被拦截
+        let darwinSymlinkZIP = makeStoredZIPWithHostOS([
+            .file("manifest.json", Data(#"{"manifest_version":3,"name":"Darwin Symlink","version":"1.0"}"#.utf8)),
+            .symlink("bad_link", target: "../../etc/passwd"),
+        ], hostOS: 19)
+        let darwinSymlinkURL = root.appendingPathComponent("darwin-symlink.zip")
+        try darwinSymlinkZIP.write(to: darwinSymlinkURL)
+        XCTAssertThrowsError(try workspace.importExtension(from: darwinSymlinkURL)) { error in
+            XCTAssertEqual(error as? WorkspaceError, .invalidExtensionManifest)
+        }
+
+        // 3. 防 Zip Bomb：条目数超限、解压体积超限与异常高压缩比必须被拦截
+        let normalZIP = makeStoredZIP([
+            .file("manifest.json", Data(#"{"manifest_version":3,"name":"Normal","version":"1.0"}"#.utf8)),
+            .file("a.js", Data(repeating: 0x41, count: 1024)),
+        ])
+        let normalZIPURL = root.appendingPathComponent("normal.zip")
+        try normalZIP.write(to: normalZIPURL)
+        XCTAssertThrowsError(try ExtensionArchiveExtractor.validateZIPArchiveSafety(normalZIP, archiveURL: normalZIPURL, maxEntryCount: 1)) { error in
+            XCTAssertEqual(error as? WorkspaceError, .invalidExtensionManifest)
+        }
+        XCTAssertThrowsError(try ExtensionArchiveExtractor.validateZIPArchiveSafety(normalZIP, archiveURL: normalZIPURL, maxUncompressedBytes: 512)) { error in
+            XCTAssertEqual(error as? WorkspaceError, .invalidExtensionManifest)
+        }
+
+        // 构造真实 Deflate 高压缩比 Zip Bomb（2MB 全零压缩到 ~2KB，压缩比 ~1000x > 100x）
+        let bombSrcDir = root.appendingPathComponent("bomb-src", isDirectory: true)
+        try FileManager.default.createDirectory(at: bombSrcDir, withIntermediateDirectories: true)
+        try Data(#"{"manifest_version":3,"name":"Zip Bomb","version":"1.0"}"#.utf8)
+            .write(to: bombSrcDir.appendingPathComponent("manifest.json"))
+        try Data(repeating: 0, count: 2 * 1024 * 1024).write(to: bombSrcDir.appendingPathComponent("zeros.bin"))
+        let bombZIPURL = root.appendingPathComponent("bomb.zip")
+        let bombProc = Process()
+        bombProc.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        bombProc.currentDirectoryURL = bombSrcDir
+        bombProc.arguments = ["-qr", bombZIPURL.path, "manifest.json", "zeros.bin"]
+        try bombProc.run()
+        bombProc.waitUntilExit()
+        XCTAssertEqual(bombProc.terminationStatus, 0)
+        XCTAssertThrowsError(try workspace.importExtension(from: bombZIPURL)) { error in
+            XCTAssertEqual(error as? WorkspaceError, .invalidExtensionManifest)
+        }
+
+        // 4. 子进程超时保护：超时强杀并抛出 invalidExtensionManifest
+        XCTAssertThrowsError(try ExtensionArchiveExtractor.runSubprocessWithTimeout(
+            executablePath: "/bin/sleep",
+            arguments: ["10"],
+            captureStdout: false,
+            timeoutSeconds: 0.1
+        )) { error in
+            XCTAssertEqual(error as? WorkspaceError, .invalidExtensionManifest)
+        }
+    }
+
+    func testVersionedRevisionsSameVersionReinstallCloneScopesPrivatePermissionsAndCleanup() throws {
+        let root = try makeTempDirectory("extension-revisions-scopes")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
+
+        // 预埋历史遗留的 .upgrade-* 与 .backup-* 临时目录，验证导入/升级时自动清理
+        try FileManager.default.createDirectory(at: workspace.extensionsDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        let staleUpgrade = workspace.extensionsDirectory.appendingPathComponent(".old.upgrade-1234", isDirectory: true)
+        let staleBackup = workspace.extensionsDirectory.appendingPathComponent(".old.backup-5678", isDirectory: true)
+        try FileManager.default.createDirectory(at: staleUpgrade, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: staleBackup, withIntermediateDirectories: true)
+
+        let v1Dir = root.appendingPathComponent("v1", isDirectory: true)
+        try FileManager.default.createDirectory(at: v1Dir, withIntermediateDirectories: true)
+        try Data(#"{"manifest_version":3,"name":"Rev Ext","version":"1.0.0","description":"First"}"#.utf8)
+            .write(to: v1Dir.appendingPathComponent("manifest.json"))
+        try Data("v1".utf8).write(to: v1Dir.appendingPathComponent("marker.txt"))
+
+        let res1 = try workspace.importOrUpgradeExtension(from: v1Dir, logicalID: "rev.ext.id")
+        let rev1Dir = workspace.extensionResourceDirectory(for: res1.record)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: rev1Dir.appendingPathComponent("marker.txt").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staleUpgrade.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staleBackup.path))
+
+        // 权限收口验证：extensionsDirectory 0700、extensions.json 0600
+        let dirPerms = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: workspace.extensionsDirectory.path)[.posixPermissions] as? Int)
+        let jsonPerms = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: workspace.extensionsStoreURL.path)[.posixPermissions] as? Int)
+        XCTAssertEqual(dirPerms, 0o700)
+        XCTAssertEqual(jsonPerms, 0o600)
+
+        // 1. 旧记录（revision == nil）在容器顶层无 manifest.json 时，安全兜底命中唯一 rev-* 目录
+        let legacyWithoutFlat = SafarierExtensionRecord(id: res1.record.id, name: "Legacy", version: "1.0.0", manifestVersion: 3, revision: nil)
+        XCTAssertEqual(workspace.extensionResourceDirectory(for: legacyWithoutFlat).standardizedFileURL, rev1Dir.standardizedFileURL)
+
+        // 2. 真正的旧版扁平目录（extensions/<UUID>/manifest.json 且 revision == nil）仍指向顶层目录
+        let flatLegacyID = UUID()
+        let flatLegacyDir = workspace.extensionResourceURL(for: flatLegacyID)
+        try FileManager.default.createDirectory(at: flatLegacyDir, withIntermediateDirectories: true)
+        try Data(#"{"manifest_version":3,"name":"Flat Legacy","version":"1.0.0"}"#.utf8)
+            .write(to: flatLegacyDir.appendingPathComponent("manifest.json"))
+        let flatLegacyRecord = SafarierExtensionRecord(id: flatLegacyID, name: "Flat Legacy", version: "1.0.0", manifestVersion: 3, revision: nil)
+        XCTAssertEqual(workspace.extensionResourceDirectory(for: flatLegacyRecord).standardizedFileURL, flatLegacyDir.standardizedFileURL)
+
+        // 3. 无顶层 manifest.json 且含多个 rev-* 目录时，兜底选取最高修订号并忽略逃逸符号链接
+        let multiRevID = UUID()
+        let multiRevContainer = workspace.extensionResourceURL(for: multiRevID)
+        let rev1Fallback = multiRevContainer.appendingPathComponent("rev-1", isDirectory: true)
+        let rev2Fallback = multiRevContainer.appendingPathComponent("rev-2", isDirectory: true)
+        let rev10Fallback = multiRevContainer.appendingPathComponent("rev-10", isDirectory: true)
+        let outsideEvilRev = root.appendingPathComponent("outside-rev-999", isDirectory: true)
+        for dir in [rev1Fallback, rev2Fallback, rev10Fallback, outsideEvilRev] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Data(#"{"manifest_version":3,"name":"Multi Rev","version":"1.0.0"}"#.utf8)
+                .write(to: dir.appendingPathComponent("manifest.json"))
+        }
+        try FileManager.default.createSymbolicLink(
+            at: multiRevContainer.appendingPathComponent("rev-999"),
+            withDestinationURL: outsideEvilRev
+        )
+        let multiRevRecord = SafarierExtensionRecord(id: multiRevID, name: "Multi Rev", version: "1.0.0", manifestVersion: 3, revision: nil)
+        XCTAssertEqual(workspace.extensionResourceDirectory(for: multiRevRecord).lastPathComponent, "rev-10")
+
+        // 显式 allowSameVersionReinstall: true 允许同版本重装修复到新 revision 目录
+        try Data("v1-repaired".utf8).write(to: v1Dir.appendingPathComponent("marker.txt"))
+        let res1Repair = try workspace.importOrUpgradeExtension(from: v1Dir, logicalID: "rev.ext.id", allowSameVersionReinstall: true)
+        XCTAssertEqual(res1Repair.action, .upgraded(previousVersion: "1.0.0"))
+        XCTAssertNotEqual(res1Repair.record.revision, res1.record.revision)
+        let rev2Dir = workspace.extensionResourceDirectory(for: res1Repair.record)
+        XCTAssertEqual(try String(contentsOf: rev2Dir.appendingPathComponent("marker.txt"), encoding: .utf8), "v1-repaired")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: rev1Dir.path), "上一版 revision 应安全保留以防打断运行中 Runner")
+
+        // 再次升级到 v2.0.0 时应自动回收最旧的 rev1Dir，保留 rev2Dir 与 rev3Dir
+        let v2Dir = root.appendingPathComponent("v2", isDirectory: true)
+        try FileManager.default.createDirectory(at: v2Dir, withIntermediateDirectories: true)
+        try Data(#"{"manifest_version":3,"name":"Rev Ext","version":"2.0.0","description":"Second"}"#.utf8)
+            .write(to: v2Dir.appendingPathComponent("manifest.json"))
+        let res2 = try workspace.importOrUpgradeExtension(from: v2Dir, logicalID: "rev.ext.id")
+        let rev3Dir = workspace.extensionResourceDirectory(for: res2.record)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: rev3Dir.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: rev2Dir.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rev1Dir.path), "超过上一版的陈旧 revision 目录应被清理")
+
+        // cloneExtensionScopes 同时复制 extensions.json 与 UserscriptsNativeHost 单环境配置
+        let sourceProfile = UUID()
+        let targetProfile = UUID()
+        try workspace.enableExtension(res2.record.id, for: sourceProfile)
+        let usHost = UserscriptsNativeHost(workspaceRoot: workspace.root)
+        try usHost.setProfileMode(.allowlistOnly, for: sourceProfile)
+        try usHost.setScriptEnabled(true, filename: "Helper.user.js", for: sourceProfile)
+
+        try workspace.cloneExtensionScopes(from: sourceProfile, to: targetProfile)
+        XCTAssertEqual(try workspace.enabledExtensions(for: targetProfile).map(\.id), [res2.record.id])
+        XCTAssertEqual(usHost.profileConfig(for: targetProfile), usHost.profileConfig(for: sourceProfile))
+
+        // removeRunnerArtifacts 同步清理 extensions.json 与 Userscripts profileConfigs
+        workspace.removeRunnerArtifacts(for: targetProfile)
+        XCTAssertTrue(try workspace.enabledExtensions(for: targetProfile).isEmpty)
+        XCTAssertNil(usHost.loadSettings().profileConfigs[targetProfile])
+        XCTAssertNotNil(usHost.loadSettings().profileConfigs[sourceProfile])
+    }
+
+    func testZIP64ZipInfoValidationFailsClosedOnMalformedLinesAndUnknownFileTypes() throws {
+        // 1. 正常普通文件（-）与目录（d）行应通过校验
+        let validListing = """
+        Archive:  /tmp/demo.zip
+        Zip file size: 512 bytes, number of entries: 2
+        drwxr-xr-x  3.0 unx        0 bx        0 stor 26-Dec-05 12:00 sub/
+        -rw-r--r--  3.0 unx      120 tx       96 defN 26-Dec-05 12:00 manifest.json
+        2 files, 120 bytes uncompressed, 96 bytes compressed:  20.0%
+        """
+        XCTAssertNoThrow(try ExtensionArchiveZIPValidator.validateZipInfoOutput(
+            entryNames: ["sub/", "manifest.json"],
+            listingOutput: validListing
+        ))
+
+        // 2. 未知文件类型 '?'（如畸形/DOS 伪装权限位）必须被 Fail-Closed 拒绝
+        let unknownTypeListing = """
+        Archive:  /tmp/unknown.zip
+        Zip file size: 256 bytes, number of entries: 1
+        ?rw-------  2.0 unx       49 b-       44 defN 26-Dec-05 12:00 manifest.json
+        1 file, 49 bytes uncompressed, 44 bytes compressed:  10.2%
+        """
+        XCTAssertThrowsError(try ExtensionArchiveZIPValidator.validateZipInfoOutput(
+            entryNames: ["manifest.json"],
+            listingOutput: unknownTypeListing
+        )) { error in
+            XCTAssertEqual(error as? WorkspaceError, .invalidExtensionManifest)
+        }
+
+        // 3. 列数不足（columns.count < 6）的畸形输出行绝不能静默跳过，必须抛出 invalidExtensionManifest
+        let shortColumnsListing = """
+        Archive:  /tmp/short.zip
+        -rw-r--r-- 3.0 unx 100 manifest.json
+        """
+        XCTAssertThrowsError(try ExtensionArchiveZIPValidator.validateZipInfoOutput(
+            entryNames: ["manifest.json"],
+            listingOutput: shortColumnsListing
+        )) { error in
+            XCTAssertEqual(error as? WorkspaceError, .invalidExtensionManifest)
+        }
+
+        // 4. 体积列不可解析为 UInt64 时必须 Fail-Closed 拒绝（绝不绕过压缩比与体积上限校验）
+        let nonNumericSizeListing = """
+        Archive:  /tmp/non-numeric.zip
+        -rw-r--r--  3.0 unx  CORRUPT tx       96 defN 26-Dec-05 12:00 manifest.json
+        """
+        XCTAssertThrowsError(try ExtensionArchiveZIPValidator.validateZipInfoOutput(
+            entryNames: ["manifest.json"],
+            listingOutput: nonNumericSizeListing
+        )) { error in
+            XCTAssertEqual(error as? WorkspaceError, .invalidExtensionManifest)
+        }
+
+        // 5. 高压缩比 Zip Bomb（2MB 压成 1KB）在 zipinfo 路径同样必须被拒绝
+        let zipBombListing = """
+        Archive:  /tmp/bomb.zip
+        -rw-r--r--  3.0 unx  2097152 bx     1024 defN 26-Dec-05 12:00 zeros.bin
+        """
+        XCTAssertThrowsError(try ExtensionArchiveZIPValidator.validateZipInfoOutput(
+            entryNames: ["zeros.bin"],
+            listingOutput: zipBombListing
+        )) { error in
+            XCTAssertEqual(error as? WorkspaceError, .invalidExtensionManifest)
+        }
+    }
+
+    func testAtomicBatchSetExtensionClearDisabledOverridesAndSharedCoreHelpers() throws {
+        let root = try makeTempDirectory("extension-batch-atomic")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
+
+        let extDir = root.appendingPathComponent("ext-batch", isDirectory: true)
+        try FileManager.default.createDirectory(at: extDir, withIntermediateDirectories: true)
+        try Data(#"{"manifest_version":3,"name":"Batch Ext","version":"1.0.0"}"#.utf8)
+            .write(to: extDir.appendingPathComponent("manifest.json"))
+        let record = try workspace.importOrUpgradeExtension(from: extDir, logicalID: "com.example.batch").record
+
+        // 校验 manifestVersionLabel 与 matchingInstalledExtension 共享 Core API
+        XCTAssertEqual(record.manifestVersionLabel, "MV3")
+        XCTAssertEqual(SafarierExtensionRecord(name: "MV2", version: "1.0", manifestVersion: 2).manifestVersionLabel, "MV2")
+        XCTAssertEqual(SafarierExtensionRecord.formatManifestVersion(2.5), "2.5")
+
+        let otherSameName = SafarierExtensionRecord(name: "Batch Ext", version: "1.0", manifestVersion: 3, logicalID: "com.other.batch")
+        XCTAssertEqual(
+            SafarierWorkspace.matchingInstalledExtension(forLogicalID: "COM.EXAMPLE.BATCH", name: "Renamed", in: [record, otherSameName])?.id,
+            record.id
+        )
+        XCTAssertNil(
+            SafarierWorkspace.matchingInstalledExtension(forLogicalID: "com.third.batch", name: "Batch Ext", in: [record, otherSameName]),
+            "互异非空 logicalID 不得按名称误匹配"
+        )
+        XCTAssertEqual(
+            SafarierWorkspace.matchingInstalledExtension(forLogicalID: nil, name: "batch ext", in: [record])?.id,
+            record.id
+        )
+
+        // 观察跨进程同步通知，验证批量操作严格只发 1 次通知
+        final class CounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            var count: Int { lock.lock(); defer { lock.unlock() }; return value }
+            func reset() { lock.lock(); value = 0; lock.unlock() }
+            func increment() { lock.lock(); value += 1; lock.unlock() }
+        }
+        let counter = CounterBox()
+        let scope = ExtensionsSyncNotification.workspaceScope(for: workspace.root)
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        let observer = DistributedNotificationCenter.default().addObserver(
+            forName: ExtensionsSyncNotification.notificationName,
+            object: scope,
+            queue: queue
+        ) { _ in
+            counter.increment()
+        }
+        defer { DistributedNotificationCenter.default().removeObserver(observer) }
+
+        func waitUntilCount(atLeast target: Int, timeout: TimeInterval = 2.0) {
+            let deadline = Date().addingTimeInterval(timeout)
+            while counter.count < target && Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+        }
+
+        let profiles = (0..<5).map { _ in UUID() }
+
+        // 1. 原子批量启用 5 个环境：单次加锁写盘、仅发 1 次通知
+        counter.reset()
+        try workspace.setExtension(record.id, enabled: true, for: profiles)
+        waitUntilCount(atLeast: 1)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        XCTAssertEqual(counter.count, 1, "批量启用 5 个环境应仅发送 1 次 ExtensionsSyncNotification")
+        let afterEnable = try XCTUnwrap(workspace.extensionRecords().first { $0.id == record.id })
+        XCTAssertEqual(afterEnable.enabledProfileIDs, Set(profiles))
+
+        // 2. 开启全局并批量禁用 3 个环境，再调用 clearDisabledProfileOverrides 一次清空：仅发 1 次通知
+        try workspace.setGlobalExtension(record.id, enabled: true)
+        try workspace.setExtension(record.id, enabled: false, for: profiles.prefix(3))
+        let afterGlobalDisable = try XCTUnwrap(workspace.extensionRecords().first { $0.id == record.id })
+        XCTAssertEqual(afterGlobalDisable.disabledProfileIDs, Set(profiles.prefix(3)))
+
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        counter.reset()
+        try workspace.clearDisabledProfileOverrides(for: record.id)
+        waitUntilCount(atLeast: 1)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        XCTAssertEqual(counter.count, 1, "clearDisabledProfileOverrides 应仅发送 1 次 ExtensionsSyncNotification")
+        let afterClear = try XCTUnwrap(workspace.extensionRecords().first { $0.id == record.id })
+        XCTAssertTrue(afterClear.disabledProfileIDs.isEmpty)
+
+        // 再次调用无变化时不发冗余通知
+        counter.reset()
+        try workspace.clearDisabledProfileOverrides(for: record.id)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        XCTAssertEqual(counter.count, 0)
+
+        // 不存在的 UUID 应抛出 extensionNotFound
+        let missingID = UUID()
+        XCTAssertThrowsError(try workspace.setExtension(missingID, enabled: true, for: [profiles[0]])) { error in
+            XCTAssertEqual(error as? WorkspaceError, .extensionNotFound(missingID))
+        }
+        XCTAssertThrowsError(try workspace.clearDisabledProfileOverrides(for: missingID)) { error in
+            XCTAssertEqual(error as? WorkspaceError, .extensionNotFound(missingID))
+        }
+    }
+
+    /// 构造指定 `hostOS`（如 macOS/Darwin = 19）的 Store ZIP，用于验证跨平台符号链接校验。
+    private func makeStoredZIPWithHostOS(_ entries: [ZIPEntrySpec], hostOS: UInt16) -> Data {
+        var archive = Data()
+        var centralDirectory = Data()
+
+        for entry in entries {
+            let nameData = Data(entry.name.utf8)
+            let content = entry.content
+            let crc = crc32(content)
+            let localOffset = UInt32(archive.count)
+            let size = UInt32(content.count)
+
+            archive.append(uint32LE(0x04034b50))
+            archive.append(uint16LE(20))
+            archive.append(uint16LE(0))
+            archive.append(uint16LE(0))
+            archive.append(uint16LE(0))
+            archive.append(uint16LE(0))
+            archive.append(uint32LE(crc))
+            archive.append(uint32LE(size))
+            archive.append(uint32LE(size))
+            archive.append(uint16LE(UInt16(nameData.count)))
+            archive.append(uint16LE(0))
+            archive.append(nameData)
+            archive.append(content)
+
+            let versionMadeBy: UInt16 = (hostOS << 8) | 20
+            let unixMode: UInt32 = entry.isSymlink ? 0o120777 : 0o100644
+            let externalAttrs: UInt32 = unixMode << 16
+
+            centralDirectory.append(uint32LE(0x02014b50))
+            centralDirectory.append(uint16LE(versionMadeBy))
+            centralDirectory.append(uint16LE(20))
+            centralDirectory.append(uint16LE(0))
+            centralDirectory.append(uint16LE(0))
+            centralDirectory.append(uint16LE(0))
+            centralDirectory.append(uint16LE(0))
+            centralDirectory.append(uint32LE(crc))
+            centralDirectory.append(uint32LE(size))
+            centralDirectory.append(uint32LE(size))
+            centralDirectory.append(uint16LE(UInt16(nameData.count)))
+            centralDirectory.append(uint16LE(0))
+            centralDirectory.append(uint16LE(0))
+            centralDirectory.append(uint16LE(0))
+            centralDirectory.append(uint16LE(0))
+            centralDirectory.append(uint32LE(externalAttrs))
+            centralDirectory.append(uint32LE(localOffset))
+            centralDirectory.append(nameData)
+        }
+
+        let cdOffset = UInt32(archive.count)
+        let cdSize = UInt32(centralDirectory.count)
+        archive.append(centralDirectory)
+
+        archive.append(uint32LE(0x06054b50))
+        archive.append(uint16LE(0))
+        archive.append(uint16LE(0))
+        archive.append(uint16LE(UInt16(entries.count)))
+        archive.append(uint16LE(UInt16(entries.count)))
+        archive.append(uint32LE(cdSize))
+        archive.append(uint32LE(cdOffset))
+        archive.append(uint16LE(0))
+        return archive
+    }
+
+    func testCloneExtensionScopesRollsBackExtensionsOnUserscriptsConfigFailure() throws {
+        let root = try makeTempDirectory("clone-rollback")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storeRoot = root.appendingPathComponent("store", isDirectory: true)
+        let workspace = SafarierWorkspace(root: storeRoot)
+
+        let extDir = root.appendingPathComponent("ext", isDirectory: true)
+        try FileManager.default.createDirectory(at: extDir, withIntermediateDirectories: true)
+        try Data(#"{"manifest_version":3,"name":"Clone Guard Ext","version":"1.0.0"}"#.utf8)
+            .write(to: extDir.appendingPathComponent("manifest.json"))
+        let record = try workspace.importExtension(from: extDir)
+
+        let sourceProfileID = UUID()
+        let targetProfileID = UUID()
+        try workspace.enableExtension(record.id, for: sourceProfileID)
+
+        // 破坏 userscripts-host.json，使 cloneProfileConfig 必然失败并触发回滚
+        let corruptConfigURL = storeRoot.appendingPathComponent("userscripts-host.json")
+        try Data("{not valid json".utf8).write(to: corruptConfigURL)
+
+        XCTAssertThrowsError(try workspace.cloneExtensionScopes(from: sourceProfileID, to: targetProfileID))
+
+        let afterRecords = try workspace.extensionRecords()
+        let reloaded = try XCTUnwrap(afterRecords.first(where: { $0.id == record.id }))
+        XCTAssertTrue(reloaded.enabledProfileIDs.contains(sourceProfileID))
+        XCTAssertFalse(
+            reloaded.enabledProfileIDs.contains(targetProfileID),
+            "Userscripts 克隆失败后必须回滚 extensions.json，不得残留孤立目标环境 ID"
+        )
+        XCTAssertFalse(reloaded.disabledProfileIDs.contains(targetProfileID))
     }
 }
 

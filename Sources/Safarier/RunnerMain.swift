@@ -179,7 +179,18 @@ enum RunnerMain {
                 let session = BrowserSession(profile: effectiveProfile, output: output, outboundDescription: outboundDescription, diagnostics: diagnostics, workspace: workspace)
                 controller = session
                 app.delegate = session
-                session.start(urls: spec.startURLs, background: spec.background)
+                if let runtime = session.extensionRuntime, !runtime.states.isEmpty, !spec.startURLs.isEmpty {
+                    // 冷启动防竞态：待 RunLoop 启动后以短超时等待扩展就位，再打开首批 URL，超时绝不卡死启动。
+                    Task { @MainActor in
+                        await session.startAfterWaitingForExtensions(
+                            urls: spec.startURLs,
+                            background: spec.background,
+                            timeout: 1.5
+                        )
+                    }
+                } else {
+                    session.start(urls: spec.startURLs, background: spec.background)
+                }
             }
             app.run()
             exit(0)

@@ -550,6 +550,477 @@ final class WebExtensionSupportTests: XCTestCase {
         XCTAssertTrue(enteredPending)
         XCTAssertEqual(runtime.states[record.id], .loaded)
     }
+
+    func testGrantRequiredPermissionsPreservesContentScriptsOverlappingOptionalHostPermissions() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let root = try makeTempDirectory("webextension-overlap-perm")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        try writeExtensionSource(
+            at: source,
+            manifest: """
+            {
+              "manifest_version": 3,
+              "name": "Overlap Content Script Ext",
+              "version": "1.0.0",
+              "optional_host_permissions": [
+                "https://overlap.example.com/*",
+                "https://optional-only.example.net/*"
+              ],
+              "content_scripts": [
+                {
+                  "matches": ["https://overlap.example.com/*"],
+                  "js": ["content.js"]
+                }
+              ]
+            }
+            """,
+            files: ["content.js": "void 0;"]
+        )
+
+        let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
+        let record = try workspace.importExtension(from: source)
+        let profile = Profile(name: "overlap-perm", mode: .ephemeral)
+        let controller = WKWebExtensionController(configuration: .nonPersistent())
+        let runtime = WebExtensionRuntime(
+            controller: controller,
+            workspace: workspace,
+            profileID: profile.id,
+            profileMode: profile.mode,
+            records: []
+        )
+
+        await runtime.load(record)
+        XCTAssertEqual(runtime.states[record.id], .loaded)
+
+        let context = try XCTUnwrap(runtime.context(for: record.id))
+        let overlapPattern = try WKWebExtension.MatchPattern(string: "https://overlap.example.com/*")
+        let optionalOnlyPattern = try WKWebExtension.MatchPattern(string: "https://optional-only.example.net/*")
+
+        let computedRequired = WebExtensionRuntime.requiredMatchPatterns(for: context.webExtension)
+        XCTAssertTrue(computedRequired.contains(overlapPattern), "同时出现在 content_scripts.matches 与 optional_host_permissions 的规则不得被误删")
+        XCTAssertFalse(computedRequired.contains(optionalOnlyPattern), "纯可选宿主权限不应被自动纳入必需规则")
+
+        XCTAssertEqual(context.permissionStatus(for: overlapPattern), .grantedExplicitly)
+        XCTAssertTrue(context.hasAccess(to: try XCTUnwrap(URL(string: "https://overlap.example.com/app"))))
+        XCTAssertNotEqual(context.permissionStatus(for: optionalOnlyPattern), .grantedExplicitly)
+        XCTAssertFalse(context.hasAccess(to: try XCTUnwrap(URL(string: "https://optional-only.example.net/api"))))
+    }
+
+    func testUnsupportedChromeAPIsAreDeclaredOnLoadedContext() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let root = try makeTempDirectory("webextension-unsupported-apis")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        try writeExtensionSource(
+            at: source,
+            manifest: #"{"manifest_version":3,"name":"API Probe","version":"1.0"}"#
+        )
+
+        let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
+        let record = try workspace.importExtension(from: source)
+        let controller = WKWebExtensionController(configuration: .nonPersistent())
+        let runtime = WebExtensionRuntime(
+            controller: controller,
+            workspace: workspace,
+            profileID: UUID(),
+            profileMode: .ephemeral,
+            records: []
+        )
+
+        await runtime.load(record)
+        let context = try XCTUnwrap(runtime.context(for: record.id))
+        let expectedAPIs = [
+            "sidePanel", "offscreen", "downloads", "identity", "proxy",
+            "bookmarks", "history", "notifications", "tabGroups", "debugger",
+            "devtools", "browsingData", "sessions", "management",
+            "pageCapture", "tabCapture", "desktopCapture",
+        ]
+        for api in expectedAPIs {
+            XCTAssertTrue(context.unsupportedAPIs.contains(api), "缺少未实现 API 声明：\(api)")
+            XCTAssertTrue(context.unsupportedAPIs.contains("browser.\(api)"), "缺少 browser 命名空间声明：browser.\(api)")
+            XCTAssertTrue(context.unsupportedAPIs.contains("chrome.\(api)"), "缺少 chrome 命名空间声明：chrome.\(api)")
+        }
+    }
+
+    func testErrorsNotificationTriggersStateChangeAndRemovesObserversOnUnloadAndDeinit() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let root = try makeTempDirectory("webextension-error-observer")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        try writeExtensionSource(
+            at: source,
+            manifest: #"{"manifest_version":3,"name":"Observer Ext","version":"1.0"}"#
+        )
+
+        let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
+        let record = try workspace.importExtension(from: source)
+        let controller = WKWebExtensionController(configuration: .nonPersistent())
+
+        var heldContext: WKWebExtensionContext?
+        var callbackCount = 0
+        do {
+            let runtime = WebExtensionRuntime(
+                controller: controller,
+                workspace: workspace,
+                profileID: UUID(),
+                profileMode: .ephemeral,
+                records: []
+            )
+            await runtime.load(record)
+            let context = try XCTUnwrap(runtime.context(for: record.id))
+            heldContext = context
+
+            runtime.onStateChange = { callbackCount += 1 }
+            NotificationCenter.default.post(
+                name: WKWebExtensionContext.errorsDidUpdateNotification,
+                object: context
+            )
+            XCTAssertEqual(callbackCount, 1, "报错更新通知应触发 onStateChange")
+
+            // 卸载后观察者必须被移除，不再触发回调。
+            runtime.unload(record.id)
+            let countAfterUnload = callbackCount
+            NotificationCenter.default.post(
+                name: WKWebExtensionContext.errorsDidUpdateNotification,
+                object: context
+            )
+            XCTAssertEqual(callbackCount, countAfterUnload, "卸载后不应继续响应旧上下文的报错通知")
+
+            // 再次加载后让 runtime 自然释放，验证 deinit 正确移除观察者。
+            await runtime.load(record)
+            heldContext = try XCTUnwrap(runtime.context(for: record.id))
+            callbackCount = 0
+        }
+
+        if let context = heldContext {
+            NotificationCenter.default.post(
+                name: WKWebExtensionContext.errorsDidUpdateNotification,
+                object: context
+            )
+        }
+        XCTAssertEqual(callbackCount, 0, "runtime 释放后不应再收到通知回调")
+    }
+
+    func testBackgroundLoadFailureRecordsRuntimeErrorWithoutOverwritingLoadedState() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let root = try makeTempDirectory("webextension-bg-fail")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        // 声明指向缺失文件的后台脚本，使解析或后台启动阶段产生真实诊断告警。
+        try writeExtensionSource(
+            at: source,
+            manifest: """
+            {
+              "manifest_version": 3,
+              "name": "Broken Background Ext",
+              "version": "1.0",
+              "background": {
+                "service_worker": "missing-worker.js"
+              }
+            }
+            """
+        )
+
+        let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
+        let record = try workspace.importExtension(from: source)
+        let controller = WKWebExtensionController(configuration: .nonPersistent())
+        let runtime = WebExtensionRuntime(
+            controller: controller,
+            workspace: workspace,
+            profileID: UUID(),
+            profileMode: .ephemeral,
+            records: []
+        )
+
+        await runtime.load(record)
+        XCTAssertEqual(runtime.states[record.id], .loaded, "后台脚本启动失败不应覆盖 .loaded 主状态")
+
+        let errors = runtime.runtimeErrors(for: record.id)
+        XCTAssertFalse(errors.isEmpty, "应收集到后台脚本加载失败或解析期诊断错误")
+        for message in errors {
+            XCTAssertFalse(message.contains(root.path), "运行期错误必须脱敏本机路径：\(message)")
+        }
+
+        let snapshot = try XCTUnwrap(runtime.snapshot(for: record.id))
+        XCTAssertEqual(snapshot.state, .loaded)
+        XCTAssertEqual(snapshot.runtimeErrors, errors)
+    }
+
+    func testReloadVersionedResourceSubdirectoryAndRemoveExtensionData() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let root = try makeTempDirectory("webextension-reload-data")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        try writeExtensionSource(
+            at: source,
+            manifest: #"{"manifest_version":3,"name":"Reloadable Ext","version":"1.0.0","permissions":["storage"]}"#
+        )
+
+        let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
+        let record = try workspace.importExtension(from: source)
+        let controller = WKWebExtensionController(configuration: .nonPersistent())
+        let runtime = WebExtensionRuntime(
+            controller: controller,
+            workspace: workspace,
+            profileID: UUID(),
+            profileMode: .ephemeral,
+            records: []
+        )
+
+        await runtime.load(record)
+        XCTAssertEqual(runtime.states[record.id], .loaded)
+        XCTAssertEqual(runtime.snapshot(for: record.id)?.displayName, "Reloadable Ext")
+
+        // 模拟版本化子目录布局（清理旧资源并写入 rev-1 与 rev-2），验证按 revision 精准解析、兜底选最新与 reload。
+        let extRoot = workspace.extensionsDirectory.appendingPathComponent(record.id.uuidString, isDirectory: true)
+        if let children = try? FileManager.default.contentsOfDirectory(at: extRoot, includingPropertiesForKeys: nil) {
+            for child in children {
+                try FileManager.default.removeItem(at: child)
+            }
+        }
+        try writeExtensionSource(
+            at: extRoot.appendingPathComponent("rev-1", isDirectory: true),
+            manifest: #"{"manifest_version":3,"name":"Reloadable v1","version":"1.0.1","permissions":["storage"]}"#
+        )
+        try writeExtensionSource(
+            at: extRoot.appendingPathComponent("rev-2", isDirectory: true),
+            manifest: #"{"manifest_version":3,"name":"Reloadable v2","version":"2.0.0","permissions":["storage"]}"#
+        )
+
+        var legacyRecordWithoutRevision = record
+        legacyRecordWithoutRevision.revision = nil
+        XCTAssertEqual(runtime.resolveResourceBaseURL(for: legacyRecordWithoutRevision).lastPathComponent, "rev-2")
+
+        var updatedRecord = record
+        updatedRecord.version = "2.0.0"
+        updatedRecord.revision = "rev-2"
+        XCTAssertEqual(runtime.resolveResourceBaseURL(for: updatedRecord).lastPathComponent, "rev-2")
+        await runtime.reload(updatedRecord)
+        XCTAssertEqual(runtime.states[record.id], .loaded)
+        XCTAssertEqual(runtime.snapshot(for: record.id)?.displayName, "Reloadable v2")
+        XCTAssertEqual(runtime.snapshot(for: record.id)?.version, "2.0.0")
+
+        // 加载态与卸载态调用 removeExtensionData 均应安全完成。
+        await runtime.removeExtensionData(for: record.id)
+        runtime.unload(record.id)
+        await runtime.removeExtensionData(for: record.id)
+        XCTAssertTrue(runtime.loadedRecordIDs().isEmpty)
+    }
+
+    func testAttachInheritsProcessPoolAfterPrivacyApplyAndExposesEffectiveOutboundProxy() throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        final class ProcessPoolReplacingPrivacyAdapter: PrivacyProtectionAdapter {
+            let identifier = "test-pool-replacer"
+            let replacementPool: AnyObject
+            var applied = false
+
+            init() throws {
+                self.replacementPool = try SPIRuntimeBridge.newInstance(
+                    className: SPIPrivacyAdapter.Symbols.webKit.processPoolClass
+                ).get()
+            }
+
+            func apply(to configuration: WKWebViewConfiguration, for profile: Profile, report: inout PrivacyCapabilityReport) {
+                applied = true
+                _ = SPIRuntimeBridge.setObject(
+                    replacementPool,
+                    SPIPrivacyAdapter.Symbols.webKit.processPoolSetter,
+                    on: configuration
+                )
+            }
+        }
+
+        let root = try makeTempDirectory("webextension-pool-and-proxy")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = SafarierWorkspace(root: root)
+        let credentials = InMemoryCredentialStore()
+        let proxy = ProxySettings(name: "socks", kind: .socks5, host: "127.0.0.1", port: 21080, username: "alice")
+        try credentials.setPassword("s3cr3t", forKey: proxy.credentialKey)
+
+        let poolAdapter = try ProcessPoolReplacingPrivacyAdapter()
+        let factory = WebViewConfigurationFactory(
+            credentials: credentials,
+            privacy: poolAdapter,
+            safariApplicationName: "Version/27.0 Safari/605.1.15",
+            extensionWorkspace: workspace
+        )
+
+        // 有代理时：验证 effectiveOutboundProxy 与扩展配置继承进程池及弹窗权限。
+        let proxiedProfile = Profile(name: "proxied", mode: .ephemeral, proxyID: proxy.id)
+        let proxiedOutput = try factory.make(profile: proxiedProfile, proxy: proxy, processLanguages: [])
+        XCTAssertTrue(poolAdapter.applied)
+        XCTAssertEqual(
+            proxiedOutput.effectiveOutboundProxy,
+            WebViewConfigurationFactory.Output.EffectiveOutboundProxy(proxy: proxy, password: "s3cr3t")
+        )
+
+        let controller = try XCTUnwrap(proxiedOutput.configuration.webExtensionController)
+        let extWebConfig = try XCTUnwrap(controller.configuration.webViewConfiguration)
+        XCTAssertTrue(extWebConfig.preferences.javaScriptCanOpenWindowsAutomatically)
+
+        let pagePool = try SPIRuntimeBridge.getObject(
+            SPIPrivacyAdapter.Symbols.webKit.processPoolGetter,
+            on: proxiedOutput.configuration
+        ).get()
+        let extPool = try SPIRuntimeBridge.getObject(
+            SPIPrivacyAdapter.Symbols.webKit.processPoolGetter,
+            on: extWebConfig
+        ).get()
+        XCTAssertTrue(pagePool === poolAdapter.replacementPool)
+        XCTAssertTrue(extPool === pagePool, "扩展 WebView 配置必须继承 privacy.apply 之后的同一进程池")
+
+        // 无代理时：effectiveOutboundProxy 必须为 nil。
+        let directProfile = Profile(name: "direct", mode: .ephemeral)
+        let directOutput = try factory.make(profile: directProfile, proxy: nil, processLanguages: [])
+        XCTAssertNil(directOutput.effectiveOutboundProxy)
+
+        // 兼容旧初始化签名：WebExtensionSnapshot.runtimeErrors 默认为空数组。
+        let legacySnapshot = WebExtensionSnapshot(
+            id: UUID(),
+            name: "Legacy",
+            displayName: "Legacy",
+            version: "1.0",
+            manifestVersion: 3,
+            state: .loaded,
+            hasOptionsPage: false,
+            hasAction: false
+        )
+        XCTAssertTrue(legacySnapshot.runtimeErrors.isEmpty)
+    }
+
+    func testWaitUntilSettledRespondsToTaskCancellationPromptly() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let root = try makeTempDirectory("webextension-wait-cancel")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("ext", isDirectory: true)
+        try writeExtensionSource(
+            at: source,
+            manifest: #"{"manifest_version":3,"name":"Cancel Wait Ext","version":"1.0"}"#
+        )
+
+        let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
+        let record = try workspace.importExtension(from: source)
+        let profile = Profile(name: "cancel-wait", mode: .ephemeral)
+        try workspace.enableExtension(record.id, for: profile.id)
+
+        let controller = WKWebExtensionController(configuration: .nonPersistent())
+        let runtime = WebExtensionRuntime(
+            controller: controller,
+            workspace: workspace,
+            profileID: profile.id,
+            profileMode: profile.mode,
+            records: [record]
+        )
+
+        // 1. 启动阶段（isStartTaskRunning == true）：取消 waitUntilSettled 任务必须立刻唤醒返回，不得阻塞在不可取消的 task.value 上。
+        runtime.start()
+        let startWaiter = Task { @MainActor in
+            await runtime.waitUntilSettled()
+        }
+        startWaiter.cancel()
+        let cancelStart = Date()
+        await startWaiter.value
+        let cancelElapsed = Date().timeIntervalSince(cancelStart)
+        XCTAssertLessThan(cancelElapsed, 0.4, "启动等待任务被取消后应立即返回，实际耗时：\(cancelElapsed)s")
+
+        // 取消单个等待者后，后续正常的 waitUntilSettled 仍应完整等待启动收敛到 .loaded。
+        await runtime.waitUntilSettled()
+        XCTAssertEqual(runtime.states[record.id], .loaded)
+
+        // 2. 单扩展 load 挂起期间：取消 waiter 后立刻返回且不破坏正常加载结果。
+        var didSpawnCancelledWaiter = false
+        var midLoadCancelledWaiter: Task<Void, Never>?
+        runtime.onStateChange = { [weak runtime] in
+            guard let runtime, !didSpawnCancelledWaiter, runtime.states[record.id] == .pending else { return }
+            didSpawnCancelledWaiter = true
+            let task = Task { @MainActor in
+                await runtime.waitUntilSettled()
+            }
+            task.cancel()
+            midLoadCancelledWaiter = task
+        }
+        await runtime.load(record)
+        let midCancelStart = Date()
+        await midLoadCancelledWaiter?.value
+        XCTAssertLessThan(Date().timeIntervalSince(midCancelStart), 0.4)
+        runtime.onStateChange = nil
+        XCTAssertTrue(didSpawnCancelledWaiter)
+        XCTAssertEqual(runtime.states[record.id], .loaded)
+    }
+
+    func testDefaultUnsupportedAPIsReuseCoreAuthoritativeSourceAndUnloadFailurePreservesErrorObserver() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        // 1. 验证 WebKit 层未实现 API 清单直接复用 Core 单一权威真源，杜绝双份漂移。
+        XCTAssertEqual(WebExtensionRuntime.defaultUnsupportedChromeAPIs, WebExtensionUnsupportedAPI.runtimeAPINames)
+        XCTAssertEqual(WebExtensionRuntime.defaultUnsupportedAPIs, WebExtensionUnsupportedAPI.runtimeUnsupportedAPIIdentifiers)
+
+        // 2. 验证缺陷 #11c：controller.unload 失败且上下文仍驻留控制器时，必须保留错误观察者继续接收报错更新。
+        let root = try makeTempDirectory("webextension-unload-observer-keep")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("ext", isDirectory: true)
+        try writeExtensionSource(
+            at: source,
+            manifest: #"{"manifest_version":3,"name":"Keep Observer Ext","version":"1.0"}"#
+        )
+
+        let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
+        let record = try workspace.importExtension(from: source)
+        let controller = WKWebExtensionController(configuration: .nonPersistent())
+        let runtime = WebExtensionRuntime(
+            controller: controller,
+            workspace: workspace,
+            profileID: UUID(),
+            profileMode: .ephemeral,
+            records: []
+        )
+        await runtime.load(record)
+        let context = try XCTUnwrap(runtime.context(for: record.id))
+
+        var stateChangeCount = 0
+        runtime.onStateChange = { stateChangeCount += 1 }
+        runtime.unloadContextHook = { _ in
+            throw NSError(domain: "TestUnload", code: 99, userInfo: [NSLocalizedDescriptionKey: "simulated unload failure"])
+        }
+
+        runtime.unload(record.id)
+        if case .failed(let reason)? = runtime.states[record.id] {
+            XCTAssertTrue(reason.contains("simulated unload failure"))
+        } else {
+            XCTFail("卸载失败应置为 .failed")
+        }
+        XCTAssertTrue(runtime.context(for: record.id) === context, "上下文仍驻留控制器时不得清空 contexts 映射")
+
+        let countAfterFailedUnload = stateChangeCount
+        NotificationCenter.default.post(
+            name: WKWebExtensionContext.errorsDidUpdateNotification,
+            object: context
+        )
+        XCTAssertEqual(
+            stateChangeCount,
+            countAfterFailedUnload + 1,
+            "卸载失败且上下文仍驻留控制器时必须保留错误观察者，不能提前摘除"
+        )
+
+        // 恢复真实卸载后，观察者必须被可靠移除。
+        runtime.unloadContextHook = nil
+        runtime.unload(record.id)
+        XCTAssertNil(runtime.context(for: record.id))
+        let countAfterCleanUnload = stateChangeCount
+        NotificationCenter.default.post(
+            name: WKWebExtensionContext.errorsDidUpdateNotification,
+            object: context
+        )
+        XCTAssertEqual(stateChangeCount, countAfterCleanUnload, "真正卸载成功后应移除错误观察者")
+    }
 }
 
 @MainActor

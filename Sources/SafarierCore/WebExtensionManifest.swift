@@ -1,8 +1,38 @@
 import Foundation
 
+/// WebExtension 静态兼容性等级（依据 `manifest.json` 权限与扩展入口静态体检判定）。
+public enum WebExtensionCompatibilityLevel: String, Codable, Equatable, Sendable {
+    /// 纯标准 WebExtension 能力，当前内核完整支持。
+    case full
+    /// 包含部分当前内核暂不支持的可选或辅助 Chrome 专属能力，核心功能仍可能降级运行。
+    case partial
+    /// 核心能力强依赖当前内核未实现的专属 API 或缺失原生宿主，无法正常完整运行。
+    case unsupported
+}
+
+/// WebExtension 静态兼容性体检报告。
+public struct WebExtensionCompatibilityReport: Codable, Equatable, Sendable {
+    public let level: WebExtensionCompatibilityLevel
+    public let warnings: [String]
+    public let unsupportedFeatures: [String]
+    public let requiresNativeHost: Bool
+
+    public init(
+        level: WebExtensionCompatibilityLevel,
+        warnings: [String] = [],
+        unsupportedFeatures: [String] = [],
+        requiresNativeHost: Bool = false
+    ) {
+        self.level = level
+        self.warnings = warnings
+        self.unsupportedFeatures = unsupportedFeatures
+        self.requiresNativeHost = requiresNativeHost
+    }
+}
+
 /// 强类型的浏览器 WebExtension `manifest.json` 解析模型。
 /// 统一负责 UTF-8 BOM 剥离、`manifest_version` 非布尔数字校验、`_locales` 安全边界检查与 `__MSG_*__` 本地化、
-/// `nativeMessaging` 权限检测以及安全最佳图标选取。
+/// 权限与能力静态兼容性体检、`nativeMessaging` 权限检测以及安全最佳图标选取。
 public struct WebExtensionManifest: Equatable, Sendable {
     public let name: String
     public let version: String
@@ -10,6 +40,12 @@ public struct WebExtensionManifest: Equatable, Sendable {
     public let description: String
     public let requiresNativeHost: Bool
     public let iconURL: URL?
+    public let permissions: [String]
+    public let optionalPermissions: [String]
+    public let hostPermissions: [String]
+    /// 是否声明了 `chrome_url_overrides.newtab`（已由浏览器原生支持，仅作事实记录，不再视为不兼容项）。
+    public let hasOverrideNewTab: Bool
+    public let compatibility: WebExtensionCompatibilityReport
 
     public init(
         name: String,
@@ -17,7 +53,12 @@ public struct WebExtensionManifest: Equatable, Sendable {
         manifestVersion: Double,
         description: String = "",
         requiresNativeHost: Bool = false,
-        iconURL: URL? = nil
+        iconURL: URL? = nil,
+        permissions: [String] = [],
+        optionalPermissions: [String] = [],
+        hostPermissions: [String] = [],
+        hasOverrideNewTab: Bool = false,
+        compatibility: WebExtensionCompatibilityReport? = nil
     ) {
         self.name = name
         self.version = version
@@ -25,6 +66,16 @@ public struct WebExtensionManifest: Equatable, Sendable {
         self.description = description
         self.requiresNativeHost = requiresNativeHost
         self.iconURL = iconURL
+        self.permissions = permissions
+        self.optionalPermissions = optionalPermissions
+        self.hostPermissions = hostPermissions
+        self.hasOverrideNewTab = hasOverrideNewTab
+        self.compatibility = compatibility ?? WebExtensionCompatibilityReport(
+            level: requiresNativeHost ? .partial : .full,
+            warnings: [],
+            unsupportedFeatures: requiresNativeHost ? ["nativeMessaging"] : [],
+            requiresNativeHost: requiresNativeHost
+        )
     }
 
     /// 从扩展资源根目录加载并校验 `manifest.json`。
@@ -122,13 +173,32 @@ public struct WebExtensionManifest: Equatable, Sendable {
             resolvedDescription = ""
         }
 
+        let permissions = extractStringArray(forKey: "permissions", in: manifest)
+        let optionalPermissions = extractStringArray(forKey: "optional_permissions", in: manifest)
+        let hostPermissions = extractStringArray(forKey: "host_permissions", in: manifest)
+        let requiresNativeHost = declaresNativeMessaging(in: manifest)
+        let hasOverrideNewTab = declaresOverrideNewTab(in: manifest)
+        let compatibility = analyzeCompatibility(
+            in: manifest,
+            resolvedName: resolvedName,
+            permissions: permissions,
+            optionalPermissions: optionalPermissions,
+            requiresNativeHost: requiresNativeHost,
+            hasOverrideNewTab: hasOverrideNewTab
+        )
+
         return WebExtensionManifest(
             name: resolvedName,
             version: version,
             manifestVersion: manifestVersion,
             description: resolvedDescription,
-            requiresNativeHost: declaresNativeMessaging(in: manifest),
-            iconURL: resolveBestIconURL(in: manifest, resourceRoot: resourceRoot)
+            requiresNativeHost: requiresNativeHost,
+            iconURL: resolveBestIconURL(in: manifest, resourceRoot: resourceRoot),
+            permissions: permissions,
+            optionalPermissions: optionalPermissions,
+            hostPermissions: hostPermissions,
+            hasOverrideNewTab: hasOverrideNewTab,
+            compatibility: compatibility
         )
     }
 
@@ -192,21 +262,21 @@ public struct WebExtensionManifest: Equatable, Sendable {
         return nil
     }
 
-    /// 解析形如 `__MSG_xxx__` 的国际化占位符；对 `_locales`、子目录和 `messages.json` 全程执行符号链接边界校验。
+    /// 解析完整或内嵌形如 `__MSG_xxx__` 的国际化占位符（例如 `"__MSG_extName__ Beta"`）；
+    /// 对 `_locales`、子目录和 `messages.json` 全程执行符号链接边界校验。
     static func resolveLocalizedMessage(
         _ rawValue: String,
         defaultLocale: String?,
         resourceRoot: URL
     ) -> String {
         let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isUnresolvedMessagePlaceholder(trimmed) else {
+        guard let regex = messagePlaceholderRegex else {
             return trimmed
         }
 
-        let keyStart = trimmed.index(trimmed.startIndex, offsetBy: 6)
-        let keyEnd = trimmed.index(trimmed.endIndex, offsetBy: -2)
-        let messageKey = String(trimmed[keyStart..<keyEnd])
-        guard !messageKey.isEmpty else {
+        let fullRange = NSRange(trimmed.startIndex..., in: trimmed)
+        let matches = regex.matches(in: trimmed, options: [], range: fullRange)
+        guard !matches.isEmpty else {
             return trimmed
         }
 
@@ -226,6 +296,9 @@ public struct WebExtensionManifest: Equatable, Sendable {
             options: []
         )) ?? []
 
+        // 预解析当前候选顺序下合法的 messages.json 字典，避免多占位符重复读盘。
+        var loadedMessageMaps: [[String: Any]] = []
+        var visitedDirPaths: Set<String> = []
         for locale in candidates {
             // 严禁拼接未经校验的 default_locale 路径，仅允许匹配 _locales 下的合法直接子目录名。
             guard !locale.isEmpty,
@@ -236,6 +309,7 @@ public struct WebExtensionManifest: Equatable, Sendable {
                   let localeDir = availableDirectories.first(where: {
                       $0.lastPathComponent.caseInsensitiveCompare(locale) == .orderedSame
                   }),
+                  visitedDirPaths.insert(localeDir.path).inserted,
                   FileSystemSecurity.isWithinCanonicalRoot(localeDir, root: resourceRoot) else {
                 continue
             }
@@ -245,16 +319,34 @@ public struct WebExtensionManifest: Equatable, Sendable {
             guard fm.fileExists(atPath: messagesURL.path, isDirectory: &messagesIsDir),
                   !messagesIsDir.boolValue,
                   FileSystemSecurity.isWithinCanonicalRoot(messagesURL, root: resourceRoot),
-                  let message = lookupLocalizedMessage(forKey: messageKey, in: messagesURL) else {
+                  let map = loadMessagesDictionary(at: messagesURL) else {
                 continue
             }
-            let resolved = message.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !resolved.isEmpty {
-                return resolved
-            }
+            loadedMessageMaps.append(map)
         }
 
-        return trimmed
+        guard !loadedMessageMaps.isEmpty else {
+            return trimmed
+        }
+
+        var result = trimmed
+        for match in matches.reversed() {
+            guard let wholeRange = Range(match.range(at: 0), in: result),
+                  let keyRange = Range(match.range(at: 1), in: result) else {
+                continue
+            }
+            let messageKey = String(result[keyRange])
+            guard !messageKey.isEmpty else { continue }
+
+            for map in loadedMessageMaps {
+                if let resolved = lookupMessage(forKey: messageKey, in: map)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !resolved.isEmpty {
+                    result.replaceSubrange(wholeRange, with: resolved)
+                    break
+                }
+            }
+        }
+        return result
     }
 
     /// 检查 manifest 的 `permissions` / `optional_permissions` 是否声明了 `"nativeMessaging"`。
@@ -271,8 +363,120 @@ public struct WebExtensionManifest: Equatable, Sendable {
         return false
     }
 
+    // MARK: - 静态兼容性体检
+
+    private static func declaresOverrideNewTab(in manifest: [String: Any]) -> Bool {
+        guard let overrides = manifest["chrome_url_overrides"] as? [String: Any],
+              let newtab = overrides["newtab"] as? String else {
+            return false
+        }
+        return !newtab.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private static func extractStringArray(forKey key: String, in manifest: [String: Any]) -> [String] {
+        guard let raw = manifest[key] as? [Any] else { return [] }
+        return raw.compactMap { entry -> String? in
+            guard let text = entry as? String else { return nil }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+    }
+
+    private static func analyzeCompatibility(
+        in manifest: [String: Any],
+        resolvedName: String,
+        permissions: [String],
+        optionalPermissions: [String],
+        requiresNativeHost: Bool,
+        hasOverrideNewTab: Bool
+    ) -> WebExtensionCompatibilityReport {
+        var unsupportedFeatures: [String] = []
+        var warnings: [String] = []
+        var hasBlockingUnsupportedRequirement = false
+
+        func recordFeature(_ feature: String, warning: String) {
+            if !unsupportedFeatures.contains(feature) {
+                unsupportedFeatures.append(feature)
+            }
+            if !warnings.contains(warning) {
+                warnings.append(warning)
+            }
+        }
+
+        let requiredSet = Set(permissions)
+        let optionalSet = Set(optionalPermissions)
+
+        // 1. 静态检查 manifest 顶层声明的 Chrome 专属入口（chrome_url_overrides.newtab 已由浏览器原生支持，不记作不兼容）。
+        if manifest["side_panel"] != nil {
+            recordFeature("sidePanel", warning: "声明了 Chrome 侧边栏（side_panel），当前内核暂不支持侧边栏视图")
+        }
+        if manifest["offscreen"] != nil {
+            recordFeature("offscreen", warning: "声明了离屏文档（offscreen），当前内核暂不支持离屏文档")
+        }
+        if manifest["devtools_page"] != nil {
+            recordFeature("devtools", warning: "声明了开发者工具面板（devtools_page），当前内核暂不支持开发者工具扩展")
+        }
+
+        // 2. 复用单一权威清单静态检查 permissions / optional_permissions 中的非支持权限。
+        for spec in WebExtensionUnsupportedAPI.descriptors {
+            if requiredSet.contains(spec.name) {
+                recordFeature(spec.name, warning: spec.warning)
+                if spec.blockingWhenRequired {
+                    hasBlockingUnsupportedRequirement = true
+                }
+            } else if optionalSet.contains(spec.name) {
+                recordFeature(spec.name, warning: spec.warning)
+            }
+        }
+
+        // 3. 检查 nativeMessaging（内置支持 Userscripts 原生宿主时不记作缺失能力）。
+        let hasBuiltInNativeHost = requiresNativeHost && UserscriptsNativeHost.isUserscriptsExtensionName(resolvedName)
+        if requiresNativeHost && !hasBuiltInNativeHost {
+            recordFeature("nativeMessaging", warning: "声明了本机原生消息通信（nativeMessaging），缺少外部原生宿主时功能可能受限")
+        }
+
+        // 4. 综合判定兼容等级：区分纯 Web 兼容、部分兼容降级与核心入口/能力不受支持。
+        let hasContentScripts = (manifest["content_scripts"] as? [Any])?.isEmpty == false
+        let hasDeclarativeNetRequest = manifest["declarative_net_request"] != nil
+        let hasActionUI = manifest["action"] != nil || manifest["browser_action"] != nil || manifest["page_action"] != nil
+        let hasOptionsUI = manifest["options_ui"] != nil || manifest["options_page"] != nil
+        let hasStandardCore = hasContentScripts || hasDeclarativeNetRequest || hasActionUI || hasOptionsUI || hasOverrideNewTab
+
+        if !hasStandardCore && (manifest["devtools_page"] != nil || manifest["side_panel"] != nil) {
+            hasBlockingUnsupportedRequirement = true
+        }
+        if requiredSet.contains("nativeMessaging") && !hasBuiltInNativeHost && !hasContentScripts && !hasDeclarativeNetRequest {
+            hasBlockingUnsupportedRequirement = true
+        }
+
+        let level: WebExtensionCompatibilityLevel
+        if hasBlockingUnsupportedRequirement {
+            level = .unsupported
+        } else if !unsupportedFeatures.isEmpty || !warnings.isEmpty {
+            level = .partial
+        } else {
+            level = .full
+        }
+
+        return WebExtensionCompatibilityReport(
+            level: level,
+            warnings: warnings,
+            unsupportedFeatures: unsupportedFeatures,
+            requiresNativeHost: requiresNativeHost
+        )
+    }
+
+    private static let messagePlaceholderRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: "__MSG_([A-Za-z0-9_@]+)__",
+        options: []
+    )
+
     private static func isUnresolvedMessagePlaceholder(_ value: String) -> Bool {
-        value.hasPrefix("__MSG_") && value.hasSuffix("__") && value.count > 8
+        guard let regex = messagePlaceholderRegex else {
+            return value.hasPrefix("__MSG_") && value.hasSuffix("__") && value.count > 8
+        }
+        let range = NSRange(value.startIndex..., in: value)
+        return regex.firstMatch(in: value, options: [], range: range) != nil
     }
 
     private static func localeCandidates(defaultLocale: String?) -> [String] {
@@ -289,22 +493,35 @@ public struct WebExtensionManifest: Equatable, Sendable {
             appendUnique(defaultLocale)
             let normalized = defaultLocale.replacingOccurrences(of: "-", with: "_")
             appendUnique(normalized)
-            if let base = normalized.split(separator: "_").first, base.count < normalized.count {
-                appendUnique(String(base))
+            if let base = normalized.split(separator: "_").first {
+                let baseStr = String(base)
+                if base.count < normalized.count {
+                    appendUnique(baseStr)
+                }
+                if baseStr.caseInsensitiveCompare("zh") == .orderedSame {
+                    appendUnique("zh_CN")
+                    appendUnique("zh_Hans")
+                    appendUnique("zh_TW")
+                }
             }
         }
         appendUnique("en")
         appendUnique("en_US")
+        appendUnique("en_GB")
+        appendUnique("zh_CN")
+        appendUnique("zh_Hans")
+        appendUnique("zh_TW")
+        appendUnique("zh")
         return result
     }
 
-    private static func lookupLocalizedMessage(forKey key: String, in messagesURL: URL) -> String? {
+    private static func loadMessagesDictionary(at messagesURL: URL) -> [String: Any]? {
         guard let rawData = try? Data(contentsOf: messagesURL) else { return nil }
         let cleanedData = strippingUTF8BOM(rawData)
-        guard let json = try? JSONSerialization.jsonObject(with: cleanedData) as? [String: Any] else {
-            return nil
-        }
+        return try? JSONSerialization.jsonObject(with: cleanedData) as? [String: Any]
+    }
 
+    private static func lookupMessage(forKey key: String, in json: [String: Any]) -> String? {
         if let exact = json[key] as? [String: Any], let message = exact["message"] as? String {
             return message
         }

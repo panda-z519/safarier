@@ -1,4 +1,5 @@
 import AppKit
+import NaturalLanguage
 import WebKit
 
 /// 包装单个 `BrowserWindowController` 作为 WebKit 扩展标签页对象。
@@ -8,6 +9,7 @@ import WebKit
 final class BrowserExtensionTab: NSObject, WKWebExtensionTab {
     weak var controller: BrowserWindowController?
     private weak var bridge: BrowserExtensionBridge?
+    weak var parentTabRef: BrowserExtensionTab?
     private var explicitSelected: Bool?
 
     init(controller: BrowserWindowController, bridge: BrowserExtensionBridge) {
@@ -30,6 +32,51 @@ final class BrowserExtensionTab: NSObject, WKWebExtensionTab {
     func indexInWindow(for context: WKWebExtensionContext) -> Int {
         guard let controller, let bridge else { return NSNotFound }
         return bridge.indexOfTab(for: controller)
+    }
+
+    func parentTab(for context: WKWebExtensionContext) -> (any WKWebExtensionTab)? {
+        guard let parent = parentTabRef, parent.controller != nil, parent !== self else {
+            parentTabRef = nil
+            return nil
+        }
+        return parent
+    }
+
+    func setParentTab(
+        _ parentTab: (any WKWebExtensionTab)?,
+        for context: WKWebExtensionContext,
+        completionHandler: @escaping (Error?) -> Void
+    ) {
+        if let candidate = parentTab as? BrowserExtensionTab, candidate !== self, candidate.controller != nil {
+            parentTabRef = candidate
+        } else {
+            parentTabRef = nil
+        }
+        completionHandler(nil)
+    }
+
+    func isPlayingAudio(for context: WKWebExtensionContext) -> Bool {
+        guard let controller else { return false }
+        controller.refreshMediaPlaybackState()
+        return controller.isTabPlayingAudio
+    }
+
+    func isMuted(for context: WKWebExtensionContext) -> Bool {
+        controller?.isTabMuted ?? false
+    }
+
+    func setMuted(
+        _ muted: Bool,
+        for context: WKWebExtensionContext,
+        completionHandler: @escaping (Error?) -> Void
+    ) {
+        guard let controller else {
+            completionHandler(nil)
+            return
+        }
+        controller.setTabMuted(muted) {
+            completionHandler(nil)
+        }
     }
 
     func webView(for context: WKWebExtensionContext) -> WKWebView? {
@@ -172,15 +219,90 @@ final class BrowserExtensionTab: NSObject, WKWebExtensionTab {
             return
         }
         let targetURL = configuration.url ?? controller.displayURL ?? controller.webView.url
-        guard let duplicated = bridge.openTabForExtension(
-            in: controller,
+        let targetHost: BrowserWindowController
+        if let targetWindow = configuration.window as? BrowserExtensionWindow,
+           let windowHost = targetWindow.activeController ?? targetWindow.liveControllers.last {
+            targetHost = windowHost
+        } else {
+            targetHost = controller
+        }
+        let duplicatedTab = bridge.openConfiguredTab(
             url: targetURL,
-            background: !configuration.shouldBeActive
-        ) else {
+            in: targetHost,
+            configuration: configuration,
+            fallbackParentTab: self
+        )
+        completionHandler(duplicatedTab, nil)
+    }
+
+    /// 在隔离的 `defaultClient` 脚本世界中只读采样页面语种；当 `document.documentElement.lang` 合法且非 `und`/`zxx` 时直接早退，
+    /// 不再无条件访问 `document.body.innerText` 触发全页重排。
+    static let detectWebpageLocaleScript = """
+    (() => {
+      try {
+        const lang = ((document.documentElement && document.documentElement.lang) || '').trim();
+        if (lang) {
+          const primary = lang.replace(/_/g, '-').split(/[\\s,;]/)[0].toLowerCase();
+          if (primary && primary !== 'und' && primary !== 'zxx' && /^[a-z0-9-]+$/i.test(primary)) {
+            return { lang, title: '', text: '' };
+          }
+        }
+        const title = document.title || '';
+        const text = (document.body && document.body.innerText) ? document.body.innerText.slice(0, 1200) : '';
+        return { lang, title, text };
+      } catch (_) {
+        return { lang: '', title: '', text: '' };
+      }
+    })()
+    """
+
+    func detectWebpageLocale(
+        for context: WKWebExtensionContext,
+        completionHandler: @escaping (Locale?, Error?) -> Void
+    ) {
+        guard let controller else {
             completionHandler(nil, nil)
             return
         }
-        completionHandler(bridge.tab(for: duplicated), nil)
+        let fallbackTitle = controller.webView.title
+        controller.webView.evaluateJavaScript(Self.detectWebpageLocaleScript, in: nil, in: .defaultClient) { result in
+            MainActor.assumeIsolated {
+                switch result {
+                case .success(let value):
+                    let dict = value as? [String: Any]
+                    let htmlLang = dict?["lang"] as? String
+                    let title = (dict?["title"] as? String) ?? fallbackTitle
+                    let bodyText = dict?["text"] as? String
+                    completionHandler(Self.resolveLocale(htmlLang: htmlLang, title: title, bodySnippet: bodyText), nil)
+                case .failure:
+                    completionHandler(Self.resolveLocale(htmlLang: nil, title: fallbackTitle, bodySnippet: nil), nil)
+                }
+            }
+        }
+    }
+
+    /// 根据页面 `documentElement.lang` 或系统 `NLLanguageRecognizer` 推断页面语言（纯只读解析，供扩展翻译等功能使用）。
+    static func resolveLocale(htmlLang: String?, title: String?, bodySnippet: String?) -> Locale? {
+        if let rawLang = htmlLang?.trimmingCharacters(in: .whitespacesAndNewlines), !rawLang.isEmpty {
+            let normalized = rawLang.replacingOccurrences(of: "_", with: "-")
+            let firstTag = normalized.split(whereSeparator: { $0 == "," || $0 == " " || $0 == ";" }).first.map(String.init) ?? normalized
+            let lowered = firstTag.lowercased()
+            if !firstTag.isEmpty,
+               lowered != "und",
+               lowered != "zxx",
+               firstTag.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" }) {
+                return Locale(identifier: firstTag)
+            }
+        }
+        let sample = [title, bodySnippet]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        guard !sample.isEmpty else { return nil }
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(sample)
+        guard let dominant = recognizer.dominantLanguage, dominant != .undetermined else { return nil }
+        return Locale(identifier: dominant.rawValue)
     }
 
     func close(
@@ -375,6 +497,59 @@ final class BrowserExtensionWindow: NSObject, WKWebExtensionWindow {
 
 @available(macOS 15.4, *)
 extension BrowserExtensionBridge {
+    /// 供 `openNewTabUsing` 与 `BrowserExtensionTab.duplicate` 共用的扩展配置化建标签辅助。
+    func openConfiguredTab(
+        url: URL?,
+        in host: BrowserWindowController?,
+        configuration: WKWebExtension.TabConfiguration,
+        fallbackParentTab: BrowserExtensionTab? = nil
+    ) -> BrowserExtensionTab? {
+        guard let session,
+              let opened = openTabForExtension(
+                  in: host,
+                  url: url,
+                  background: !configuration.shouldBeActive
+              ) else {
+            return nil
+        }
+        let openedTab = tab(for: opened)
+        if let parentTab = configuration.parentTab as? BrowserExtensionTab, parentTab !== openedTab {
+            openedTab.parentTabRef = parentTab
+        } else if let fallbackParentTab, fallbackParentTab !== openedTab {
+            openedTab.parentTabRef = fallbackParentTab
+        }
+        if configuration.index != NSNotFound, let host {
+            session.reorderTab(opened, toIndex: configuration.index, inWindowOf: host)
+            recordCurrentTabPlacements()
+        }
+        if configuration.shouldBeMuted {
+            opened.setTabMuted(true)
+        }
+        return openedTab
+    }
+
+    func webExtensionController(
+        _ controller: WKWebExtensionController,
+        openNewTabUsing configuration: WKWebExtension.TabConfiguration,
+        for extensionContext: WKWebExtensionContext,
+        completionHandler: @escaping ((any WKWebExtensionTab)?, Error?) -> Void
+    ) {
+        guard let session else {
+            completionHandler(nil, nil)
+            return
+        }
+        let host: BrowserWindowController?
+        if let targetWindow = configuration.window as? BrowserExtensionWindow {
+            host = targetWindow.activeController ?? targetWindow.liveControllers.last
+        } else if let parentTab = configuration.parentTab as? BrowserExtensionTab {
+            host = parentTab.controller
+        } else {
+            host = session.frontmostController
+        }
+        let openedTab = openConfiguredTab(url: configuration.url, in: host, configuration: configuration)
+        completionHandler(openedTab, nil)
+    }
+
     func tab(for controller: BrowserWindowController) -> BrowserExtensionTab {
         let id = ObjectIdentifier(controller)
         if let existing = tabsByControllerID[id] {
@@ -387,7 +562,7 @@ extension BrowserExtensionBridge {
     }
 
     func window(for controller: BrowserWindowController) -> BrowserExtensionWindow {
-        reconcileWindows()
+        reconcileWindows(emitMoveEvents: false)
         let id = ObjectIdentifier(controller)
         if let existing = windowByControllerID[id] {
             return existing
@@ -400,8 +575,15 @@ extension BrowserExtensionBridge {
 
     func controllers(in extensionWindow: BrowserExtensionWindow) -> [BrowserWindowController] {
         guard let session else { return [] }
-        reconcileWindows()
-        let members = session.openControllers.filter {
+        reconcileWindows(emitMoveEvents: false)
+        return rawControllers(in: extensionWindow, openControllers: session.openControllers)
+    }
+
+    private func rawControllers(
+        in extensionWindow: BrowserExtensionWindow,
+        openControllers: [BrowserWindowController]
+    ) -> [BrowserWindowController] {
+        let members = openControllers.filter {
             windowByControllerID[ObjectIdentifier($0)] === extensionWindow
         }
         guard members.count > 1 else { return members }
@@ -426,7 +608,7 @@ extension BrowserExtensionBridge {
     }
 
     func orderedOpenWindows() -> [BrowserExtensionWindow] {
-        reconcileWindows()
+        reconcileWindows(emitMoveEvents: false)
         guard let session else { return [] }
         let liveSet = Set(windowByControllerID.values.map(ObjectIdentifier.init))
         trackedWindows.removeAll { !liveSet.contains(ObjectIdentifier($0)) }
@@ -456,7 +638,7 @@ extension BrowserExtensionBridge {
     }
 
     func focusedWindow() -> BrowserExtensionWindow? {
-        reconcileWindows()
+        reconcileWindows(emitMoveEvents: false)
         guard let session else { return nil }
         let target: BrowserWindowController?
         if let key = NSApp.keyWindow,
@@ -469,20 +651,23 @@ extension BrowserExtensionBridge {
         return windowByControllerID[ObjectIdentifier(target)]
     }
 
-    /// 根据当前存活的 `BrowserWindowController` 与 AppKit 标签组关系对齐逻辑窗口映射，
-    /// 兼容原生拖拽合并、拖出新窗等系统标签行为，并保持既有窗口对象身份稳定。
-    func reconcileWindows() {
+    /// 根据当前存活的 `BrowserWindowController` 与 AppKit 标签组关系对齐逻辑窗口映射。
+    /// 纯只读查询默认传 `emitMoveEvents: false` 以避免可重入副作用；仅在显式生命周期事件入口传入 `true` 补发 `didMoveTab`。
+    func reconcileWindows(emitMoveEvents: Bool = false) {
         guard let session else {
             tabsByControllerID.removeAll()
             windowByControllerID.removeAll()
             trackedWindows.removeAll()
+            lastKnownTabPlacement.removeAll()
             return
         }
         let open = session.openControllers
         let openIDs = Set(open.map(ObjectIdentifier.init))
+        let previousPlacement = lastKnownTabPlacement
 
         tabsByControllerID = tabsByControllerID.filter { openIDs.contains($0.key) }
         windowByControllerID = windowByControllerID.filter { openIDs.contains($0.key) }
+        lastKnownTabPlacement = lastKnownTabPlacement.filter { openIDs.contains($0.key) }
 
         var visited = Set<ObjectIdentifier>()
         var usedWindows = Set<ObjectIdentifier>()
@@ -524,6 +709,41 @@ extension BrowserExtensionBridge {
 
         trackedWindows.removeAll { !usedWindows.contains(ObjectIdentifier($0)) }
         lastActiveTabIDByWindow = lastActiveTabIDByWindow.filter { usedWindows.contains($0.key) }
+
+        guard emitMoveEvents else { return }
+
+        var updatedPlacement: [ObjectIdentifier: (window: BrowserExtensionWindow, index: Int)] = [:]
+        for extWindow in trackedWindows {
+            let ordered = rawControllers(in: extWindow, openControllers: open)
+            for (index, member) in ordered.enumerated() {
+                updatedPlacement[ObjectIdentifier(member)] = (extWindow, index)
+            }
+        }
+        lastKnownTabPlacement = updatedPlacement
+
+        if let runtime {
+            for (controllerID, current) in updatedPlacement {
+                guard let previous = previousPlacement[controllerID],
+                      let extTab = tabsByControllerID[controllerID] else { continue }
+                if previous.window !== current.window || previous.index != current.index {
+                    runtime.controller.didMoveTab(extTab, from: previous.index, in: previous.window)
+                }
+            }
+        }
+    }
+
+    /// 刷新当前所有标签的窗口与索引基线快照（供正常开/关/主动重排标签后调用）。
+    func recordCurrentTabPlacements() {
+        guard let session else { return }
+        let open = session.openControllers
+        var updated: [ObjectIdentifier: (window: BrowserExtensionWindow, index: Int)] = [:]
+        for extWindow in trackedWindows {
+            let ordered = rawControllers(in: extWindow, openControllers: open)
+            for (index, member) in ordered.enumerated() {
+                updated[ObjectIdentifier(member)] = (extWindow, index)
+            }
+        }
+        lastKnownTabPlacement = updated
     }
 
     func effectiveTabGroup(for controller: BrowserWindowController) -> NSWindowTabGroup? {

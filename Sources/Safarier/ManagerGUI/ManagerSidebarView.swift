@@ -162,19 +162,31 @@ struct ManagerSidebar: View {
     }
 
     private var footerBar: some View {
-        ZStack {
-            // 与右侧详情页底栏（中文原生 Button + 16pt 边距 = 56pt）完全同源基准，确保左右分割线 0pt 误差连成一线
+        let upgradableCount = model.upgradableDiscoveredExtensionsByRecordID().count
+        let extensionsHelpText: String = {
+            if model.extensions.isEmpty {
+                return L10n.text("扩展中心")
+            }
+            if upgradableCount > 0 {
+                return L10n.text("扩展中心（%lld 个已安装 · %lld 个可升级）", model.extensions.count, upgradableCount)
+            }
+            return L10n.text("扩展中心（%lld 个已安装）", model.extensions.count)
+        }()
+
+        return ZStack {
+            // 与右侧原生详情页底栏（中文原生 Button + 16pt 边距）保持同源高度，确保左右底部分割线 0pt 齐平。
             Button("保存") {}
                 .hidden()
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
                 .padding(.vertical, 16)
 
-            HStack(spacing: 8) {
-                SidebarFooterButton(
-                    fillsWidth: true,
-                    helpText: "新建环境",
-                    accessibilityText: "新建环境",
+            HStack(spacing: 4) {
+            // 左组：创建动作（新建环境 / 新建分组）
+            HStack(spacing: 4) {
+                SidebarDockIconButton(
+                    helpText: L10n.text("新建环境"),
+                    accessibilityText: L10n.text("新建环境"),
                     action: {
                         if case .group(let id) = effectiveGroupFilter {
                             model.sheet = .newProfile(groupID: id)
@@ -182,67 +194,96 @@ struct ManagerSidebar: View {
                             model.sheet = .newProfile()
                         }
                     }
-                ) { _ in
-                    HStack(spacing: 5) {
-                        Image(systemName: "plus")
-                            .font(.system(size: 11.5, weight: .semibold))
-                        Text("新建环境")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                    }
-                    .foregroundStyle(palette.primaryText)
-                }
-
-                SidebarFooterButton(
-                    helpText: "新建环境分组",
-                    accessibilityText: "新建环境分组",
-                    action: { model.sheet = .newGroup(assigningProfileID: nil) }
                 ) { hovered in
-                    Image(systemName: "folder.badge.plus")
-                        .font(.system(size: 13.5, weight: .medium))
+                    Image(systemName: "plus")
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(hovered ? palette.primaryText : palette.secondaryText)
                 }
 
-                SidebarFooterButton(
+                SidebarDockIconButton(
+                    helpText: L10n.text("新建环境分组"),
+                    accessibilityText: L10n.text("新建环境分组"),
+                    action: { model.sheet = .newGroup(assigningProfileID: nil) }
+                ) { hovered in
+                    Image(systemName: "folder.badge.plus")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(hovered ? palette.primaryText : palette.secondaryText)
+                }
+            }
+
+            // 极轻竖向分隔线：清晰区分“创建动作”与“全局工作台”
+            Rectangle()
+                .fill(palette.strongBorderColor)
+                .frame(width: 1, height: 20)
+                .padding(.horizontal, 2)
+
+            // 右组：全局工作台（代理与订阅 / 扩展中心）
+            HStack(spacing: 4) {
+                SidebarDockIconButton(
                     isActive: model.isViewingNetworkResources,
-                    helpText: "代理与订阅",
-                    accessibilityText: "代理与订阅",
+                    helpText: L10n.text("代理与订阅"),
+                    accessibilityText: L10n.text("代理与订阅"),
                     action: { model.toggleNetworkResources() }
                 ) { hovered in
                     Image(systemName: "network")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(model.isViewingNetworkResources ? palette.accentForeground : (hovered ? palette.primaryText : palette.secondaryText))
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(
+                            model.isViewingNetworkResources
+                                ? palette.selectedRowText
+                                : (hovered ? palette.primaryText : palette.secondaryText)
+                        )
                 }
 
-                SidebarFooterButton(
+                SidebarDockIconButton(
                     isActive: model.isViewingExtensions,
-                    helpText: "扩展工作台",
-                    accessibilityText: "扩展工作台",
+                    helpText: extensionsHelpText,
+                    accessibilityText: L10n.text("扩展中心"),
                     action: { model.toggleExtensionsWorkspace() }
                 ) { hovered in
                     ZStack(alignment: .topTrailing) {
                         Image(systemName: "puzzlepiece.extension")
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(model.isViewingExtensions ? palette.accentForeground : (hovered ? palette.primaryText : palette.secondaryText))
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(
+                                model.isViewingExtensions
+                                    ? palette.selectedRowText
+                                    : (hovered ? palette.primaryText : palette.secondaryText)
+                            )
                         if !model.extensions.isEmpty {
-                            Text(verbatim: model.extensions.count > 99 ? "99+" : "\(model.extensions.count)")
+                            let badgeText = model.extensions.count > 99 ? "99+" : "\(model.extensions.count)"
+                            let hasUpgrade = upgradableCount > 0
+                            Text(verbatim: badgeText)
                                 .font(.system(size: 8.5, weight: .bold))
                                 .monospacedDigit()
-                                .foregroundStyle(model.isViewingExtensions ? palette.accentColor : palette.accentForeground)
+                                .foregroundStyle(
+                                    model.isViewingExtensions
+                                        ? palette.selectedPillText
+                                        : (hasUpgrade ? palette.warningBadgeText : palette.accentForeground)
+                                )
                                 .padding(.horizontal, 3.5)
                                 .frame(minWidth: 13, minHeight: 12)
                                 .background(
-                                    Capsule().fill(model.isViewingExtensions ? palette.accentForeground : palette.accentColor)
+                                    Capsule().fill(
+                                        model.isViewingExtensions
+                                            ? palette.selectedPillBackground
+                                            : (hasUpgrade ? palette.warningBadgeBackground : palette.accentColor)
+                                    )
                                 )
-                                .offset(x: 4, y: -4)
+                                .overlay(
+                                    Capsule().strokeBorder(
+                                        model.isViewingExtensions
+                                            ? palette.selectedPillBorder
+                                            : (hasUpgrade ? palette.warningBadgeBorder : Color.clear),
+                                        lineWidth: 0.75
+                                    )
+                                )
+                                .offset(x: 9, y: -7)
                                 .allowsHitTesting(false)
                         }
                     }
                 }
             }
-            .padding(.horizontal, 12)
+            }
+            .padding(.horizontal, 10)
         }
         .background {
             if !palette.usesSystemChrome {
@@ -252,12 +293,11 @@ struct ManagerSidebar: View {
     }
 }
 
-/// 侧边栏底部统一风格的圆角描边按钮（高度 26pt 与右侧 24pt 原生按钮体量协调、视觉基线齐平）。
-private struct SidebarFooterButton<LabelContent: View>: View {
-    var fillsWidth = false
+/// 侧边栏底部超薄单行无框图标停靠按钮（4 等分均分热区，悬停柔和浮底，激活工作台高对比高亮）。
+private struct SidebarDockIconButton<LabelContent: View>: View {
     var isActive = false
-    let helpText: LocalizedStringKey
-    let accessibilityText: LocalizedStringKey
+    let helpText: String
+    let accessibilityText: String
     let action: () -> Void
     @ViewBuilder let label: (_ isHovered: Bool) -> LabelContent
 
@@ -267,17 +307,21 @@ private struct SidebarFooterButton<LabelContent: View>: View {
     var body: some View {
         Button(action: action) {
             label(isHovered)
-                .frame(maxWidth: fillsWidth ? .infinity : nil)
-                .frame(width: fillsWidth ? nil : 28, height: 26)
+                .frame(maxWidth: .infinity)
+                .frame(height: 34)
                 .background(
-                    RoundedRectangle(cornerRadius: 7)
-                        .fill(isActive ? palette.accentColor : palette.cardBackground)
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(
+                            isActive
+                                ? palette.selectedRowBackground
+                                : (isHovered ? palette.hoverBackground : Color.clear)
+                        )
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 7)
-                        .strokeBorder(isActive || isHovered ? palette.accentColor : palette.strongBorderColor, lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(isActive ? palette.selectedRowBorder : Color.clear, lineWidth: 1)
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 7))
+                .contentShape(RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
@@ -287,11 +331,13 @@ private struct SidebarFooterButton<LabelContent: View>: View {
 }
 
 /// 侧边栏单条环境行：头像尺寸、形态与行高自动跟随 `ManagerSidebarStyle`，配色跟随 `ManagerColorTheme`。
+/// 去掉默认「持久」蓝色胶囊噪音，仅突出非默认的「临时」微标、运行绿点与行尾克制的生效扩展数。
 struct ProfileRow: View {
     let profile: Profile
     let proxy: ProxyBinding
     let state: RunState
     var isSelected = false
+    var extensionCount: Int = 0
     let onSelect: () -> Void
 
     @Environment(\.managerSidebarStyle) private var sidebarStyle
@@ -323,8 +369,10 @@ struct ProfileRow: View {
                             .font(.system(size: isCompact ? 12 : 12.5, weight: .medium))
                             .foregroundStyle(isSelected ? palette.selectedRowText : palette.primaryText)
                             .lineLimit(1)
-                        ModeBadge(mode: profile.mode, isSelected: isSelected)
-                            .fixedSize()
+                        if profile.mode == .ephemeral {
+                            ModeBadge(mode: profile.mode, isSelected: isSelected)
+                                .fixedSize()
+                        }
                     }
                     HStack(spacing: 8) {
                         Label(DisplayText.proxyName(proxy), systemImage: proxySymbol)
@@ -335,10 +383,34 @@ struct ProfileRow: View {
                     .foregroundStyle(isSelected ? palette.selectedRowSubtitle : palette.secondaryText)
                     .lineLimit(1)
                 }
-                Spacer(minLength: 0)
+
+                Spacer(minLength: 4)
+
+                if extensionCount > 0 {
+                    Text(verbatim: extensionCount > 99 ? "99+" : "\(extensionCount)")
+                        .font(.system(size: 10, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(isSelected ? palette.selectedPillText : palette.tertiaryText)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            Capsule().fill(
+                                isSelected
+                                    ? palette.selectedPillBackground
+                                    : palette.cardSecondaryBackground
+                            )
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(
+                                isSelected ? palette.selectedPillBorder : Color.clear,
+                                lineWidth: 0.75
+                            )
+                        )
+                        .help(L10n.text("当前环境生效 %lld 个扩展", extensionCount))
+                }
             }
         }
-        .help(profile.name)
+        .help("\(profile.name) · \(DisplayText.proxyName(proxy))")
     }
 
     private var proxySymbol: String {

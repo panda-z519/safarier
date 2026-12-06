@@ -9,8 +9,8 @@ enum ManagerCLI {
     static let usage = L10n.text("""
     用法：
       safarier profile list
-      safarier profile create --name NAME [--mode persistent|ephemeral] [--lang proxy|timezone|en-US,en] [--tz proxy|system|America/Los_Angeles] [--url https://example.com] [--proxy PROXY_ID | --sub SUBSCRIPTION_ID --node NODE_NAME] [--device MODEL] [--notes TEXT] [--spi default|none|all|afp,tz,webrtc,safari,webgpu,fontlist]
-      safarier profile update PROFILE_ID [--name NAME] [--lang proxy|timezone|en-US,en] [--tz proxy|system|ZONE] [--url URL|none] [--proxy PROXY_ID|none | --sub SUBSCRIPTION_ID --node NODE_NAME | --node none] [--device MODEL|none] [--notes TEXT] [--spi default|none|all|afp,tz,webrtc,safari,webgpu,fontlist]
+      safarier profile create --name NAME [--mode persistent|ephemeral] [--lang proxy|timezone|en-US,en] [--tz proxy|system|America/Los_Angeles] [--url https://example.com] [--proxy PROXY_ID | --sub SUBSCRIPTION_ID --node NODE_NAME | --bypass-system-proxy] [--device MODEL] [--notes TEXT] [--spi default|none|all|afp,tz,webrtc,safari,webgpu,fontlist]
+      safarier profile update PROFILE_ID [--name NAME] [--lang proxy|timezone|en-US,en] [--tz proxy|system|ZONE] [--url URL|none] [--proxy PROXY_ID|none | --sub SUBSCRIPTION_ID --node NODE_NAME | --node none | --bypass-system-proxy | --no-bypass-system-proxy] [--device MODEL|none] [--notes TEXT] [--spi default|none|all|afp,tz,webrtc,safari,webgpu,fontlist]
       safarier profile clone PROFILE_ID [--name NAME]
       safarier profile delete PROFILE_ID [--purge-data]
       safarier proxy list
@@ -23,10 +23,14 @@ enum ManagerCLI {
       safarier sub nodes SUBSCRIPTION_ID
       safarier device list
       safarier ext list [--profile PROFILE_ID]
-      safarier ext add PATH [--profile PROFILE_ID]
+      safarier ext add PATH [--global | --profile PROFILE_ID] [--force]
+      safarier ext info NAME_OR_ID
       safarier ext enable NAME_OR_ID (--global | --profile PROFILE_ID)
       safarier ext disable NAME_OR_ID (--global | --profile PROFILE_ID)
       safarier ext remove NAME_OR_ID
+      safarier ext userscripts list [--profile PROFILE_ID]
+      safarier ext userscripts mode inherit|allowlist --profile PROFILE_ID
+      safarier ext userscripts enable|disable FILENAME [--profile PROFILE_ID]
       safarier launch PROFILE_ID [--url URL] [--spi LIST] [--background]
       safarier probe PROFILE_ID [--url URL] [--spi LIST]
       safarier agent skill | install-skill | spaces
@@ -46,6 +50,8 @@ enum ManagerCLI {
     --lang/--tz：proxy（或 auto）= 跟随代理，每次启动按代理出口 IP 的国家自动设置；
            --lang timezone（兼容 system / none）= 按生效时区匹配；--tz system（或 none）= 跟随系统时区。
            其它值是语言标签（逗号分隔）或时区标识。未自定义语言时优先匹配生效时区，无地区时区时跟随系统。
+    --url/--bypass-system-proxy：profile create/update 的 --url 可重复，按顺序替换启动页签列表（--url none 清空，省略保留）；launch --url 只覆盖本次启动。
+           --bypass-system-proxy 可在直连模式下强制绕过系统代理与 TUN，与 --proxy/--sub/--node 互斥；--no-bypass-system-proxy 关闭。
     --device：模拟机型（见 device list），决定浏览窗口的默认视口尺寸、比例和屏幕色域 / HDR。
     --spi：系统 WebKit 原生隐私能力。afp=高级隐私保护（反指纹），tz=引擎层时区同步，webrtc=关闭 WebRTC，
            safari=打开 Safari 专有接口（ApplePaySession、PushManager、navigator.mediaDevices），并像 Safari 一样关闭用户安装字体，
@@ -55,11 +61,14 @@ enum ManagerCLI {
     sub add --url：订阅网址（http / https / file），或直接给节点链接（ss:// ss2022:// vless:// vmess:// trojan:// anytls:// socks://，
            多条用换行分隔，也可以是 Base64；- 表示从标准输入读）。直接给的链接保存在元数据目录的 subscriptions-inline/ 里，
            sub update 时重新读它。订阅里 hysteria2 等暂不支持的协议会跳过，其余节点照常导入。
+    ext：全部子命令的 --profile 均支持传入环境 UUID 或名称，且 --global 与 --profile 互斥；
+           ext add 支持目录、.app、.appex、.zip、.xpi、.crx（--force 允许同版本覆盖重装）；ext info 查看元数据与兼容性体检；
+           ext userscripts 管理脚本运行模式与按环境/全局启停。
     profile clone：复制全部设置到新环境（新 ID，不复制 Cookie 等网站数据），默认名字加「副本」。
     前置连接：本机 → 前置代理/节点 → 当前代理 → 网站。仅支持两跳；--upstream-proxy none 清除前置。
            自定义前置从文件读取单个 sing-box 出站 JSON，避免认证信息出现在命令行参数中。
     环境变量 SAFARIER_HOME 可覆盖元数据目录（默认 ~/Library/Application Support/Safarier）。
-    """) + "\n" + L10n.text("profile create/update 的 --url 可重复，按顺序替换启动页签列表；--url none 清空列表，省略时保留原配置。launch --url 只覆盖本次启动。") + "\n" + L10n.text("profile create/update 的 --bypass-system-proxy 可在直连模式下强制使用本机网络（绕过系统代理与 TUN），与 --proxy/--sub/--node 互斥；--no-bypass-system-proxy 关闭该选项。") + "\n" + L10n.text("ext 子命令支持 ext list [--profile PROFILE_ID]、ext enable NAME_OR_ID --profile PROFILE_ID、ext disable NAME_OR_ID --profile PROFILE_ID，以及 ext remove NAME_OR_ID（支持按名称或 UUID 删除）。") + "\n" + L10n.text("ext enable/disable 支持 --global 切换全局默认启用（与 --profile 互斥）；ext add 支持直接导入目录、.app、.appex、.zip 与 .crx 扩展包。")
+    """)
 
     static func run(_ arguments: [String]) -> Int32 {
         do {
@@ -80,10 +89,12 @@ enum ManagerCLI {
             case ("sub", "nodes"): return try listNodes(workspace, try ParsedArguments(arguments.dropFirst(2)))
             case ("device", "list"): return listDevices()
             case ("ext", "list"): return try listExtensions(workspace, try ParsedArguments(arguments.dropFirst(2)))
-            case ("ext", "add"): return try addExtension(workspace, try ParsedArguments(arguments.dropFirst(2)))
+            case ("ext", "add"): return try addExtension(workspace, try ParsedArguments(arguments.dropFirst(2), flags: ["--global", "--force"]))
+            case ("ext", "info"): return try infoExtension(workspace, try ParsedArguments(arguments.dropFirst(2)))
             case ("ext", "enable"): return try setExtensionEnabled(workspace, try ParsedArguments(arguments.dropFirst(2), flags: ["--global"]), enabled: true)
             case ("ext", "disable"): return try setExtensionEnabled(workspace, try ParsedArguments(arguments.dropFirst(2), flags: ["--global"]), enabled: false)
             case ("ext", "remove"): return try removeExtension(workspace, try ParsedArguments(arguments.dropFirst(2)))
+            case ("ext", "userscripts"): return try runUserscriptsCLI(workspace, arguments: Array(arguments.dropFirst(2)))
             case ("agent", let sub): return try runAgent(workspace, subcommand: sub, arguments: Array(arguments.dropFirst(2)))
             case ("launch", _): return try launch(workspace, try ParsedArguments(arguments.dropFirst(), flags: ["--background"]), probe: false)
             case ("probe", _): return try launch(workspace, try ParsedArguments(arguments.dropFirst()), probe: true)
@@ -327,167 +338,6 @@ enum ManagerCLI {
         ISO8601DateFormatter().string(from: date)
     }
 
-    // MARK: - extensions
-
-    /// 构造扩展列表表格（供 `ext list` 打印与单元测试复用）。
-    static func extensionListTable(
-        _ workspace: SafarierWorkspace,
-        profileID: UUID? = nil
-    ) throws -> (header: [String], rows: [[String]]) {
-        let records = try workspace.extensionRecords()
-        let header = profileID != nil
-            ? ["ID", "NAME", "VERSION", "MANIFEST", "SCOPE", "ENABLED", "PROFILES"]
-            : ["ID", "NAME", "VERSION", "MANIFEST", "SCOPE", "PROFILES"]
-        let rows = records.map { record -> [String] in
-            var row = [
-                record.id.uuidString,
-                record.name,
-                record.version,
-                formatManifestVersion(record.manifestVersion),
-                extensionScopeLabel(record),
-            ]
-            if let profileID {
-                row.append(extensionProfileEnabledLabel(record.scopeState(for: profileID)))
-            }
-            row.append(extensionProfilesSummary(record))
-            return row
-        }
-        return (header, rows)
-    }
-
-    private static func extensionScopeLabel(_ record: SafarierExtensionRecord) -> String {
-        record.isEnabledGlobally ? "global" : "local"
-    }
-
-    private static func extensionProfilesSummary(_ record: SafarierExtensionRecord) -> String {
-        if record.isEnabledGlobally {
-            let disabledCount = record.disabledProfileIDs.count
-            return disabledCount == 0 ? "all" : "all (-\(disabledCount))"
-        }
-        return String(record.enabledProfileIDs.count)
-    }
-
-    private static func extensionProfileEnabledLabel(_ state: ExtensionProfileScopeState) -> String {
-        switch state {
-        case .globalInherited: return "global-on"
-        case .globalDisabledForProfile: return "global-off"
-        case .profileEnabled: return "enabled"
-        case .disabled: return "disabled"
-        }
-    }
-
-    /// 按扩展 UUID 或名称（优先精确匹配，其次忽略大小写）查找已安装扩展；遇到重名歧义时列出候选版本与 UUID 拒绝盲目操作。
-    static func resolveExtension(_ workspace: SafarierWorkspace, _ identifierOrName: String) throws -> SafarierExtensionRecord {
-        switch try workspace.lookupExtension(matching: identifierOrName) {
-        case .exact(let record):
-            return record
-        case .ambiguous(let records):
-            let candidates = records
-                .map { "\($0.name) \(ExtensionVersion.displayString($0.version)) (\($0.id.uuidString))" }
-                .joined(separator: "\n  ")
-            throw CLIError(L10n.text("找到多个同名扩展「%@」，请改用 UUID 指定：\n  %@", identifierOrName, candidates))
-        case .notFound:
-            throw CLIError(L10n.text("找不到扩展：%@。", identifierOrName))
-        }
-    }
-
-    private static func formatManifestVersion(_ version: Double) -> String {
-        if version.rounded() == version {
-            return String(Int(version))
-        }
-        return String(version)
-    }
-
-    private static func resolveExistingProfile(_ workspace: SafarierWorkspace, rawProfile: String) throws -> Profile {
-        guard let profileID = UUID(uuidString: rawProfile) else {
-            throw CLIError(L10n.text("--profile 不是合法 UUID：%@", rawProfile))
-        }
-        guard let profile = try workspace.profiles.record(id: profileID) else {
-            throw CLIError(L10n.text("找不到 profile %@", rawProfile))
-        }
-        return profile
-    }
-
-    private static func listExtensions(_ workspace: SafarierWorkspace, _ args: ParsedArguments) throws -> Int32 {
-        let targetProfile = try args.value("--profile").map { try resolveExistingProfile(workspace, rawProfile: $0) }
-        let table = try extensionListTable(workspace, profileID: targetProfile?.id)
-        printTable(table.header, table.rows)
-        return 0
-    }
-
-    private static func addExtension(_ workspace: SafarierWorkspace, _ args: ParsedArguments) throws -> Int32 {
-        let path = try args.positional(0, name: "PATH")
-        let targetProfile = try args.value("--profile").map { try resolveExistingProfile(workspace, rawProfile: $0) }
-        let result = try workspace.importOrUpgradeExtension(from: URL(fileURLWithPath: path))
-        let record = result.record
-        if let targetProfile {
-            try workspace.enableExtension(record.id, for: targetProfile.id)
-        }
-        switch result.action {
-        case .installed:
-            print(L10n.text("已安装扩展 %@ %@（%@）", record.name, ExtensionVersion.displayString(record.version), record.id.uuidString))
-        case .upgraded(let previousVersion):
-            print(L10n.text(
-                "已将扩展 %@ 从 %@ 升级到 %@（%@）",
-                record.name,
-                ExtensionVersion.displayString(previousVersion),
-                ExtensionVersion.displayString(record.version),
-                record.id.uuidString
-            ))
-        }
-        return 0
-    }
-
-    private static func setExtensionEnabled(_ workspace: SafarierWorkspace, _ args: ParsedArguments, enabled: Bool) throws -> Int32 {
-        let identifierOrName = try args.positional(0, name: "NAME_OR_ID")
-        let isGlobal = args.flag("--global")
-        let rawProfile = args.value("--profile")
-        if isGlobal, rawProfile != nil {
-            throw CLIError(L10n.text("--global 与 --profile 不能同时使用"))
-        }
-        if !isGlobal, rawProfile == nil {
-            throw CLIError(L10n.text("请指定 --global 或 --profile PROFILE_ID"))
-        }
-
-        if isGlobal {
-            let record = try resolveExtension(workspace, identifierOrName)
-            try workspace.setGlobalExtension(record.id, enabled: enabled)
-            if enabled {
-                print(L10n.text("已设为全局扩展 %@", record.name))
-            } else {
-                print(L10n.text("已取消全局扩展 %@", record.name))
-            }
-            return 0
-        }
-
-        let profile = try resolveExistingProfile(workspace, rawProfile: rawProfile!)
-        let record = try resolveExtension(workspace, identifierOrName)
-        if enabled {
-            try workspace.enableExtension(record.id, for: profile.id)
-            if record.isEnabledGlobally {
-                print(L10n.text("已为环境「%@」恢复全局扩展 %@", profile.name, record.name))
-            } else {
-                print(L10n.text("已为环境「%@」启用扩展 %@", profile.name, record.name))
-            }
-        } else {
-            try workspace.disableExtension(record.id, for: profile.id)
-            if record.isEnabledGlobally {
-                print(L10n.text("已为环境「%@」单独禁用全局扩展 %@", profile.name, record.name))
-            } else {
-                print(L10n.text("已为环境「%@」停用扩展 %@", profile.name, record.name))
-            }
-        }
-        return 0
-    }
-
-    private static func removeExtension(_ workspace: SafarierWorkspace, _ args: ParsedArguments) throws -> Int32 {
-        let identifierOrName = try args.positional(0, name: "NAME_OR_ID")
-        let matched = try resolveExtension(workspace, identifierOrName)
-        let record = try workspace.removeExtension(id: matched.id)
-        print(L10n.text("已删除扩展 %@", record.name))
-        return 0
-    }
-
     // MARK: - launch / probe
 
     private static func launch(_ workspace: SafarierWorkspace, _ args: ParsedArguments, probe: Bool) throws -> Int32 {
@@ -505,229 +355,6 @@ enum ManagerCLI {
         return 0
     }
 
-    // MARK: - agent
-
-    private static func runAgent(_ workspace: SafarierWorkspace, subcommand: String?, arguments: [String]) throws -> Int32 {
-        switch subcommand {
-        case "skill":
-            print(AgentSkillGuide.markdown)
-            return 0
-        case "install-skill":
-            for target in try AgentSkillGuide.install() { print(L10n.text("已安装 Skill：%@", target.path)) }
-            return 0
-        case "spaces":
-            return try listAgentSpaces(workspace)
-        case "open":
-            let args = try ParsedArguments(arguments, flags: ["--background", "--new-tab"])
-            return try agentOpen(workspace, args)
-        case "snapshot":
-            let args = try ParsedArguments(arguments)
-            let profile = try resolveProfile(workspace, try args.positional(0, name: "PROFILE_ID_OR_NAME"))
-            let response = try sendAgentRequest(
-                workspace,
-                profile: profile,
-                request: AgentRequest(action: .snapshot, tab: try parseTabOption(args))
-            )
-            if let formatted = response.snapshot?.formatted {
-                print(formatted)
-            }
-            return 0
-        case "click":
-            let args = try ParsedArguments(arguments)
-            let profile = try resolveProfile(workspace, try args.positional(0, name: "PROFILE_ID_OR_NAME"))
-            let target = try args.positional(1, name: "REF_OR_SELECTOR")
-            let response = try sendAgentRequest(
-                workspace,
-                profile: profile,
-                request: AgentRequest(action: .click, tab: try parseTabOption(args), target: target)
-            )
-            print(response.message ?? "clicked \(target)")
-            return 0
-        case "fill":
-            let args = try ParsedArguments(arguments)
-            let profile = try resolveProfile(workspace, try args.positional(0, name: "PROFILE_ID_OR_NAME"))
-            let target = try args.positional(1, name: "REF_OR_SELECTOR")
-            let text = try args.positional(2, name: "TEXT")
-            let response = try sendAgentRequest(
-                workspace,
-                profile: profile,
-                request: AgentRequest(action: .fill, tab: try parseTabOption(args), target: target, value: text)
-            )
-            print(response.message ?? "filled \(target)")
-            return 0
-        case "type", "wait", "click-xy", "focus":
-            let args = try ParsedArguments(arguments)
-            let profile = try resolveProfile(workspace, try args.positional(0, name: "PROFILE_ID_OR_NAME"))
-            var request = AgentRequest(action: .focus, tab: try parseTabOption(args))
-            switch subcommand {
-            case "type":
-                request.action = .type
-                request.target = try args.positional(1, name: "REF_OR_SELECTOR")
-                request.value = try args.positional(2, name: "TEXT")
-                request.delayMs = try numericOption(args, name: "--delay-ms", defaultValue: 30, range: 0...1000)
-            case "wait":
-                request.action = .wait
-                request.target = try args.positional(1, name: "SELECTOR_OR_TEXT")
-                request.timeoutMs = try numericOption(args, name: "--timeout-ms", defaultValue: 10000, range: 0...60000)
-            case "click-xy":
-                request.action = .clickXY
-                guard let x = Double(try args.positional(1, name: "X")), x.isFinite,
-                      let y = Double(try args.positional(2, name: "Y")), y.isFinite else {
-                    throw CLIError(L10n.text("X / Y 必须是有限数字（网页视口坐标）"))
-                }
-                request.x = x
-                request.y = y
-                request.delayMs = try numericOption(args, name: "--hold-ms", defaultValue: 0, range: 0...15000)
-            default: break
-            }
-            var timeout: TimeInterval = 15
-            if request.action == .wait {
-                timeout = (request.timeoutMs ?? 10000) / 1000 + 5
-            } else if request.action == .type {
-                let count = Double(request.value?.count ?? 0)
-                timeout += count * (request.delayMs ?? 30) / 1000
-            } else if request.action == .clickXY {
-                timeout += (request.delayMs ?? 0) / 1000
-            }
-            let response = try sendAgentRequest(workspace, profile: profile, request: request, timeout: timeout)
-            print(response.evalResultJSON ?? response.message ?? "ok")
-            return 0
-        case "eval":
-            let args = try ParsedArguments(arguments)
-            let profile = try resolveProfile(workspace, try args.positional(0, name: "PROFILE_ID_OR_NAME"))
-            let code = try args.positional(1, name: "JS_CODE")
-            let response = try sendAgentRequest(
-                workspace,
-                profile: profile,
-                request: AgentRequest(action: .eval, tab: try parseTabOption(args), script: code)
-            )
-            print(response.evalResultJSON ?? "null")
-            return 0
-        case "screenshot":
-            let args = try ParsedArguments(arguments)
-            let profile = try resolveProfile(workspace, try args.positional(0, name: "PROFILE_ID_OR_NAME"))
-            let outputPath = URL(fileURLWithPath: try args.positional(1, name: "OUTPUT_PATH")).standardizedFileURL.path
-            let response = try sendAgentRequest(
-                workspace,
-                profile: profile,
-                request: AgentRequest(action: .screenshot, tab: try parseTabOption(args), outputPath: outputPath)
-            )
-            print(response.screenshotPath ?? outputPath)
-            return 0
-        case "tab-list":
-            let args = try ParsedArguments(arguments)
-            let profile = try resolveProfile(workspace, try args.positional(0, name: "PROFILE_ID_OR_NAME"))
-            let response = try sendAgentRequest(workspace, profile: profile, request: AgentRequest(action: .tabs))
-            printAgentTabs(response.tabs ?? [])
-            return 0
-        case "tab-new":
-            let args = try ParsedArguments(arguments)
-            let profile = try resolveProfile(workspace, try args.positional(0, name: "PROFILE_ID_OR_NAME"))
-            let url = args.positionals.count > 1 ? args.positionals[1] : args.value("--url")
-            let response = try sendAgentRequest(workspace, profile: profile, request: AgentRequest(action: .tabNew, url: url))
-            printAgentTabs(response.tabs ?? [])
-            return 0
-        case "tab-close":
-            let args = try ParsedArguments(arguments)
-            let profile = try resolveProfile(workspace, try args.positional(0, name: "PROFILE_ID_OR_NAME"))
-            let tab = try parseTabOption(args) ?? (args.positionals.count > 1 ? Int(args.positionals[1]) : nil)
-            let response = try sendAgentRequest(workspace, profile: profile, request: AgentRequest(action: .tabClose, tab: tab))
-            printAgentTabs(response.tabs ?? [])
-            return 0
-        default:
-            throw CLIError(L10n.text(
-                "未知 agent 子命令：%@（可用 skill、install-skill、spaces、open、snapshot、click、fill、type、click-xy、wait、focus、eval、screenshot、tab-list、tab-new、tab-close）",
-                subcommand ?? L10n.text("(空)")
-            ))
-        }
-    }
-
-    private static func numericOption(_ args: ParsedArguments, name: String, defaultValue: Double, range: ClosedRange<Double>) throws -> Double {
-        guard let raw = args.value(name) else { return defaultValue }
-        guard let value = Double(raw), value.isFinite, range.contains(value) else {
-            throw CLIError(L10n.text("%@ 必须在 %lf...%lf 之间", name, range.lowerBound, range.upperBound))
-        }
-        return value
-    }
-
-    private static func listAgentSpaces(_ workspace: SafarierWorkspace) throws -> Int32 {
-        let rows = try workspace.profiles.all().map { profile -> [String] in
-            let running = workspace.isRunning(profile.id)
-            var tabsSummary = "-"
-            if running,
-               let response = try? AgentIPCClient.send(AgentRequest(action: .tabs), to: workspace.agentSocketURL(for: profile.id), timeout: 1.5),
-               let tabs = response.tabs {
-                let activeTitle = tabs.first(where: \.isActive)?.title ?? tabs.first?.title ?? ""
-                tabsSummary = "\(tabs.count) tabs" + (activeTitle.isEmpty ? "" : " (\(activeTitle))")
-            }
-            return [
-                profile.id.uuidString,
-                profile.name,
-                profile.mode.rawValue,
-                running ? "running" : "stopped",
-                tabsSummary,
-            ]
-        }
-        printTable(["ID", "NAME", "MODE", "STATE", "TABS"], rows)
-        return 0
-    }
-
-    private static func agentOpen(_ workspace: SafarierWorkspace, _ args: ParsedArguments) throws -> Int32 {
-        let profile = try resolveProfile(workspace, try args.positional(0, name: "PROFILE_ID_OR_NAME"))
-        let urlString = args.positionals.count > 1 ? args.positionals[1] : args.value("--url")
-        let socketURL = workspace.agentSocketURL(for: profile.id)
-        if !workspace.isRunning(profile.id) {
-            let startURL = try urlString.map(parseURL)
-            _ = try workspace.launch(profile, url: startURL, background: true)
-            _ = try AgentIPCClient.waitUntilReady(socketURL: socketURL, timeout: 12)
-            print(L10n.text("已在后台启动环境「%@」（%@）", profile.name, profile.id.uuidString))
-            return 0
-        }
-        let response = try sendAgentRequest(
-            workspace,
-            profile: profile,
-            request: AgentRequest(action: .open, url: urlString, newTab: args.flag("--new-tab"))
-        )
-        print(response.message ?? "opened")
-        return 0
-    }
-
-    private static func resolveProfile(_ workspace: SafarierWorkspace, _ identifierOrName: String) throws -> Profile {
-        if let id = UUID(uuidString: identifierOrName), let profile = try workspace.profiles.record(id: id) {
-            return profile
-        }
-        let all = try workspace.profiles.all()
-        if let exact = all.first(where: { $0.name == identifierOrName }) {
-            return exact
-        }
-        if let insensitive = all.first(where: { $0.name.caseInsensitiveCompare(identifierOrName) == .orderedSame }) {
-            return insensitive
-        }
-        throw CLIError(L10n.text("找不到环境「%@」（可传 Profile UUID 或环境名称）", identifierOrName))
-    }
-
-    private static func parseTabOption(_ args: ParsedArguments) throws -> Int? {
-        guard let raw = args.value("--tab") else { return nil }
-        guard let tab = Int(raw), tab >= 1 else { throw CLIError(L10n.text("--tab 必须是大于等于 1 的整数：%@", raw)) }
-        return tab
-    }
-
-    private static func sendAgentRequest(_ workspace: SafarierWorkspace, profile: Profile, request: AgentRequest, timeout: TimeInterval = 15) throws -> AgentResponse {
-        let socketURL = workspace.agentSocketURL(for: profile.id)
-        let response = try AgentIPCClient.send(request, to: socketURL, timeout: timeout)
-        guard response.ok else {
-            throw CLIError(response.error ?? L10n.text("Agent 请求执行失败"))
-        }
-        return response
-    }
-
-    private static func printAgentTabs(_ tabs: [AgentTabInfo]) {
-        let rows = tabs.map { tab in
-            ["\(tab.index)", tab.isActive ? "*" : "", tab.title, tab.url]
-        }
-        printTable(["TAB", "ACTIVE", "TITLE", "URL"], rows)
-    }
-
     /// 探针要等结果，所以直接起子进程并转发它的 stdout/stderr。
     private static func runProbe(_ spec: RunnerLaunchSpec) throws -> Int32 {
         let process = Process()
@@ -741,6 +368,44 @@ enum ManagerCLI {
     }
 
     // MARK: - helpers
+
+    /// 统一按 UUID 或环境名称（自动裁剪空白，带重名歧义保护）查找已存在环境，供 `ext` 与 `agent` 共用。
+    static func resolveProfile(
+        _ workspace: SafarierWorkspace,
+        _ identifierOrName: String,
+        emptyError: String? = nil
+    ) throws -> Profile {
+        let trimmed = identifierOrName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw CLIError(emptyError ?? L10n.text("缺少 %@", "PROFILE_ID_OR_NAME"))
+        }
+        if let profileID = UUID(uuidString: trimmed) {
+            guard let profile = try workspace.profiles.record(id: profileID) else {
+                throw CLIError(L10n.text("找不到 profile %@", trimmed))
+            }
+            return profile
+        }
+        let all = try workspace.profiles.all()
+        let exactMatches = all.filter { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed }
+        if exactMatches.count == 1 {
+            return exactMatches[0]
+        }
+        if exactMatches.count > 1 {
+            let candidates = exactMatches.map { "\($0.name) (\($0.id.uuidString))" }.joined(separator: "\n  ")
+            throw CLIError(L10n.text("找到多个同名环境「%@」，请改用 UUID 指定：\n  %@", trimmed, candidates))
+        }
+        let ciMatches = all.filter {
+            $0.name.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(trimmed) == .orderedSame
+        }
+        if ciMatches.count == 1 {
+            return ciMatches[0]
+        }
+        if ciMatches.count > 1 {
+            let candidates = ciMatches.map { "\($0.name) (\($0.id.uuidString))" }.joined(separator: "\n  ")
+            throw CLIError(L10n.text("找到多个同名环境「%@」，请改用 UUID 指定：\n  %@", trimmed, candidates))
+        }
+        throw CLIError(L10n.text("找不到环境「%@」（可传 Profile UUID 或环境名称）", trimmed))
+    }
 
     static func parseURL(_ raw: String) throws -> URL {
         guard let url = URL(string: raw), url.scheme != nil else {

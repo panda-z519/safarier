@@ -1,11 +1,39 @@
 import Foundation
 
 /// 串行化异步更新任务（`POPUP_UPDATE_SINGLE` / `POPUP_UPDATE_ALL`），防止并发更新竞态且不在 `await` 期间持锁。
-private actor UserscriptsAsyncGate {
+internal actor UserscriptsAsyncGate {
     private var locked = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
-    func acquire() async { if !locked { locked = true; return }; await withCheckedContinuation { waiters.append($0) } }
-    func release() { if let next = waiters.first { waiters.removeFirst(); next.resume() } else { locked = false } }
+
+    func acquire() async {
+        if !locked {
+            locked = true
+            return
+        }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func release() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.resume()
+        } else {
+            locked = false
+        }
+    }
+
+    /// 在许可保护下执行异步闭包，无论正常返回、抛出错误或任务取消均成对释放许可，消除早退死锁风险。
+    nonisolated func withPermit<T>(_ operation: () async throws -> T) async rethrows -> T {
+        await acquire()
+        do {
+            let result = try await operation()
+            await release()
+            return result
+        } catch {
+            await release()
+            throw error
+        }
+    }
 }
 
 /// Userscripts 原生消息宿主引擎：通过苹果公开 `WKWebExtensionControllerDelegate` 原生消息通道，
@@ -18,8 +46,11 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
     /// 跨进程同步通知名：管理器或浏览器更换 Userscripts 脚本目录后通知所有进程即时刷新。
     public static let saveLocationChangedNotification = Notification.Name("com.safarier.userscripts.saveLocationChanged")
 
+    /// 跨进程同步通知名：Userscripts 配置或单环境脚本开关变更后通知所有进程即时刷新。
+    public static let configChangedNotification = Notification.Name("com.safarier.userscripts.configChanged")
+
     public static func notificationScope(for workspaceRoot: URL) -> String {
-        workspaceRoot.standardizedFileURL.resolvingSymlinksInPath().path
+        workspaceRoot.resolvingSymlinksInPath().standardizedFileURL.path
     }
 
     public static func postSaveLocationChanged(for workspaceRoot: URL) {
@@ -28,9 +59,17 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         )
     }
 
+    public static func postConfigChanged(for workspaceRoot: URL) {
+        DistributedNotificationCenter.default().postNotificationName(
+            configChangedNotification, object: notificationScope(for: workspaceRoot), userInfo: nil, deliverImmediately: true
+        )
+    }
+
     private static let handlerVersion = "4.8.6"
     private static let handlerBuild = "136"
 
+    /// 可选绑定的浏览器环境 ID：非空时按该环境的独立策略与开关隔离读写；为空时按全局配置读写。
+    public let profileID: UUID?
     internal let store: UserscriptsStore
     private let updateGate = UserscriptsAsyncGate()
     private let remoteFetcher: RemoteTextFetcher?
@@ -48,12 +87,14 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
 
     public init(
         workspaceRoot: URL,
+        profileID: UUID? = nil,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         fileManager: FileManager = .default,
         remoteFetcher: RemoteTextFetcher? = nil,
         openDirectoryHandler: OpenDirectoryHandler? = nil,
         chooseDirectoryHandler: ChooseDirectoryHandler? = nil
     ) {
+        self.profileID = profileID
         self.store = UserscriptsStore(workspaceRoot: workspaceRoot, homeDirectory: homeDirectory, fileManager: fileManager)
         self.remoteFetcher = remoteFetcher
         self.openDirectoryHandler = openDirectoryHandler
@@ -70,8 +111,111 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
     public func loadSettings() -> UserscriptsHostSettings { store.loadSettingsBestEffort() }
     public func currentScriptsDirectory() throws -> URL { try store.currentScriptsDirectory() }
     public func directoryStatus() -> UserscriptsDirectoryStatus { store.directoryStatus() }
-    public func setSaveLocation(_ directoryURL: URL) throws { try store.setSaveLocation(directoryURL) }
+    public func setSaveLocation(_ directoryURL: URL) throws {
+        try store.setSaveLocation(directoryURL)
+        Self.postSaveLocationChanged(for: store.workspaceRoot)
+    }
     public func loadAllScripts() throws -> [ParsedUserscriptFile] { try store.loadAllScripts() }
+
+    // MARK: - 按环境精准启停脚本公开 API
+
+    public func profileConfig(for profileID: UUID) -> UserscriptsProfileScriptConfig {
+        store.loadSettingsBestEffort().profileConfigs[profileID] ?? UserscriptsProfileScriptConfig()
+    }
+
+    public func isScriptEnabled(_ filename: String, for profileID: UUID?) -> Bool {
+        store.loadSettingsBestEffort().isScriptEnabled(filename, for: profileID)
+    }
+
+    @discardableResult
+    public func setProfileMode(
+        _ mode: UserscriptsProfileMode,
+        for profileID: UUID,
+        initialEnabledFilenames: [String]? = nil
+    ) throws -> UserscriptsHostSettings {
+        let updated = try store.mutateSettings {
+            $0.setProfileMode(mode, for: profileID, initialEnabledFilenames: initialEnabledFilenames)
+        }
+        Self.postConfigChanged(for: store.workspaceRoot)
+        return updated
+    }
+
+    @discardableResult
+    public func setScriptEnabled(
+        _ enabled: Bool,
+        filename: String,
+        for profileID: UUID?
+    ) throws -> UserscriptsHostSettings {
+        let updated = try store.mutateSettings {
+            $0.setScriptEnabled(enabled, filename: filename, for: profileID)
+        }
+        Self.postConfigChanged(for: store.workspaceRoot)
+        return updated
+    }
+
+    @discardableResult
+    public func setGlobalScriptEnabled(
+        _ enabled: Bool,
+        filename: String
+    ) throws -> UserscriptsHostSettings {
+        let updated = try store.mutateSettings {
+            $0.setGlobalScriptEnabled(enabled, filename: filename)
+        }
+        Self.postConfigChanged(for: store.workspaceRoot)
+        return updated
+    }
+
+    @discardableResult
+    public func setAllScriptsEnabled(
+        _ enabled: Bool,
+        filenames: [String],
+        for profileID: UUID
+    ) throws -> UserscriptsHostSettings {
+        let (updated, didChange) = try store.withLock { () -> (UserscriptsHostSettings, Bool) in
+            var settings = try store.loadSettingsStrictUnlocked()
+            let before = settings
+            settings.setAllScriptsEnabled(enabled, filenames: filenames, for: profileID)
+            guard settings != before else {
+                return (settings, false)
+            }
+            try store.saveSettingsUnlocked(settings)
+            return (settings, true)
+        }
+        if didChange {
+            Self.postConfigChanged(for: store.workspaceRoot)
+        }
+        return updated
+    }
+
+    public func cloneProfileConfig(from sourceID: UUID, to targetID: UUID) throws {
+        guard sourceID != targetID else { return }
+        let didChange = try store.withLock { () -> Bool in
+            guard store.fileManager.fileExists(atPath: store.settingsURL.path) else { return false }
+            var settings = try store.loadSettingsStrictUnlocked()
+            let previousTarget = settings.profileConfigs[targetID]
+            settings.cloneProfileConfig(from: sourceID, to: targetID)
+            guard settings.profileConfigs[targetID] != previousTarget else { return false }
+            try store.saveSettingsUnlocked(settings)
+            return true
+        }
+        if didChange {
+            Self.postConfigChanged(for: store.workspaceRoot)
+        }
+    }
+
+    public func removeProfileConfig(for profileID: UUID) throws {
+        let didChange = try store.withLock { () -> Bool in
+            guard store.fileManager.fileExists(atPath: store.settingsURL.path) else { return false }
+            var settings = try store.loadSettingsStrictUnlocked()
+            guard settings.profileConfigs[profileID] != nil else { return false }
+            settings.removeProfileConfig(for: profileID)
+            try store.saveSettingsUnlocked(settings)
+            return true
+        }
+        if didChange {
+            Self.postConfigChanged(for: store.workspaceRoot)
+        }
+    }
 
     // MARK: - 主消息分发入口
 
@@ -99,8 +243,7 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         case "TOGGLE_EXTENSION": return handleToggleExtension(payload: payload)
         case "TOGGLE_ITEM": return handleToggleItem(payload: payload)
         case "PAGE_UPDATE_BLACKLIST":
-            do { try store.mutateSettings { $0.blacklist = payload["blacklist"] as? [String] ?? [] }; return ["success": true] }
-            catch { return ["error": "Failed to update blacklist: \(error.localizedDescription)"] }
+            return handleUpdateBlacklist(payload: payload)
         case "PAGE_SAVE": return handlePageSave(payload: payload)
         case "PAGE_TRASH": return handlePageTrash(payload: payload)
         case "POPUP_INSTALL_CHECK": return handlePopupInstallCheck(content: payload["content"] as? String ?? "")
@@ -129,7 +272,9 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
             let (dir, settings) = try store.withLock { (try store.currentScriptsDirectoryUnlocked(), try store.loadSettingsStrictUnlocked()) }
             let lang = (Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") == true) ? "zh_hans" : "en"
             return [
-                "active": settings.isActive, "blacklist": settings.blacklist, "build": Self.handlerBuild,
+                "active": settings.effectiveIsActive(for: profileID),
+                "blacklist": settings.effectiveBlacklist(for: profileID),
+                "build": Self.handlerBuild,
                 "languageCode": lang, "platform": "macos", "saveLocation": dir.path, "version": Self.handlerVersion,
             ]
         } catch { return ["error": "Unable to initialize userscripts directory: \(error.localizedDescription)"] }
@@ -138,21 +283,22 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
     private func handlePageAllFiles() -> Any {
         do {
             let (settings, scripts) = try store.withLock { (try store.loadSettingsStrictUnlocked(), try store.loadAllScriptsUnlocked()) }
-            let disabled = Set(settings.disabledFilenames)
-            return UserscriptParser.encodeJSON(scripts.map { UserscriptEditorItemPayload($0, disabled: disabled.contains($0.filename), includeContent: true) })
+            return UserscriptParser.encodeJSON(scripts.map {
+                UserscriptEditorItemPayload($0, disabled: !settings.isScriptEnabled($0.filename, for: profileID), includeContent: true)
+            })
         } catch { return ["error": "Failed to read userscripts directory: \(error.localizedDescription)"] }
     }
 
     private func handleReqUserscripts(urlString: String, isTop: Bool) async -> [String: Any] {
         do {
             let (settings, dir, scripts) = try loadActiveSnapshot()
-            guard settings.isActive else {
+            guard settings.effectiveIsActive(for: profileID) else {
                 return ["files": ["js": [Any](), "css": [Any](), "menu": [Any]()], "scriptHandler": "Userscripts", "scriptHandlerVersion": Self.handlerVersion]
             }
-            let disabled = Set(settings.disabledFilenames)
+            let blacklist = settings.effectiveBlacklist(for: profileID)
             var jsFiles: [UserscriptInjectableJSPayload] = [], cssFiles: [UserscriptInjectableCSSPayload] = [], menuFiles: [UserscriptInjectableJSPayload] = []
-            for script in scripts where !disabled.contains(script.filename) && !script.isRequestRule {
-                guard UserscriptMatcher.matches(script: script, urlString: urlString, isTopFrame: isTop, blacklist: settings.blacklist) else { continue }
+            for script in scripts where !script.isRequestRule && settings.isScriptEnabled(script.filename, for: profileID) {
+                guard UserscriptMatcher.matches(script: script, urlString: urlString, isTopFrame: isTop, blacklist: blacklist) else { continue }
                 if script.type == "css" {
                     cssFiles.append(.init(name: script.name, filename: script.filename, code: script.content, weight: script.weight))
                 } else {
@@ -170,10 +316,9 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
     private func handleContextMenuScripts() async -> [String: Any] {
         do {
             let (settings, dir, scripts) = try loadActiveSnapshot()
-            guard settings.isActive else { return ["files": ["menu": [Any]()]] }
-            let disabled = Set(settings.disabledFilenames)
+            guard settings.effectiveIsActive(for: profileID) else { return ["files": ["menu": [Any]()]] }
             var menuFiles: [UserscriptInjectableJSPayload] = []
-            for script in scripts where script.type == "js" && script.runAt == "context-menu" && !disabled.contains(script.filename) {
+            for script in scripts where script.type == "js" && script.runAt == "context-menu" && settings.isScriptEnabled(script.filename, for: profileID) {
                 menuFiles.append(await buildInjectableJSObject(for: script, in: dir))
             }
             return ["files": ["menu": UserscriptParser.encodeJSON(menuFiles)]]
@@ -188,7 +333,7 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
     private func handlePopupBadgeCount(urlString: String, frameUrls: [String]) -> [String: Any] {
         do {
             let count = try store.withLock { () -> Int in
-                (try store.loadSettingsStrictUnlocked()).isActive
+                (try store.loadSettingsStrictUnlocked()).effectiveIsActive(for: profileID)
                     ? try matchedPopupItemsUnlocked(urlString: urlString, frameUrls: frameUrls).filter { !$0.disabled }.count : 0
             }
             return ["count": count]
@@ -202,8 +347,19 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         if let b = payload["active"] as? Bool { nextActive = b }
         else if let s = payload["active"] as? String { nextActive = s.lowercased() == "true" }
         else { return ["error": "Missing active flag"] }
-        do { try store.mutateSettings { $0.isActive = nextActive }; return ["success": true] }
-        catch { return ["error": "Failed to save active state: \(error.localizedDescription)"] }
+        do {
+            try store.mutateSettings { settings in
+                if let profileID {
+                    var config = settings.profileConfigs[profileID] ?? UserscriptsProfileScriptConfig()
+                    config.isActiveOverride = nextActive
+                    settings.profileConfigs[profileID] = config
+                } else {
+                    settings.isActive = nextActive
+                }
+            }
+            Self.postConfigChanged(for: store.workspaceRoot)
+            return ["success": true]
+        } catch { return ["error": "Failed to save active state: \(error.localizedDescription)"] }
     }
 
     private func handleToggleItem(payload: [String: Any]) -> [String: Any] {
@@ -213,12 +369,30 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         let requestedNextDisabled = (item["disabled"] as? Bool).map { !$0 }
         do {
             try store.mutateSettings { settings in
-                var disabled = Set(settings.disabledFilenames)
-                if requestedNextDisabled ?? !disabled.contains(filename) { disabled.insert(filename) } else { disabled.remove(filename) }
-                settings.disabledFilenames = disabled.sorted()
+                let currentlyEnabled = settings.isScriptEnabled(filename, for: profileID)
+                let nextEnabled = requestedNextDisabled.map { !$0 } ?? !currentlyEnabled
+                settings.setScriptEnabled(nextEnabled, filename: filename, for: profileID)
             }
+            Self.postConfigChanged(for: store.workspaceRoot)
             return ["success": true]
         } catch { return ["error": "Failed to toggle script: \(error.localizedDescription)"] }
+    }
+
+    private func handleUpdateBlacklist(payload: [String: Any]) -> [String: Any] {
+        let nextBlacklist = payload["blacklist"] as? [String] ?? []
+        do {
+            try store.mutateSettings { settings in
+                if let profileID {
+                    var config = settings.profileConfigs[profileID] ?? UserscriptsProfileScriptConfig()
+                    config.blacklistOverride = nextBlacklist
+                    settings.profileConfigs[profileID] = config
+                } else {
+                    settings.blacklist = nextBlacklist
+                }
+            }
+            Self.postConfigChanged(for: store.workspaceRoot)
+            return ["success": true]
+        } catch { return ["error": "Failed to update blacklist: \(error.localizedDescription)"] }
     }
 
     private func handlePageSave(payload: [String: Any]) -> Any {
@@ -229,37 +403,58 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         let isTemp = item["temp"] as? Bool ?? false
         let oldFilename = item["filename"] as? String
 
-        return store.withLock {
-            do {
+        let response: Any
+        var didWrite = false
+        do {
+            let (lockedResponse, wrote): (Any, Bool) = try store.withLock {
                 let dir = try store.currentScriptsDirectoryUnlocked()
                 let info = UserscriptParser.parseMetadataSummary(from: content, isCSS: itemType == "css")
                 let effectiveName = info.name ?? ((item["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "userscript")
-                let targetFilename = resolveSaveTargetFilenameUnlocked(
+                let targetFilename = try resolveSaveTargetFilenameUnlocked(
                     isTemp: isTemp, oldFilename: oldFilename, effectiveName: effectiveName,
                     namespace: info.namespace, itemType: itemType, in: dir
                 )
                 let outcome = try store.renameAndWriteScriptUnlocked(
                     content: content, oldFilename: oldFilename, targetFilename: targetFilename, isTemp: isTemp, in: dir
                 )
-                if let renamedFrom = outcome.renamedFrom { store.updateDisabledFilenameUnlocked(removing: renamedFrom, adding: targetFilename) }
+                if let renamedFrom = outcome.renamedFrom {
+                    store.updateScriptFilenameReferencesUnlocked(removing: renamedFrom, replacingWith: targetFilename)
+                }
                 let modDate = (try? store.fileManager.attributesOfItem(atPath: outcome.targetURL.path))?[.modificationDate] as? Date ?? Date()
                 guard let parsed = UserscriptParser.parse(content: content, filename: targetFilename, fileURL: outcome.targetURL, lastModified: modDate) else {
-                    return ["error": "Failed to parse saved script"]
+                    return (["error": "Failed to parse saved script"], true)
                 }
-                let disabled = Set((try store.loadSettingsStrictUnlocked()).disabledFilenames).contains(parsed.filename)
-                return UserscriptParser.encodeJSON(UserscriptEditorItemPayload(parsed, disabled: disabled, includeContent: true))
-            } catch { return ["error": "Failed to save script: \(error.localizedDescription)"] }
+                let settings = try store.loadSettingsStrictUnlocked()
+                let disabled = !settings.isScriptEnabled(parsed.filename, for: profileID)
+                return (UserscriptParser.encodeJSON(UserscriptEditorItemPayload(parsed, disabled: disabled, includeContent: true)), true)
+            }
+            response = lockedResponse
+            didWrite = wrote
+        } catch {
+            return ["error": "Failed to save script: \(error.localizedDescription)"]
         }
+        if didWrite {
+            Self.postConfigChanged(for: store.workspaceRoot)
+        }
+        return response
     }
 
     private func handlePageTrash(payload: [String: Any]) -> [String: Any] {
         guard let item = payload["item"] as? [String: Any], let filename = item["filename"] as? String, !filename.isEmpty else {
             return ["error": "Missing filename to trash"]
         }
-        return store.withLock {
-            do { return (try store.trashScriptUnlocked(filename: filename)).map { ["error": $0] } ?? ["success": true] }
-            catch { return ["error": "Failed to trash script: \(error.localizedDescription)"] }
+        let response: [String: Any]
+        do {
+            response = try store.withLock {
+                (try store.trashScriptUnlocked(filename: filename)).map { ["error": $0] } ?? ["success": true]
+            }
+        } catch {
+            return ["error": "Failed to trash script: \(error.localizedDescription)"]
         }
+        if response["success"] as? Bool == true {
+            Self.postConfigChanged(for: store.workspaceRoot)
+        }
+        return response
     }
 
     private func handlePopupInstallCheck(content: String) -> [String: Any] {
@@ -267,7 +462,12 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         let info = UserscriptParser.parseMetadataSummary(from: content, isCSS: isCSS)
         guard !info.metadata.isEmpty, let name = info.name else { return ["error": "Invalid userscript metadata"] }
         let identity = UserscriptIdentity(type: isCSS ? "css" : "js", namespace: info.namespace, name: name)
-        let installed = store.withLock { (try? store.findScriptUnlocked(identity: identity)) != nil }
+        let installed: Bool
+        do {
+            installed = try store.withLock { (try? store.findScriptUnlocked(identity: identity)) != nil }
+        } catch {
+            return ["error": "Failed to check userscript: \(error.localizedDescription)"]
+        }
         return ["installed": installed, "metadata": info.metadata, "success": installed ? "Click to re-install" : "Click to install"]
     }
 
@@ -278,16 +478,23 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         guard !info.metadata.isEmpty, let name = info.name else { return ["error": "Invalid userscript metadata: missing @name"] }
         let identity = UserscriptIdentity(type: scriptType, namespace: info.namespace, name: name)
         // 安装全流程受锁保护：按 (@namespace, @name) 精准识别已有脚本或分配防碰撞文件名后原子落盘。
-        return store.withLock {
-            do {
+        let response: [String: Any]
+        do {
+            response = try store.withLock {
                 let dir = try store.currentScriptsDirectoryUnlocked()
                 let filename = try store.findScriptUnlocked(identity: identity)?.filename
                     ?? (try store.allocateFilenameUnlocked(name: name, namespace: info.namespace, type: scriptType, in: dir))
                 try store.writeScriptAtomicallyUnlocked(content, to: try store.validatedChildURL(filename: filename, in: dir), in: dir)
-                store.updateDisabledFilenameUnlocked(removing: filename)
+                store.clearGlobalDisabledFilenameUnlocked(filename)
                 return ["success": true, "filename": filename]
-            } catch { return ["error": "Failed to install userscript: \(error.localizedDescription)"] }
+            }
+        } catch {
+            return ["error": "Failed to install userscript: \(error.localizedDescription)"]
         }
+        if response["success"] as? Bool == true {
+            Self.postConfigChanged(for: store.workspaceRoot)
+        }
+        return response
     }
 
     private func handleChangeSaveLocation(onSaveLocationChanged: (@Sendable () -> Void)?) async -> [String: Any] {
@@ -297,6 +504,7 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         }
         do {
             try store.setSaveLocation(chosen)
+            Self.postSaveLocationChanged(for: store.workspaceRoot)
             onSaveLocationChanged?()
             return ["success": true, "saveLocation": chosen.path]
         } catch { return ["error": "Failed to update save location: \(error.localizedDescription)"] }
@@ -321,77 +529,99 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         } catch { return ["error": "Failed to check updates: \(error.localizedDescription)"] }
     }
 
+    private enum CommitUpdateOutcome {
+        case updated
+        case unchanged
+        case error(String)
+    }
+
     private func handleUpdateSingle(filename: String, urlString: String, frameUrls: [String]) async -> [String: Any] {
         guard let remoteFetcher else { return ["error": "Remote script updates are unavailable in isolated network mode"] }
-        await updateGate.acquire()
-        let response: [String: Any]
-        do {
-            let snapshot: (filename: String, type: String, version: String, sourceURL: URL)? = try store.withLock {
-                guard let target = (try store.loadAllScriptsUnlocked()).first(where: { $0.filename == filename }),
-                      let url = UserscriptParser.validatedRemoteHTTPURL(target.downloadURL ?? target.updateURL) else { return nil }
-                return (target.filename, target.type, target.version, url)
-            }
-            if let snap = snapshot {
+        let (response, didWrite): ([String: Any], Bool) = await updateGate.withPermit {
+            do {
+                let snapshot: (filename: String, type: String, version: String, sourceURL: URL)? = try store.withLock {
+                    guard let target = (try store.loadAllScriptsUnlocked()).first(where: { $0.filename == filename }),
+                          let url = UserscriptParser.validatedRemoteHTTPURL(target.downloadURL ?? target.updateURL) else { return nil }
+                    return (target.filename, target.type, target.version, url)
+                }
+                guard let snap = snapshot else {
+                    return (["error": "Valid HTTP(S) update URL not found for \(filename)"], false)
+                }
                 let text = try await remoteFetcher(snap.sourceURL)
                 let remote = UserscriptParser.parseMetadataSummary(from: text, isCSS: snap.type == "css")
                 if remote.name == nil {
-                    response = ["error": "Downloaded update is missing valid userscript metadata"]
-                } else if !snap.version.isEmpty && (remote.version.isEmpty || ExtensionVersion.compare(remote.version, snap.version) == .orderedAscending) {
-                    response = ["error": "Remote version is older than or incompatible with installed version \(snap.version)"]
-                } else {
-                    response = try store.withLock {
-                        if let err = try commitUpdateUnlocked(filename: snap.filename, content: text, remoteVersion: remote.version, fallbackVersion: snap.version, rejectDowngrade: true) {
-                            return ["error": err]
-                        }
-                        return ["items": UserscriptParser.encodeJSON(try matchedPopupItemsUnlocked(urlString: urlString, frameUrls: frameUrls))]
+                    return (["error": "Downloaded update is missing valid userscript metadata"], false)
+                }
+                if !snap.version.isEmpty && (remote.version.isEmpty || ExtensionVersion.compare(remote.version, snap.version) == .orderedAscending) {
+                    return (["error": "Remote version is older than or incompatible with installed version \(snap.version)"], false)
+                }
+                return try store.withLock {
+                    switch try commitUpdateUnlocked(filename: snap.filename, content: text, remoteVersion: remote.version, fallbackVersion: snap.version, rejectDowngrade: true) {
+                    case .error(let err):
+                        return (["error": err], false)
+                    case .unchanged:
+                        return (["items": UserscriptParser.encodeJSON(try matchedPopupItemsUnlocked(urlString: urlString, frameUrls: frameUrls))], false)
+                    case .updated:
+                        return (["items": UserscriptParser.encodeJSON(try matchedPopupItemsUnlocked(urlString: urlString, frameUrls: frameUrls))], true)
                     }
                 }
-            } else {
-                response = ["error": "Valid HTTP(S) update URL not found for \(filename)"]
+            } catch {
+                return (["error": "Failed to update script: \(error.localizedDescription)"], false)
             }
-        } catch { response = ["error": "Failed to update script: \(error.localizedDescription)"] }
-        await updateGate.release()
+        }
+        if didWrite {
+            Self.postConfigChanged(for: store.workspaceRoot)
+        }
         return response
     }
 
     private func handleUpdateAll() async -> [String: Any] {
         guard let remoteFetcher else { return ["updates": [Any]()] }
-        await updateGate.acquire()
-        let response: [String: Any]
-        do {
-            var remaining: [UserscriptUpdateEntryPayload] = []
-            for script in try store.loadAllScripts() where script.canUpdate {
-                guard let urlStr = script.downloadURL ?? script.updateURL, let url = UserscriptParser.validatedRemoteHTTPURL(urlStr) else { continue }
-                do {
-                    let text = try await remoteFetcher(url)
-                    let remote = UserscriptParser.parseMetadataSummary(from: text, isCSS: script.type == "css")
-                    guard remote.name != nil, !remote.version.isEmpty, ExtensionVersion.isNewer(remote.version, than: script.version) else { continue }
-                    _ = try store.withLock {
-                        try commitUpdateUnlocked(filename: script.filename, content: text, remoteVersion: remote.version, fallbackVersion: script.version, rejectDowngrade: false)
-                    }
-                } catch { remaining.append(.init(filename: script.filename, name: script.name, url: urlStr, version: nil)) }
+        let (response, didWriteAny): ([String: Any], Bool) = await updateGate.withPermit {
+            do {
+                var remaining: [UserscriptUpdateEntryPayload] = []
+                var wroteAny = false
+                for script in try store.loadAllScripts() where script.canUpdate {
+                    guard let urlStr = script.downloadURL ?? script.updateURL, let url = UserscriptParser.validatedRemoteHTTPURL(urlStr) else { continue }
+                    do {
+                        let text = try await remoteFetcher(url)
+                        let remote = UserscriptParser.parseMetadataSummary(from: text, isCSS: script.type == "css")
+                        guard remote.name != nil, !remote.version.isEmpty, ExtensionVersion.isNewer(remote.version, than: script.version) else { continue }
+                        let outcome = try store.withLock {
+                            try commitUpdateUnlocked(filename: script.filename, content: text, remoteVersion: remote.version, fallbackVersion: script.version, rejectDowngrade: false)
+                        }
+                        if case .updated = outcome {
+                            wroteAny = true
+                        }
+                    } catch { remaining.append(.init(filename: script.filename, name: script.name, url: urlStr, version: nil)) }
+                }
+                return (["updates": UserscriptParser.encodeJSON(remaining)], wroteAny)
+            } catch {
+                return (["error": "Failed to update scripts: \(error.localizedDescription)"], false)
             }
-            response = ["updates": UserscriptParser.encodeJSON(remaining)]
-        } catch { response = ["error": "Failed to update scripts: \(error.localizedDescription)"] }
-        await updateGate.release()
+        }
+        if didWriteAny {
+            Self.postConfigChanged(for: store.workspaceRoot)
+        }
         return response
     }
 
     /// 写入更新前的锁内二次校验：确认目标文件仍存在（不复活已删脚本）且远端版本不低于当前磁盘版本。
     private func commitUpdateUnlocked(
         filename: String, content: String, remoteVersion: String, fallbackVersion: String, rejectDowngrade: Bool
-    ) throws -> String? {
+    ) throws -> CommitUpdateOutcome {
         let dir = try store.currentScriptsDirectoryUnlocked()
         let targetURL = try store.validatedChildURL(filename: filename, in: dir)
-        guard store.fileManager.fileExists(atPath: targetURL.path) else { return "Script no longer exists: \(filename)" }
+        guard store.fileManager.fileExists(atPath: targetURL.path) else { return .error("Script no longer exists: \(filename)") }
         let localVer = currentOnDiskVersionUnlocked(at: targetURL, filename: filename, fallback: fallbackVersion)
         if !localVer.isEmpty, remoteVersion.isEmpty || ExtensionVersion.compare(remoteVersion, localVer) == .orderedAscending {
-            return rejectDowngrade ? "Remote version is older than current installed version \(localVer)" : nil
+            return rejectDowngrade ? .error("Remote version is older than current installed version \(localVer)") : .unchanged
         }
         if localVer.isEmpty || ExtensionVersion.isNewer(remoteVersion, than: localVer) {
             try store.writeScriptAtomicallyUnlocked(content, to: targetURL, in: dir)
+            return .updated
         }
-        return nil
+        return .unchanged
     }
 
     private func handlePageUpdate(content: String) async -> [String: Any] {
@@ -418,41 +648,90 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
     private func loadActiveSnapshot() throws -> (UserscriptsHostSettings, URL, [ParsedUserscriptFile]) {
         try store.withLock {
             let s = try store.loadSettingsStrictUnlocked()
-            return s.isActive ? (s, try store.currentScriptsDirectoryUnlocked(), try store.loadAllScriptsUnlocked())
+            return s.effectiveIsActive(for: profileID) ? (s, try store.currentScriptsDirectoryUnlocked(), try store.loadAllScriptsUnlocked())
                 : (s, store.defaultScriptsDirectory, [])
         }
     }
 
     private func matchedPopupItemsUnlocked(urlString: String, frameUrls: [String]) throws -> [UserscriptEditorItemPayload] {
         let settings = try store.loadSettingsStrictUnlocked()
-        let disabled = Set(settings.disabledFilenames)
+        let blacklist = settings.effectiveBlacklist(for: profileID)
         return (try store.loadAllScriptsUnlocked()).compactMap { script in
             guard !script.isRequestRule else { return nil }
-            let top = UserscriptMatcher.matches(script: script, urlString: urlString, isTopFrame: true, blacklist: settings.blacklist)
-            let sub = !top && frameUrls.contains { UserscriptMatcher.matches(script: script, urlString: $0, isTopFrame: false, blacklist: settings.blacklist) }
+            let top = UserscriptMatcher.matches(script: script, urlString: urlString, isTopFrame: true, blacklist: blacklist)
+            let sub = !top && frameUrls.contains { UserscriptMatcher.matches(script: script, urlString: $0, isTopFrame: false, blacklist: blacklist) }
             guard top || sub else { return nil }
-            return UserscriptEditorItemPayload(script, disabled: disabled.contains(script.filename), includeContent: false, subframe: sub)
+            return UserscriptEditorItemPayload(script, disabled: !settings.isScriptEnabled(script.filename, for: profileID), includeContent: false, subframe: sub)
         }
     }
 
     private func resolveSaveTargetFilenameUnlocked(
         isTemp: Bool, oldFilename: String?, effectiveName: String, namespace: String?, itemType: String, in dir: URL
-    ) -> String {
+    ) throws -> String {
+        let targetIdentity = UserscriptIdentity(type: itemType, namespace: namespace, name: effectiveName)
         if !isTemp, let oldFilename, !oldFilename.isEmpty, UserscriptParser.isUserscriptFilename(oldFilename),
            let oldURL = try? store.validatedChildURL(filename: oldFilename, in: dir),
-           let text = (try? Data(contentsOf: oldURL)).flatMap({ String(data: $0, encoding: .utf8) }),
-           UserscriptParser.parse(content: text, filename: oldFilename, fileURL: oldURL)?.identityKey == UserscriptIdentity(type: itemType, namespace: namespace, name: effectiveName) {
+           let text = (try? Data(contentsOf: oldURL)).flatMap({ UserscriptsStore.decodeUTF8StrippingBOM($0) }),
+           UserscriptParser.parse(content: text, filename: oldFilename, fileURL: oldURL)?.identityKey == targetIdentity {
             return oldFilename
         }
-        return UserscriptParser.sanitizedFilename(name: effectiveName, type: itemType)
+
+        let preferred = UserscriptParser.sanitizedFilename(name: effectiveName, type: itemType)
+        // 仅修改大小写重命名自身文件时直接复用首选文件名，兼容 APFS 大小写不敏感文件系统。
+        if !isTemp, let oldFilename, !oldFilename.isEmpty, oldFilename.lowercased() == preferred.lowercased() {
+            return preferred
+        }
+
+        // 若目标首选文件名已被不同 @namespace 或不同身份脚本占用，分配防碰撞文件名避免误报冲突或覆盖他人。
+        if let preferredURL = try? store.validatedChildURL(filename: preferred, in: dir),
+           store.fileManager.fileExists(atPath: preferredURL.path),
+           let existingText = (try? Data(contentsOf: preferredURL)).flatMap({ UserscriptsStore.decodeUTF8StrippingBOM($0) }),
+           let existingParsed = UserscriptParser.parse(content: existingText, filename: preferred, fileURL: preferredURL),
+           existingParsed.identityKey.namespace != targetIdentity.namespace {
+            return try store.allocateFilenameUnlocked(name: effectiveName, namespace: namespace, type: itemType, in: dir)
+        }
+        return preferred
     }
 
     private func buildInjectableJSObject(for script: ParsedUserscriptFile, in dir: URL) async -> UserscriptInjectableJSPayload {
-        var combinedCode = ""
-        for req in script.requires { if let loaded = await loadRequireCode(req, relativeTo: dir) { combinedCode += loaded + "\n" } }
-        combinedCode += script.content
+        enum LoadedDependency: Sendable {
+            case require(Int, String?)
+            case resource(String, String)
+        }
+
+        var requiresByIndex: [Int: String] = [:]
         var loadedResources: [String: String] = [:]
-        for (key, value) in script.resources { loadedResources[key] = await loadRequireCode(value, relativeTo: dir) ?? value }
+
+        await withTaskGroup(of: LoadedDependency.self) { group in
+            for (index, req) in script.requires.enumerated() {
+                group.addTask {
+                    let loaded = await self.loadRequireCode(req, relativeTo: dir)
+                    return .require(index, loaded)
+                }
+            }
+            for (key, value) in script.resources {
+                group.addTask {
+                    let loaded = await self.loadRequireCode(value, relativeTo: dir) ?? value
+                    return .resource(key, loaded)
+                }
+            }
+            for await result in group {
+                switch result {
+                case let .require(index, code):
+                    if let code { requiresByIndex[index] = code }
+                case let .resource(key, content):
+                    loadedResources[key] = content
+                }
+            }
+        }
+
+        var combinedCode = ""
+        for index in script.requires.indices {
+            if let loaded = requiresByIndex[index] {
+                combinedCode += loaded + "\n"
+            }
+        }
+        combinedCode += script.content
         return UserscriptInjectableJSPayload(script: script, combinedCode: combinedCode, loadedResources: loadedResources)
     }
 
@@ -467,11 +746,11 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         }
         guard let localURL = try? store.validatedChildURL(filename: trimmed, in: dir),
               let data = try? Data(contentsOf: localURL) else { return nil }
-        return String(data: data, encoding: .utf8)
+        return UserscriptsStore.decodeUTF8StrippingBOM(data)
     }
 
     private func currentOnDiskVersionUnlocked(at fileURL: URL, filename: String, fallback: String) -> String {
-        guard let data = try? Data(contentsOf: fileURL), let text = String(data: data, encoding: .utf8),
+        guard let data = try? Data(contentsOf: fileURL), let text = UserscriptsStore.decodeUTF8StrippingBOM(data),
               let parsed = UserscriptParser.parse(content: text, filename: filename, fileURL: fileURL) else { return fallback }
         return parsed.version
     }

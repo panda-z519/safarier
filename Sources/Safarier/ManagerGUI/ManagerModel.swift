@@ -79,12 +79,21 @@ final class ManagerModel: ObservableObject {
     @Published var extensions: [SafarierExtensionRecord] = []
     @Published private(set) var profileDetailTabs: [UUID: ProfileDetailTab] = [:]
     @Published var extensionsWorkspaceTab: ExtensionsWorkspaceTab = .installed
+    @Published var selectedExtensionID: UUID?
     @Published var discoveredExtensions: [DiscoveredLocalExtension] = []
     @Published var restrictedExtensionSources: [RestrictedLocalExtensionSource] = []
     @Published var isDiscoveringExtensions = false
     @Published var hasCompletedExtensionDiscovery = false
     @Published var lastExtensionDiscoveryDurationMs: Int?
     @Published var userscriptsDirectoryStatus: UserscriptsDirectoryStatus?
+    @Published var userscriptsList: [ParsedUserscriptFile] = []
+    @Published var userscriptsSettings: UserscriptsHostSettings = UserscriptsHostSettings()
+    @Published var isLoadingUserscripts = false
+    @Published var isImportingExtension = false
+    @Published var isBatchUpgradingExtensions = false
+    @Published var importingExtensionIDs: Set<String> = []
+    @Published var extensionBanner: ExtensionActionBanner?
+    @Published var authorizedExtensionScanDirectories: [URL] = []
     @Published private(set) var running: Set<UUID> = []
     @Published private(set) var starting: Set<UUID> = []
     /// 正在拉取的订阅。
@@ -130,15 +139,24 @@ final class ManagerModel: ObservableObject {
     private var didCheckForUpdate = false
     private var orphanCleanupTask: Task<Void, Never>?
     let extensionDiscoveryReport: @Sendable ([URL]) -> LocalExtensionDiscoveryReport
-    var authorizedExtensionScanDirectories: [URL] = []
     var discoveryTask: Task<Void, Never>?
     var discoveryGeneration: UInt64 = 0
     private var monitor: Timer?
     private var activationObserver: NSObjectProtocol?
     private var profilesSyncObserver: NSObjectProtocol?
+    let userscriptsHost: UserscriptsNativeHost
     var extensionsSyncObserver: NSObjectProtocol?
     var userscriptsSyncObserver: NSObjectProtocol?
+    var userscriptsConfigObserver: NSObjectProtocol?
     var userscriptsStatusTask: Task<Void, Never>?
+    var userscriptsListTask: Task<Void, Never>?
+    var userscriptsMutationTask: Task<Void, Never>?
+    var userscriptsStatusGeneration: UInt64 = 0
+    var userscriptsStateGeneration: UInt64 = 0
+    var userscriptsMutationGeneration: UInt64 = 0
+    var pendingUserscriptsMutationCount = 0
+    var hasLoadedUserscriptsState = false
+    var extensionBannerDismissTask: Task<Void, Never>?
 
     init(workspace: SafarierWorkspace, credentials: any CredentialStore = KeychainCredentialStore(),
          proxyTester: @escaping ProxyConnectionTester.Test = { try await ProxyConnectionTester.check(proxy: $0, password: $1) },
@@ -147,6 +165,7 @@ final class ManagerModel: ObservableObject {
          extensionDiscovery: (@Sendable () -> [DiscoveredLocalExtension])? = nil,
          extensionDiscoveryReport: (@Sendable ([URL]) -> LocalExtensionDiscoveryReport)? = nil) {
         self.workspace = workspace
+        self.userscriptsHost = UserscriptsNativeHost(workspaceRoot: workspace.root)
         self.credentials = credentials
         self.proxyTester = proxyTester
         self.extensionDiscoveryReport = Self.makeExtensionDiscoveryReport(
@@ -171,6 +190,9 @@ final class ManagerModel: ObservableObject {
         orphanCleanupTask?.cancel()
         discoveryTask?.cancel()
         userscriptsStatusTask?.cancel()
+        userscriptsListTask?.cancel()
+        userscriptsMutationTask?.cancel()
+        extensionBannerDismissTask?.cancel()
         for task in proxyTestTasks.values { task.cancel() }
         for task in nodeTestTasks.values { task.cancel() }
         monitor?.invalidate()
@@ -178,6 +200,7 @@ final class ManagerModel: ObservableObject {
         if let profilesSyncObserver { DistributedNotificationCenter.default().removeObserver(profilesSyncObserver) }
         if let extensionsSyncObserver { DistributedNotificationCenter.default().removeObserver(extensionsSyncObserver) }
         if let userscriptsSyncObserver { DistributedNotificationCenter.default().removeObserver(userscriptsSyncObserver) }
+        if let userscriptsConfigObserver { DistributedNotificationCenter.default().removeObserver(userscriptsConfigObserver) }
     }
 
     // MARK: - 读取
@@ -760,6 +783,11 @@ final class ManagerModel: ObservableObject {
         } catch {
             report(L10n.text("复制「%@」失败", profile.name), error)
             return nil
+        }
+        do {
+            try workspace.cloneExtensionScopes(from: profile.id, to: copy.id)
+        } catch {
+            report(L10n.text("同步复制「%@」的扩展配置失败", profile.name), error)
         }
         reload()
         selection = .profile(copy.id)

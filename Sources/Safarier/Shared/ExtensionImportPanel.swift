@@ -10,6 +10,9 @@ enum ExtensionImportPanel {
         if let appexType = UTType(filenameExtension: "appex", conformingTo: .package) {
             types.append(appexType)
         }
+        if let xpiType = UTType(filenameExtension: "xpi") {
+            types.append(xpiType)
+        }
         if let crxType = UTType(filenameExtension: "crx") {
             types.append(crxType)
         }
@@ -18,7 +21,7 @@ enum ExtensionImportPanel {
 
     static func makePanel(
         title: String = L10n.text("导入扩展"),
-        message: String = L10n.text("选择包含 manifest.json 的扩展目录，或 .app、.appex、.zip、.crx 扩展包"),
+        message: String = L10n.text("选择包含 manifest.json 的扩展目录，或 .app、.appex、.zip、.xpi、.crx 扩展包"),
         prompt: String = L10n.text("导入")
     ) -> NSOpenPanel {
         let panel = NSOpenPanel()
@@ -36,7 +39,7 @@ enum ExtensionImportPanel {
     static func present(
         attachedTo window: NSWindow? = nil,
         title: String = L10n.text("导入扩展"),
-        message: String = L10n.text("选择包含 manifest.json 的扩展目录，或 .app、.appex、.zip、.crx 扩展包"),
+        message: String = L10n.text("选择包含 manifest.json 的扩展目录，或 .app、.appex、.zip、.xpi、.crx 扩展包"),
         prompt: String = L10n.text("导入"),
         onSelect: @escaping (URL) -> Void
     ) {

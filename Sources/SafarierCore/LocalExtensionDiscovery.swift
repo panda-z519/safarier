@@ -1,15 +1,19 @@
 import Foundation
-import Darwin
-import os
 
 /// 本机可发现扩展的来源浏览器分类。
 public enum LocalExtensionSourceKind: String, CaseIterable, Codable, Equatable, Hashable, Sendable {
-    case safari, chrome, edge, arc, brave
+    case safari, chrome, edge, arc, brave, vivaldi, opera
 
     /// 供发现结果稳定排序与同版本择优使用的来源优先级。
     var sortOrder: Int {
         switch self {
-        case .safari: return 0; case .chrome: return 1; case .edge: return 2; case .arc: return 3; case .brave: return 4
+        case .safari: return 0
+        case .chrome: return 1
+        case .edge: return 2
+        case .arc: return 3
+        case .brave: return 4
+        case .vivaldi: return 5
+        case .opera: return 6
         }
     }
 }
@@ -119,9 +123,13 @@ public struct LocalExtensionDiscovery: Sendable {
         let appSupport = homeDirectory.appendingPathComponent("Library/Application Support", isDirectory: true)
         return [
             ChromiumBrowserRoot(source: .chrome, displayName: "Google Chrome", userDataDirectory: appSupport.appendingPathComponent("Google/Chrome", isDirectory: true)),
+            ChromiumBrowserRoot(source: .chrome, displayName: "Google Chrome Beta", userDataDirectory: appSupport.appendingPathComponent("Google/Chrome Beta", isDirectory: true)),
+            ChromiumBrowserRoot(source: .chrome, displayName: "Google Chrome Canary", userDataDirectory: appSupport.appendingPathComponent("Google/Chrome Canary", isDirectory: true)),
             ChromiumBrowserRoot(source: .edge, displayName: "Microsoft Edge", userDataDirectory: appSupport.appendingPathComponent("Microsoft Edge", isDirectory: true)),
             ChromiumBrowserRoot(source: .arc, displayName: "Arc", userDataDirectory: appSupport.appendingPathComponent("Arc/User Data", isDirectory: true)),
             ChromiumBrowserRoot(source: .brave, displayName: "Brave", userDataDirectory: appSupport.appendingPathComponent("BraveSoftware/Brave-Browser", isDirectory: true)),
+            ChromiumBrowserRoot(source: .vivaldi, displayName: "Vivaldi", userDataDirectory: appSupport.appendingPathComponent("Vivaldi", isDirectory: true)),
+            ChromiumBrowserRoot(source: .opera, displayName: "Opera", userDataDirectory: appSupport.appendingPathComponent("com.operasoftware.Opera", isDirectory: true)),
         ]
     }
 
@@ -230,7 +238,22 @@ public struct LocalExtensionDiscovery: Sendable {
             }
 
             var sawDenied = false
-            for profileDir in Self.sortedChromiumProfileDirectories(in: profileEntries) {
+            // 兼容 Opera 等将 Extensions 目录直接置于用户数据根目录下的布局。
+            let directExtensionsDir = root.userDataDirectory.appendingPathComponent("Extensions", isDirectory: true)
+            if Self.isDirectory(directExtensionsDir),
+               FileSystemSecurity.isWithinCanonicalRoot(directExtensionsDir, root: root.userDataDirectory) {
+                let directOutcome = scanChromiumExtensionsDirectory(
+                    directExtensionsDir,
+                    source: root.source,
+                    sourceDetail: root.displayName,
+                    seenPaths: &seenPaths,
+                    boundaryRoot: root.userDataDirectory
+                )
+                discovered.append(contentsOf: directOutcome.items)
+                if directOutcome.permissionDenied { sawDenied = true }
+            }
+
+            for profileDir in Self.sortedChromiumProfileDirectories(in: profileEntries, root: root.userDataDirectory) {
                 guard !Task.isCancelled else { return LocalExtensionDiscoveryReport(extensions: []) }
                 let outcome = scanChromiumExtensionsDirectory(
                     profileDir.appendingPathComponent("Extensions", isDirectory: true),
@@ -313,19 +336,22 @@ public struct LocalExtensionDiscovery: Sendable {
             guard Self.isDirectory(extIDDir), FileSystemSecurity.isWithinCanonicalRoot(extIDDir, root: effectiveRoot) else { continue }
             let extensionID = extIDDir.lastPathComponent
             guard extensionID.caseInsensitiveCompare("Temp") != .orderedSame,
-                  !Self.builtInChromiumComponentIDs.contains(extensionID.lowercased()),
-                  let highestVersionDir = Self.selectHighestVersionDirectory(in: extIDDir),
-                  FileSystemSecurity.isWithinCanonicalRoot(highestVersionDir, root: effectiveRoot) else { continue }
+                  !Self.builtInChromiumComponentIDs.contains(extensionID.lowercased()) else { continue }
 
-            let standardized = highestVersionDir.standardizedFileURL
-            let dedupeKey = standardized.resolvingSymlinksInPath().standardizedFileURL.path
-            guard !seenPaths.contains(dedupeKey),
-                  let manifest = try? WebExtensionManifest.load(from: standardized, rejectBuiltInChromiumApps: true) else { continue }
-            seenPaths.insert(dedupeKey)
-            items.append(makeDiscoveredExtension(
-                manifest: manifest, source: source, sourceDetail: sourceDetail,
-                resourceURL: standardized, logicalID: Self.normalizedChromiumLogicalID(extensionID)
-            ))
+            // 按版本号从高到低依次尝试：若最高版本目录损坏或缺少合法 manifest，则自动回退到次高有效版本目录。
+            for versionDir in Self.sortedVersionDirectoriesDescending(in: extIDDir) {
+                guard FileSystemSecurity.isWithinCanonicalRoot(versionDir, root: effectiveRoot) else { continue }
+                let standardized = versionDir.standardizedFileURL
+                let dedupeKey = standardized.resolvingSymlinksInPath().standardizedFileURL.path
+                guard !seenPaths.contains(dedupeKey) else { break }
+                guard let manifest = try? WebExtensionManifest.load(from: standardized, rejectBuiltInChromiumApps: true) else { continue }
+                seenPaths.insert(dedupeKey)
+                items.append(makeDiscoveredExtension(
+                    manifest: manifest, source: source, sourceDetail: sourceDetail,
+                    resourceURL: standardized, logicalID: Self.normalizedChromiumLogicalID(extensionID)
+                ))
+                break
+            }
         }
         return (items, false)
     }
@@ -349,50 +375,18 @@ public struct LocalExtensionDiscovery: Sendable {
         }
     }
 
-    /// 执行 `/usr/bin/pluginkit -m -v -p com.apple.Safari.web-extension`，带超时保护并在 SIGKILL 前校验 `pid > 0`。
+    /// 复用共享 `SubprocessRunner` 执行 `/usr/bin/pluginkit -m -v -p com.apple.Safari.web-extension`（带超时强杀与环境隔离）。
     public static func defaultPluginkitOutput(timeoutSeconds: TimeInterval = 2.0) -> String? {
         let executablePath = "/usr/bin/pluginkit"
-        guard FileManager.default.isExecutableFile(atPath: executablePath) else { return nil }
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executablePath)
-        process.arguments = ["-m", "-v", "-p", "com.apple.Safari.web-extension"]
-        let stdout = Pipe()
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = stdout
-        process.standardError = FileHandle.nullDevice
-
-        do {
-            try process.run()
-        } catch {
-            try? stdout.fileHandleForReading.close(); try? stdout.fileHandleForWriting.close(); return nil
-        }
-        try? stdout.fileHandleForWriting.close()
-
-        let outputBox = OSAllocatedUnfairLock<Data?>(initialState: nil)
-        let doneSemaphore = DispatchSemaphore(value: 0)
-        let readHandle = stdout.fileHandleForReading
-        DispatchQueue.global(qos: .utility).async {
-            if let data = try? readHandle.readToEnd() { outputBox.withLock { $0 = data } }
-            try? readHandle.close()
-            process.waitUntilExit()
-            doneSemaphore.signal()
-        }
-
-        if doneSemaphore.wait(timeout: .now() + max(0, timeoutSeconds)) == .timedOut {
-            if process.isRunning { process.terminate() }
-            if doneSemaphore.wait(timeout: .now() + .milliseconds(200)) == .timedOut {
-                if process.isRunning {
-                    let pid = process.processIdentifier
-                    if pid > 0 { kill(pid, SIGKILL) }
-                }
-                _ = doneSemaphore.wait(timeout: .now() + .milliseconds(500))
-            }
+        guard FileManager.default.isExecutableFile(atPath: executablePath),
+              let data = try? SubprocessRunner.run(
+                  executablePath: executablePath,
+                  arguments: ["-m", "-v", "-p", "com.apple.Safari.web-extension"],
+                  captureStdout: true,
+                  timeoutSeconds: timeoutSeconds
+              ) else {
             return nil
         }
-
-        guard process.terminationReason == .exit, process.terminationStatus == 0,
-              let data = outputBox.withLock({ $0 }) else { return nil }
         return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
     }
 
@@ -400,9 +394,14 @@ public struct LocalExtensionDiscovery: Sendable {
     static func resolveBestIconURL(in manifest: [String: Any], resourceRoot: URL) -> URL? { WebExtensionManifest.resolveBestIconURL(in: manifest, resourceRoot: resourceRoot) }
     static func compareVersionStrings(_ lhs: String, _ rhs: String) -> ComparisonResult { ExtensionVersion.compare(lhs, rhs) }
 
-    static func selectHighestVersionDirectory(in extensionDirectory: URL) -> URL? {
-        (try? directoryEntries(at: extensionDirectory))?.filter(isDirectory).max {
-            ExtensionVersion.compare($0.lastPathComponent, $1.lastPathComponent) == .orderedAscending
+    static func sortedVersionDirectoriesDescending(in extensionDirectory: URL) -> [URL] {
+        guard let entries = try? directoryEntries(at: extensionDirectory) else { return [] }
+        return entries.filter(isDirectory).sorted { lhs, rhs in
+            let order = ExtensionVersion.compare(lhs.lastPathComponent, rhs.lastPathComponent)
+            if order != .orderedSame {
+                return order == .orderedDescending
+            }
+            return lhs.lastPathComponent > rhs.lastPathComponent
         }
     }
 
@@ -483,9 +482,21 @@ public struct LocalExtensionDiscovery: Sendable {
 
     private static func sortedChromiumProfileDirectories(in entries: [URL], root: URL? = nil) -> [URL] {
         entries.filter { url in
+            guard isDirectory(url) else { return false }
+            if let root, !FileSystemSecurity.isWithinCanonicalRoot(url, root: root) {
+                return false
+            }
             let name = url.lastPathComponent
-            guard (name == "Default" || name.hasPrefix("Profile ")), isDirectory(url) else { return false }
-            return root.map { FileSystemSecurity.isWithinCanonicalRoot(url, root: $0) } ?? true
+            if name == "Default" || name.hasPrefix("Profile ") {
+                return true
+            }
+            if name.caseInsensitiveCompare("Extensions") == .orderedSame {
+                return false
+            }
+            // 支持自定义名称的 Chromium Profile 目录（必须包含合法的 Extensions 子目录）。
+            let extensionsChild = url.appendingPathComponent("Extensions", isDirectory: true)
+            guard isDirectory(extensionsChild) else { return false }
+            return root.map { FileSystemSecurity.isWithinCanonicalRoot(extensionsChild, root: $0) } ?? true
         }.sorted { lhs, rhs in
             let l = lhs.lastPathComponent, r = rhs.lastPathComponent
             if l == "Default" && r != "Default" { return true }
@@ -523,12 +534,56 @@ public struct LocalExtensionDiscovery: Sendable {
         return bundleID
     }
 
-    private func inferChromiumSource(for url: URL) -> (source: LocalExtensionSourceKind, displayName: String) {
-        let components = Set(url.standardizedFileURL.pathComponents.map { $0.lowercased() })
-        if components.contains("microsoft edge") || components.contains("edge") { return (.edge, "Microsoft Edge") }
-        if components.contains("arc") { return (.arc, "Arc") }
-        if components.contains("brave-browser") || components.contains("bravesoftware") || components.contains("brave") { return (.brave, "Brave") }
+    /// 依据浏览器数据相对路径推断 Chromium 来源：先剥离用户主目录（及 `/Users/<username>` 前缀），
+    /// 防止用户名恰好包含 `arc` / `edge` / `brave` 等词导致来源误判。
+    internal func inferChromiumSource(for url: URL) -> (source: LocalExtensionSourceKind, displayName: String) {
+        let components = browserRelativePathComponents(for: url)
+        let componentSet = Set(components)
+
+        // 1. 优先识别带厂商/完整目录特征的路径。
+        if componentSet.contains("microsoft edge") { return (.edge, "Microsoft Edge") }
+        if componentSet.contains("brave-browser") || componentSet.contains("bravesoftware") { return (.brave, "Brave") }
+        if componentSet.contains("vivaldi") { return (.vivaldi, "Vivaldi") }
+        if componentSet.contains("com.operasoftware.opera") || componentSet.contains("opera") { return (.opera, "Opera") }
+        if componentSet.contains("chrome canary") { return (.chrome, "Google Chrome Canary") }
+        if componentSet.contains("chrome beta") { return (.chrome, "Google Chrome Beta") }
+        if componentSet.contains("google") || componentSet.contains("chrome") { return (.chrome, "Google Chrome") }
+
+        // 2. 再识别较短目录名（此时已剥离用户主目录段，避免用户名误触发）。
+        if componentSet.contains("arc") { return (.arc, "Arc") }
+        if componentSet.contains("edge") { return (.edge, "Microsoft Edge") }
+        if componentSet.contains("brave") { return (.brave, "Brave") }
         return (.chrome, "Google Chrome")
+    }
+
+    private func browserRelativePathComponents(for url: URL) -> [String] {
+        let stdPath = url.standardizedFileURL.path
+        let homePath = homeDirectory.standardizedFileURL.path
+        let trimmedHome = homePath.count > 1 && homePath.hasSuffix("/") ? String(homePath.dropLast()) : homePath
+
+        let relativePath: String
+        if !trimmedHome.isEmpty, trimmedHome != "/", stdPath.hasPrefix(trimmedHome + "/") {
+            relativePath = String(stdPath.dropFirst(trimmedHome.count + 1))
+        } else {
+            let resolvedPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+            let resolvedHome = homeDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+            let trimmedResolvedHome = resolvedHome.count > 1 && resolvedHome.hasSuffix("/") ? String(resolvedHome.dropLast()) : resolvedHome
+            if !trimmedResolvedHome.isEmpty, trimmedResolvedHome != "/", resolvedPath.hasPrefix(trimmedResolvedHome + "/") {
+                relativePath = String(resolvedPath.dropFirst(trimmedResolvedHome.count + 1))
+            } else {
+                relativePath = stdPath
+            }
+        }
+
+        var parts = relativePath
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .map { $0.lowercased() }
+
+        // 若路径仍含 /Users/<username>/...（例如外部挂载卷或其他家目录），剥离前两段避免将用户名误判为浏览器名。
+        if parts.count >= 2 && parts[0] == "users" {
+            parts.removeFirst(2)
+        }
+        return parts
     }
 
     private static func directoryEntries(at directory: URL) throws -> [URL] {

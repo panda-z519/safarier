@@ -12,6 +12,17 @@ public enum WebViewConfigurationError: Error, Equatable {
 @MainActor
 public struct WebViewConfigurationFactory {
     public struct Output {
+        /// 当前环境生效的出口代理配置与凭据，供非 WebView 网络链路严格复用同一代理。
+        public struct EffectiveOutboundProxy: Equatable, Sendable {
+            public let proxy: ProxySettings
+            public let password: String?
+
+            public init(proxy: ProxySettings, password: String? = nil) {
+                self.proxy = proxy
+                self.password = password
+            }
+        }
+
         public let configuration: WKWebViewConfiguration
         public let extensionRuntime: (any WebExtensionRuntimeProtocol)?
         /// Runner 在创建 WebView 之后还会补上每个 WebView 上才能设置的项（机型像素比）。
@@ -21,6 +32,24 @@ public struct WebViewConfigurationFactory {
         public let preparePopup: @MainActor (WKWebViewConfiguration) -> PrivacyCapabilityReport
         /// 4 参数导航决策回调放行前调用：同一个隐私适配器在单次导航的 WKWebpagePreferences 上确保高级隐私保护位。
         public let prepareNavigationPreferences: @MainActor (WKWebpagePreferences) -> Void
+        /// 当前环境生效的出口代理（未配置代理时为 `nil`）。
+        public let effectiveOutboundProxy: EffectiveOutboundProxy?
+
+        public init(
+            configuration: WKWebViewConfiguration,
+            extensionRuntime: (any WebExtensionRuntimeProtocol)?,
+            report: PrivacyCapabilityReport,
+            preparePopup: @escaping @MainActor (WKWebViewConfiguration) -> PrivacyCapabilityReport,
+            prepareNavigationPreferences: @escaping @MainActor (WKWebpagePreferences) -> Void,
+            effectiveOutboundProxy: EffectiveOutboundProxy? = nil
+        ) {
+            self.configuration = configuration
+            self.extensionRuntime = extensionRuntime
+            self.report = report
+            self.preparePopup = preparePopup
+            self.prepareNavigationPreferences = prepareNavigationPreferences
+            self.effectiveOutboundProxy = effectiveOutboundProxy
+        }
     }
 
     public let dataStores: DataStoreManager
@@ -112,17 +141,20 @@ public struct WebViewConfigurationFactory {
             }
         }
 
+        let effectiveOutboundProxy: Output.EffectiveOutboundProxy?
         if let proxyID = profile.proxyID {
             guard let proxy else { throw WebViewConfigurationError.proxyNotFound(proxyID) }
             guard proxy.id == proxyID else { throw WebViewConfigurationError.proxyMismatch(expected: proxyID, got: proxy.id) }
             let password = proxy.username == nil ? nil : try credentials.password(forKey: proxy.credentialKey)
             try ProxyConfigurationBuilder.apply(proxy, password: password, to: store)
+            effectiveOutboundProxy = Output.EffectiveOutboundProxy(proxy: proxy, password: password)
             report.set(
                 .active(L10n.text("%@ %@:%lld（DNS/WebRTC 泄漏见 M0-3、M0-4）", proxy.kind.rawValue, proxy.host, proxy.port)),
                 for: .proxy
             )
         } else {
             ProxyConfigurationBuilder.applyNone(to: store)
+            effectiveOutboundProxy = nil
             report.set(.notRequested, for: .proxy)
         }
         configuration.websiteDataStore = store
@@ -161,8 +193,18 @@ public struct WebViewConfigurationFactory {
             report.set(.unavailable(L10n.text("找不到 /Applications/Safari.app，保持 WebKit 默认 UA")), for: .safariUserAgent)
         }
 
-        // 在数据存储、代理（含 Fail-Closed 校验）、公开偏好设置与 UA 全部配置完成后再挂载扩展控制器，
-        // 确保扩展后台与页面共享同一隔离存储与代理链路。
+        report.set(
+            profile.deviceModel == nil ? .notRequested : .unverified(L10n.text("像素比要在 WebView 创建后设置")),
+            for: .deviceModel
+        )
+        report.set(
+            profile.deviceModel == nil ? .notRequested : .unverified(L10n.text("屏幕能力由 Runner 在创建 WebView 前安装")),
+            for: .displayCapabilities
+        )
+        privacy.apply(to: configuration, for: profile, report: &report)
+
+        // 在数据存储、代理（含 Fail-Closed 校验）、公开偏好设置、UA 与隐私适配器（可能替换进程池）全部生效后再挂载扩展控制器，
+        // 确保扩展后台与页面共享同一隔离存储、进程池与代理链路。
         let extensionMount: (runtime: (any WebExtensionRuntimeProtocol)?, state: CapabilityState)
         if let extensionWorkspace {
             extensionMount = WebExtensionSupport.attach(
@@ -176,23 +218,21 @@ public struct WebViewConfigurationFactory {
         }
         report.set(extensionMount.state, for: .webExtensions)
 
-        report.set(
-            profile.deviceModel == nil ? .notRequested : .unverified(L10n.text("像素比要在 WebView 创建后设置")),
-            for: .deviceModel
-        )
-        report.set(
-            profile.deviceModel == nil ? .notRequested : .unverified(L10n.text("屏幕能力由 Runner 在创建 WebView 前安装")),
-            for: .displayCapabilities
-        )
-        privacy.apply(to: configuration, for: profile, report: &report)
         let privacy = privacy
-        return Output(configuration: configuration, extensionRuntime: extensionMount.runtime, report: report, preparePopup: { popup in
-            var popupReport = PrivacyCapabilityReport()
-            privacy.applyToPopup(popup, for: profile, report: &popupReport)
-            return popupReport
-        }, prepareNavigationPreferences: { preferences in
-            privacy.alignNavigationPreferences(preferences)
-        })
+        return Output(
+            configuration: configuration,
+            extensionRuntime: extensionMount.runtime,
+            report: report,
+            preparePopup: { popup in
+                var popupReport = PrivacyCapabilityReport()
+                privacy.applyToPopup(popup, for: profile, report: &popupReport)
+                return popupReport
+            },
+            prepareNavigationPreferences: { preferences in
+                privacy.alignNavigationPreferences(preferences)
+            },
+            effectiveOutboundProxy: effectiveOutboundProxy
+        )
     }
 }
 

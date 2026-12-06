@@ -3,16 +3,22 @@ import SwiftUI
 import UniformTypeIdentifiers
 import SafarierCore
 
-/// Userscripts 扩展专属附属视图：展示脚本目录状态、打开/更换目录与拖放脚本文件夹关联逻辑。
+/// Userscripts 扩展专属附属视图：展示脚本目录状态、打开/更换目录、拖放脚本文件夹关联与可折叠的全局脚本默认开关列表。
 struct UserscriptsExtensionAccessoryView: View {
     @ObservedObject var model: ManagerModel
     let status: UserscriptsDirectoryStatus
 
     @Environment(\.managerAppearancePalette) private var palette
     @State private var isDropTargeted = false
+    @State private var isGlobalScriptsExpanded = false
+    @State private var searchQuery = ""
 
     private var displayPath: String {
         (status.directoryURL.path as NSString).abbreviatingWithTildeInPath
+    }
+
+    private var filteredScripts: [ParsedUserscriptFile] {
+        UserscriptRowHelper.filter(model.userscriptsList, query: searchQuery)
     }
 
     var body: some View {
@@ -48,80 +54,192 @@ struct UserscriptsExtensionAccessoryView: View {
                 Spacer(minLength: 0)
             }
 
-            HStack(spacing: 8) {
-                if let nativeAppURL = status.nativeAppURL {
-                    Button {
-                        NSWorkspace.shared.open(nativeAppURL)
-                    } label: {
-                        Label("打开原版看目录", systemImage: "arrow.up.forward.app")
-                            .lineLimit(1)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .fixedSize()
-                    .help("打开原版 Userscripts.app 查看当前脚本保存位置，打开后可直接把文件夹拖到此处关联")
-                }
-
-                Button {
-                    model.openUserscriptsDirectory()
-                } label: {
-                    Label("打开目录", systemImage: "folder")
-                        .lineLimit(1)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .fixedSize()
-
-                Button {
-                    let startURL = status.detectedRestrictedNativeContainer
-                        ? (status.suggestedNativeContainerURL ?? status.directoryURL)
-                        : status.directoryURL
-                    ExtensionImportPanel.presentDirectoryPicker(
-                        title: L10n.text("选择 Userscripts 脚本文件夹"),
-                        message: L10n.text("已自动定位到默认参考位置。若你在原版 Userscripts 改过路径，可先点「打开原版看目录」，或直接把 Finder 里的脚本文件夹拖进此弹窗后点「选择目录」。"),
-                        prompt: L10n.text("选择目录"),
-                        initialDirectory: startURL
-                    ) { chosen in
-                        model.setUserscriptsSaveLocation(chosen)
-                    }
-                } label: {
-                    Label(
-                        status.scriptCount == 0 ? L10n.text("选择脚本目录…") : L10n.text("更换目录…"),
-                        systemImage: "arrow.triangle.branch"
-                    )
+            // 第 1 行：目录操作按钮（适配 Inspector 右栏窄宽及多语言，自动回退两行，零裁切）
+            let openFolderButton = Button {
+                model.openUserscriptsDirectory()
+            } label: {
+                Label("打开目录", systemImage: "folder")
                     .lineLimit(1)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .fixedSize()
-
-                Spacer(minLength: 0)
             }
-            .padding(.leading, 22)
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .fixedSize()
+
+            let chooseFolderButton = Button {
+                let startURL = status.detectedRestrictedNativeContainer
+                    ? (status.suggestedNativeContainerURL ?? status.directoryURL)
+                    : status.directoryURL
+                ExtensionImportPanel.presentDirectoryPicker(
+                    title: L10n.text("选择 Userscripts 脚本文件夹"),
+                    message: L10n.text("已自动定位到默认参考位置。若你在原版 Userscripts 改过路径，可先点「打开原版看目录」，或直接把 Finder 里的脚本文件夹拖进此弹窗后点「选择目录」。"),
+                    prompt: L10n.text("选择目录"),
+                    initialDirectory: startURL
+                ) { chosen in
+                    model.setUserscriptsSaveLocation(chosen)
+                }
+            } label: {
+                Label(
+                    status.scriptCount == 0 ? L10n.text("选择脚本目录…") : L10n.text("更换目录…"),
+                    systemImage: "arrow.triangle.branch"
+                )
+                .lineLimit(1)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .fixedSize()
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    openFolderButton
+                    chooseFolderButton
+                    if let nativeAppURL = status.nativeAppURL {
+                        Button {
+                            NSWorkspace.shared.open(nativeAppURL)
+                        } label: {
+                            Label("打开原版看目录", systemImage: "arrow.up.forward.app")
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .help("打开原版 Userscripts.app 查看当前脚本保存位置，打开后可直接把文件夹拖到此处关联")
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        openFolderButton
+                        chooseFolderButton
+                        Spacer(minLength: 0)
+                    }
+                    if let nativeAppURL = status.nativeAppURL {
+                        Button {
+                            NSWorkspace.shared.open(nativeAppURL)
+                        } label: {
+                            Label("打开原版看目录", systemImage: "arrow.up.forward.app")
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .help("打开原版 Userscripts.app 查看当前脚本保存位置，打开后可直接把文件夹拖到此处关联")
+                    }
+                }
+            }
+
+            // 第 2 行：独占一行的全局脚本默认开关折叠条（避免在双栏 Inspector 中与目录按钮互相挤压裁切）
+            if isGlobalScriptsExpanded || status.scriptCount > 0 || !model.userscriptsList.isEmpty {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        isGlobalScriptsExpanded.toggle()
+                    }
+                    if isGlobalScriptsExpanded {
+                        model.loadUserscriptsStateIfNeeded()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: isGlobalScriptsExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(palette.accentColor)
+                        Text(
+                            model.hasLoadedUserscriptsState
+                                ? L10n.text("全局脚本默认开关（%lld / %lld）", model.globalEnabledUserscriptsCount(), model.userscriptsList.count)
+                                : L10n.text("全局脚本默认开关")
+                        )
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.primaryText)
+                        .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(palette.cardBackground))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.borderColor, lineWidth: 0.75))
+                    .contentShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+                .help("展开查看并切换各脚本的全局默认启用状态")
+            }
+
+            if isGlobalScriptsExpanded {
+                globalScriptsPanel
+                    .padding(.top, 2)
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
         .background(isDropTargeted ? palette.accentColor.opacity(0.12) : palette.cardSecondaryBackground.opacity(0.65))
         .overlay {
             if isDropTargeted {
-                UnevenRoundedRectangle(
-                    topLeadingRadius: 0,
-                    bottomLeadingRadius: 10,
-                    bottomTrailingRadius: 10,
-                    topTrailingRadius: 0
-                )
-                .strokeBorder(palette.accentColor, style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(palette.accentColor, style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
             }
         }
-        .clipShape(
-            UnevenRoundedRectangle(
-                topLeadingRadius: 0,
-                bottomLeadingRadius: 10,
-                bottomTrailingRadius: 10,
-                topTrailingRadius: 0
-            )
-        )
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted, perform: handleDirectoryDrop)
+    }
+
+    private var globalScriptsPanel: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                InlineSearchField(
+                    placeholder: L10n.text("搜索脚本名称、文件名或匹配规则…"),
+                    text: $searchQuery
+                )
+                Button {
+                    model.refreshUserscriptsState()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(model.isLoadingUserscripts)
+                .help("刷新脚本列表")
+            }
+
+            if model.isLoadingUserscripts && model.userscriptsList.isEmpty {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("正在读取脚本列表…")
+                        .font(.caption)
+                        .foregroundStyle(palette.secondaryText)
+                }
+                .padding(.vertical, 6)
+            } else if filteredScripts.isEmpty {
+                Text(model.userscriptsList.isEmpty ? L10n.text("当前脚本目录暂无 .user.js / .user.css 脚本。") : L10n.text("未找到匹配的脚本。"))
+                    .font(.caption)
+                    .foregroundStyle(palette.secondaryText)
+                    .padding(.vertical, 6)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(filteredScripts.enumerated()), id: \.element.filename) { idx, script in
+                        if idx > 0 {
+                            Rectangle()
+                                .fill(palette.borderColor)
+                                .frame(height: 0.75)
+                        }
+                        UserscriptToggleRow(
+                            script: script,
+                            statusBadge: nil,
+                            isEnabled: Binding(
+                                get: { model.isUserscriptEnabled(script.filename, for: nil) },
+                                set: { model.setGlobalUserscriptsScriptEnabled($0, filename: script.filename) }
+                            )
+                        )
+                    }
+                }
+                .background(RoundedRectangle(cornerRadius: 8).fill(palette.cardBackground))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.borderColor, lineWidth: 0.75))
+            }
+
+            Text("此处开关决定各脚本的全局默认状态；「继承全局」的环境会自动同步，也可在各环境详情页中单独覆写或切为「精选白名单」。")
+                .font(.caption2)
+                .foregroundStyle(palette.tertiaryText)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private func handleDirectoryDrop(_ providers: [NSItemProvider]) -> Bool {
@@ -177,5 +295,114 @@ struct UserscriptsExtensionAccessoryView: View {
             }
         }
         return true
+    }
+}
+
+// MARK: - Userscripts 列表共用行原子组件
+
+struct UserscriptRowStatusBadge {
+    let title: String
+    let systemImage: String
+    let tone: SemanticStatusBadge.Tone
+}
+
+enum UserscriptRowHelper {
+    static func filter(_ scripts: [ParsedUserscriptFile], query: String) -> [ParsedUserscriptFile] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return scripts }
+        return scripts.filter { script in
+            script.name.lowercased().contains(trimmed)
+                || script.filename.lowercased().contains(trimmed)
+                || script.description.lowercased().contains(trimmed)
+                || script.matches.contains(where: { $0.lowercased().contains(trimmed) })
+                || script.includes.contains(where: { $0.lowercased().contains(trimmed) })
+        }
+    }
+
+    static func matchPreview(for script: ParsedUserscriptFile) -> String? {
+        let rules = !script.matches.isEmpty ? script.matches : script.includes
+        guard !rules.isEmpty else { return nil }
+        let shown = rules.prefix(2).joined(separator: " · ")
+        if rules.count > 2 {
+            return "\(shown) +\(rules.count - 2)"
+        }
+        return shown
+    }
+}
+
+struct UserscriptToggleRow: View {
+    let script: ParsedUserscriptFile
+    let statusBadge: UserscriptRowStatusBadge?
+    let isEnabled: Binding<Bool>
+
+    @Environment(\.managerAppearancePalette) private var palette
+
+    private var isCSS: Bool {
+        script.type.lowercased() == "css"
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(script.name)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isEnabled.wrappedValue ? palette.primaryText : palette.secondaryText)
+                        .lineLimit(1)
+
+                    Text(verbatim: isCSS ? "CSS" : "JS")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .foregroundStyle(isCSS ? palette.ephemeralPillText : palette.persistentPillText)
+                        .background(
+                            Capsule().fill(isCSS ? palette.ephemeralPillBackground : palette.persistentPillBackground)
+                        )
+
+                    if !script.version.isEmpty {
+                        Text(verbatim: ExtensionVersion.displayString(script.version))
+                            .font(.caption2)
+                            .monospaced()
+                            .foregroundStyle(palette.tertiaryText)
+                            .lineLimit(1)
+                    }
+
+                    if let statusBadge {
+                        SemanticStatusBadge(
+                            title: statusBadge.title,
+                            systemImage: statusBadge.systemImage,
+                            tone: statusBadge.tone
+                        )
+                    }
+                }
+
+                if let preview = UserscriptRowHelper.matchPreview(for: script) {
+                    Text(verbatim: preview)
+                        .font(.caption2)
+                        .monospaced()
+                        .foregroundStyle(palette.tertiaryText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help((!script.matches.isEmpty ? script.matches : script.includes).joined(separator: "\n"))
+                } else {
+                    Text(verbatim: script.filename)
+                        .font(.caption2)
+                        .monospaced()
+                        .foregroundStyle(palette.tertiaryText)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            Toggle(script.name, isOn: isEnabled)
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .labelsHidden()
+                .fixedSize()
+                .accessibilityLabel(Text(L10n.text("启用脚本「%@」", script.name)))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
     }
 }

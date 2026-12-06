@@ -2,66 +2,53 @@ import AppKit
 import SwiftUI
 import SafarierCore
 
-/// 扩展工作台「发现本机扩展」分页视图：支持来源筛选、权限授权、多来源聚合展示与四态导入/升级操作。
+/// 扩展工作台「发现本机扩展」分页视图：支持全浏览器来源筛选（含 Vivaldi / Opera）、实时搜索、仅看未安装/可升级、一键升级全部与已授权目录管理。
 struct ExtensionDiscoveryView: View {
-    enum SourceFilter: Hashable, CaseIterable {
-        case all
-        case safari
-        case chrome
-        case edge
-        case arc
-        case brave
-
-        var sourceKind: LocalExtensionSourceKind? {
-            switch self {
-            case .all: return nil
-            case .safari: return .safari
-            case .chrome: return .chrome
-            case .edge: return .edge
-            case .arc: return .arc
-            case .brave: return .brave
-            }
-        }
-
-        var title: String {
-            switch self {
-            case .all: return L10n.text("全部")
-            case .safari: return "Safari"
-            case .chrome: return "Chrome"
-            case .edge: return "Edge"
-            case .arc: return "Arc"
-            case .brave: return "Brave"
-            }
-        }
-
-        var systemImage: String {
-            switch self {
-            case .all: return "square.grid.2x2"
-            case .safari: return "safari"
-            case .chrome, .edge, .arc, .brave: return "globe"
-            }
-        }
-    }
-
     @ObservedObject var model: ManagerModel
     @Binding var pendingRemoval: SafarierExtensionRecord?
 
     @Environment(\.managerAppearancePalette) private var palette
-    @State private var sourceFilter: SourceFilter = .all
+    /// `nil` 表示「全部」来源；非空表示按指定浏览器来源过滤。
+    @State private var selectedSource: LocalExtensionSourceKind?
+    @State private var searchQuery = ""
+    @State private var onlyActionable = false
     @State private var showingFullDiskAccessGuide = false
+    @State private var showingAuthorizedDirectoriesPopover = false
+
+    private static let sourceFilterOptions: [LocalExtensionSourceKind?] =
+        [nil] + LocalExtensionSourceKind.allCases.map(Optional.some)
 
     private var filteredDiscoveredExtensions: [DiscoveredLocalExtension] {
-        guard let kind = sourceFilter.sourceKind else {
-            return model.discoveredExtensions
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return model.discoveredExtensions.filter { item in
+            if let kind = selectedSource, item.source != kind {
+                return false
+            }
+            if onlyActionable {
+                switch model.installState(for: item) {
+                case .notInstalled, .upgradeAvailable:
+                    break
+                case .installed, .olderThanInstalled:
+                    return false
+                }
+            }
+            guard !trimmed.isEmpty else { return true }
+            return item.name.lowercased().contains(trimmed)
+                || item.description.lowercased().contains(trimmed)
+                || item.sourceDetail.lowercased().contains(trimmed)
+                || item.additionalSources.contains(where: { $0.lowercased().contains(trimmed) })
         }
-        return model.discoveredExtensions.filter { $0.source == kind }
     }
 
     private var matchingRestrictedSources: [RestrictedLocalExtensionSource] {
-        guard let kind = sourceFilter.sourceKind else {
+        guard let kind = selectedSource else {
             return model.restrictedExtensionSources
         }
         return model.restrictedExtensionSources.filter { $0.source == kind }
+    }
+
+    private var upgradableItems: [DiscoveredLocalExtension] {
+        model.upgradableDiscoveredExtensions
     }
 
     var body: some View {
@@ -95,39 +82,113 @@ struct ExtensionDiscoveryView: View {
         }
     }
 
-    // MARK: - 顶部来源筛选条
+    // MARK: - 顶部来源筛选与搜索工具条
 
     private var filterBar: some View {
-        HStack(spacing: 10) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(SourceFilter.allCases, id: \.self) { filter in
-                        sourceFilterPill(filter)
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Self.sourceFilterOptions, id: \.self) { kind in
+                            let count: Int? = model.hasCompletedExtensionDiscovery
+                                ? (kind == nil
+                                    ? model.discoveredExtensions.count
+                                    : model.discoveredExtensions.filter { $0.source == kind }.count)
+                                : nil
+                            FilterPillButton(
+                                title: Self.filterTitle(for: kind),
+                                systemImage: Self.filterSystemImage(for: kind),
+                                count: count,
+                                isSelected: selectedSource == kind
+                            ) {
+                                selectedSource = kind
+                            }
+                        }
                     }
                 }
+
+                Spacer(minLength: 8)
+
+                if model.isDiscoveringExtensions {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("正在扫描本机扩展…")
+                            .font(.caption)
+                            .foregroundStyle(palette.secondaryText)
+                    }
+                    .fixedSize()
+                } else if let durationMs = model.lastExtensionDiscoveryDurationMs {
+                    Label(
+                        L10n.text("已缓存 · 耗时 %lld ms", durationMs),
+                        systemImage: "clock"
+                    )
+                    .labelStyle(CompactLabelStyle())
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(palette.tertiaryText)
+                    .fixedSize()
+                }
+
+                Button {
+                    showingAuthorizedDirectoriesPopover.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder.badge.gearshape")
+                            .font(.system(size: 10.5, weight: .medium))
+                        Text(
+                            model.authorizedExtensionScanDirectories.isEmpty
+                                ? L10n.text("管理已授权目录")
+                                : L10n.text("已授权目录（%lld）", model.authorizedExtensionScanDirectories.count)
+                        )
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    }
+                    .foregroundStyle(palette.secondaryText)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(palette.cardBackground))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(palette.borderColor, lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $showingAuthorizedDirectoriesPopover, arrowEdge: .bottom) {
+                    authorizedDirectoriesPopoverContent
+                }
+                .help("查看、添加或移除已记住的附加扩展扫描目录")
             }
 
-            Spacer(minLength: 8)
-
-            if model.isDiscoveringExtensions {
-                HStack(spacing: 6) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("正在扫描本机扩展…")
-                        .font(.caption)
-                        .foregroundStyle(palette.secondaryText)
-                }
-                .fixedSize()
-            } else if let durationMs = model.lastExtensionDiscoveryDurationMs {
-                Label(
-                    L10n.text("已缓存 · 耗时 %lld ms", durationMs),
-                    systemImage: "clock"
+            HStack(spacing: 10) {
+                InlineSearchField(
+                    placeholder: L10n.text("搜索扩展名称、简介或来源…"),
+                    text: $searchQuery
                 )
-                .labelStyle(CompactLabelStyle())
-                .font(.caption)
-                .monospacedDigit()
-                .foregroundStyle(palette.tertiaryText)
-                .fixedSize()
+                .frame(maxWidth: 280)
+
+                Toggle("仅看未安装/可升级", isOn: $onlyActionable)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                    .foregroundStyle(palette.secondaryText)
+
+                Spacer(minLength: 8)
+
+                if upgradableItems.count > 1 {
+                    Button {
+                        Task { await model.upgradeAllDiscoveredExtensions() }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if model.isBatchUpgradingExtensions {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "arrow.up.circle.fill")
+                            }
+                            Text(L10n.text("一键升级全部（%lld）", upgradableItems.count))
+                                .lineLimit(1)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(model.isImportingExtension)
+                }
             }
         }
         .padding(.horizontal, 16)
@@ -135,38 +196,108 @@ struct ExtensionDiscoveryView: View {
         .background(palette.usesSystemChrome ? Color.clear : palette.cardSecondaryBackground.opacity(0.6))
     }
 
-    private func sourceFilterPill(_ filter: SourceFilter) -> some View {
-        let isActive = sourceFilter == filter
-        let count: Int? = model.hasCompletedExtensionDiscovery
-            ? (filter.sourceKind == nil
-                ? model.discoveredExtensions.count
-                : model.discoveredExtensions.filter { $0.source == filter.sourceKind }.count)
-            : nil
-
-        return Button {
-            sourceFilter = filter
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: filter.systemImage)
-                    .font(.system(size: 10.5, weight: .medium))
-                Text(filter.title)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .lineLimit(1)
-                if let count {
-                    Text(verbatim: "\(count)")
-                        .font(.system(size: 10.5))
-                        .monospacedDigit()
-                        .opacity(isActive ? 0.85 : 0.65)
-                }
+    private var authorizedDirectoriesPopoverContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "folder.badge.gearshape")
+                    .foregroundStyle(palette.accentColor)
+                Text("已授权的附加扫描目录")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(palette.primaryText)
+                Spacer(minLength: 8)
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .foregroundStyle(isActive ? palette.accentForeground : palette.secondaryText)
-            .background(Capsule().fill(isActive ? palette.accentColor : palette.cardBackground))
-            .overlay(Capsule().strokeBorder(isActive ? palette.accentColor : palette.borderColor, lineWidth: 1))
-            .contentShape(Capsule())
+
+            if model.authorizedExtensionScanDirectories.isEmpty {
+                Text("还没有手动授权的附加扫描目录。点下方「添加目录…」可指定自定义浏览器或扩展目录。")
+                    .font(.caption)
+                    .foregroundStyle(palette.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ScrollView {
+                    VStack(spacing: 6) {
+                        ForEach(model.authorizedExtensionScanDirectories, id: \.path) { dir in
+                            HStack(spacing: 8) {
+                                Image(systemName: "folder")
+                                    .font(.caption)
+                                    .foregroundStyle(palette.secondaryText)
+                                Text(verbatim: (dir.path as NSString).abbreviatingWithTildeInPath)
+                                    .font(.caption2)
+                                    .monospaced()
+                                    .foregroundStyle(palette.primaryText)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(dir.path)
+                                Spacer(minLength: 6)
+                                Button(role: .destructive) {
+                                    model.removeAuthorizedExtensionScanDirectory(dir)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.borderless)
+                                .foregroundStyle(palette.dangerBadgeText)
+                                .help("移除此授权扫描目录")
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(palette.cardSecondaryBackground))
+                        }
+                    }
+                }
+                .frame(maxHeight: 180)
+            }
+
+            HStack {
+                Button {
+                    showingAuthorizedDirectoriesPopover = false
+                    ExtensionImportPanel.presentDirectoryPicker(
+                        title: L10n.text("添加附加扩展扫描目录"),
+                        message: L10n.text("选择浏览器用户数据目录、Extensions 目录或包含 manifest.json 的扩展目录。"),
+                        prompt: L10n.text("授权并扫描"),
+                        initialDirectory: FileManager.default.homeDirectoryForCurrentUser
+                            .appendingPathComponent("Library/Application Support", isDirectory: true),
+                        canCreateDirectories: false
+                    ) { chosen in
+                        model.authorizeExtensionScanDirectory(chosen)
+                    }
+                } label: {
+                    Label("添加目录…", systemImage: "folder.badge.plus")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Spacer(minLength: 8)
+
+                Button("关闭") {
+                    showingAuthorizedDirectoriesPopover = false
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
         }
-        .buttonStyle(.plain)
+        .padding(14)
+        .frame(width: 380)
+    }
+
+    private static func filterTitle(for kind: LocalExtensionSourceKind?) -> String {
+        switch kind {
+        case nil: return L10n.text("全部")
+        case .safari: return "Safari"
+        case .chrome: return "Chrome"
+        case .edge: return "Edge"
+        case .arc: return "Arc"
+        case .brave: return "Brave"
+        case .vivaldi: return "Vivaldi"
+        case .opera: return "Opera"
+        }
+    }
+
+    private static func filterSystemImage(for kind: LocalExtensionSourceKind?) -> String {
+        switch kind {
+        case nil: return "square.grid.2x2"
+        case .safari: return "safari"
+        case .chrome, .edge, .arc, .brave, .vivaldi, .opera: return "globe"
+        }
     }
 
     // MARK: - 主体状态
@@ -189,18 +320,21 @@ struct ExtensionDiscoveryView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(24)
         } else if filteredDiscoveredExtensions.isEmpty && matchingRestrictedSources.isEmpty {
+            let hasActiveFilter = selectedSource != nil || !searchQuery.isEmpty || onlyActionable
             ContentUnavailableView {
                 Label(
-                    sourceFilter == .all ? L10n.text("未发现本机可导入扩展") : L10n.text("该来源下未发现可导入扩展"),
+                    hasActiveFilter ? L10n.text("当前筛选条件下未发现可导入扩展") : L10n.text("未发现本机可导入扩展"),
                     systemImage: "magnifyingglass"
                 )
             } description: {
-                Text("支持自动扫描 Safari（/Applications 与已注册扩展）及 Chrome、Edge、Arc、Brave 标准扩展目录，也可以直接手动选择 .app、.appex、.zip、.crx 或目录导入。")
+                Text("支持自动扫描 Safari（/Applications 与已注册扩展）及 Chrome、Edge、Arc、Brave、Vivaldi、Opera 标准扩展目录，也可以直接手动选择 .app、.appex、.zip、.xpi、.crx 或目录导入。")
             } actions: {
                 HStack(spacing: 10) {
-                    if sourceFilter != .all {
-                        Button("查看全部来源") {
-                            sourceFilter = .all
+                    if hasActiveFilter {
+                        Button("重置筛选") {
+                            selectedSource = nil
+                            searchQuery = ""
+                            onlyActionable = false
                         }
                         .buttonStyle(.bordered)
                     }
@@ -214,12 +348,13 @@ struct ExtensionDiscoveryView: View {
 
                     Button {
                         ExtensionImportPanel.present { url in
-                            model.importExtension(from: url)
+                            Task { await model.importExtension(from: url) }
                         }
                     } label: {
                         Label("手动导入扩展…", systemImage: "plus")
                     }
                     .buttonStyle(.borderedProminent)
+                    .disabled(model.isImportingExtension)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -384,28 +519,44 @@ struct ExtensionDiscoveryView: View {
 
     @ViewBuilder
     private func actionArea(for item: DiscoveredLocalExtension, state: DiscoveredExtensionInstallState) -> some View {
+        let isBusy = model.importingExtensionIDs.contains(item.id)
         switch state {
         case .notInstalled:
             Button {
-                model.importDiscoveredExtension(item)
+                Task { await model.importDiscoveredExtension(item) }
             } label: {
-                Label("一键导入", systemImage: "square.and.arrow.down")
+                HStack(spacing: 4) {
+                    if isBusy {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "square.and.arrow.down")
+                    }
+                    Text(isBusy ? L10n.text("正在导入…") : L10n.text("一键导入"))
+                        .lineLimit(1)
+                }
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
+            .disabled(isBusy)
 
         case .upgradeAvailable(let installed, let newVersion):
             HStack(spacing: 8) {
                 Button {
-                    model.importDiscoveredExtension(item)
+                    Task { await model.importDiscoveredExtension(item) }
                 } label: {
-                    Label(
-                        L10n.text("升级到 %@", ExtensionVersion.displayString(newVersion)),
-                        systemImage: "arrow.up.circle"
-                    )
+                    HStack(spacing: 4) {
+                        if isBusy {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.up.circle")
+                        }
+                        Text(L10n.text("升级到 %@", ExtensionVersion.displayString(newVersion)))
+                            .lineLimit(1)
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+                .disabled(isBusy)
                 .help(L10n.text(
                     "将已安装的 %@ 原地升级到 %@（保留现有启用环境设置）",
                     ExtensionVersion.displayString(installed.version),
@@ -446,7 +597,7 @@ struct ExtensionDiscoveryView: View {
         }
         .buttonStyle(.bordered)
         .controlSize(.small)
-        .tint(.red)
+        .tint(palette.dangerBadgeText)
         .help("从 Safarier 移除此已导入扩展（不影响原浏览器中的扩展）")
     }
 

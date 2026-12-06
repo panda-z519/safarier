@@ -3,255 +3,14 @@ import WebKit
 import SafarierCore
 import SafarierWebKit
 
-/// 鼠标穿透角标容器：避免点击徽标区域时吞掉扩展按钮自身的左键/右键事件。
-@MainActor
-private final class NonInteractiveBadgeView: NSView {
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-}
-
-/// 浏览器工具栏上的单个扩展动作按钮：支持自定义图标、角标徽标、禁用态及左右键交互。
-@MainActor
-final class ExtensionActionButton: NSButton {
-    let recordID: UUID
-    private(set) var badgeText: String = ""
-    private let badgeContainer = NonInteractiveBadgeView()
-    private let badgeLabel = NSTextField(labelWithString: "")
-
-    var onActivate: (() -> Void)?
-    var contextMenuProvider: (() -> NSMenu)?
-
-    init(recordID: UUID) {
-        self.recordID = recordID
-        super.init(frame: NSRect(x: 0, y: 0, width: 26, height: 24))
-        bezelStyle = .toolbar
-        setButtonType(.momentaryPushIn)
-        imagePosition = .imageOnly
-        imageScaling = .scaleProportionallyDown
-        // 外层 NSToolbarItem 已提供系统原生工具栏胶囊背景，内部按钮不再叠加边框。
-        isBordered = false
-        focusRingType = .none
-        target = self
-        action = #selector(buttonClicked(_:))
-        translatesAutoresizingMaskIntoConstraints = false
-
-        badgeContainer.wantsLayer = true
-        badgeContainer.layer?.cornerRadius = 5.5
-        badgeContainer.layer?.backgroundColor = NSColor.systemRed.cgColor
-        badgeContainer.translatesAutoresizingMaskIntoConstraints = false
-        badgeContainer.isHidden = true
-
-        badgeLabel.font = .systemFont(ofSize: 8.5, weight: .bold)
-        badgeLabel.textColor = .white
-        badgeLabel.alignment = .center
-        badgeLabel.lineBreakMode = .byTruncatingTail
-        badgeLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        badgeContainer.addSubview(badgeLabel)
-        addSubview(badgeContainer)
-
-        NSLayoutConstraint.activate([
-            widthAnchor.constraint(equalToConstant: 26),
-            heightAnchor.constraint(equalToConstant: 24),
-            badgeLabel.leadingAnchor.constraint(equalTo: badgeContainer.leadingAnchor, constant: 3),
-            badgeLabel.trailingAnchor.constraint(equalTo: badgeContainer.trailingAnchor, constant: -3),
-            badgeLabel.topAnchor.constraint(equalTo: badgeContainer.topAnchor, constant: 0.5),
-            badgeLabel.bottomAnchor.constraint(equalTo: badgeContainer.bottomAnchor, constant: -0.5),
-            // 与原生 Safari 一致：角标徽标显示在扩展图标右上角。
-            badgeContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: 0),
-            badgeContainer.topAnchor.constraint(equalTo: topAnchor, constant: 0),
-            badgeContainer.heightAnchor.constraint(equalToConstant: 11),
-            badgeContainer.widthAnchor.constraint(greaterThanOrEqualToConstant: 11),
-            badgeContainer.widthAnchor.constraint(lessThanOrEqualToConstant: 24),
-        ])
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError() }
-
-    func configure(label: String, icon: NSImage?, badgeText: String, isEnabled: Bool) {
-        let fallback = NSImage(systemSymbolName: "puzzlepiece.extension", accessibilityDescription: label)
-        let resolved = (icon ?? fallback)?.copy() as? NSImage ?? (icon ?? fallback)
-        resolved?.size = NSSize(width: 16, height: 16)
-        self.image = resolved
-        self.toolTip = label
-        self.setAccessibilityLabel(label)
-        self.isEnabled = isEnabled
-        self.alphaValue = isEnabled ? 1.0 : 0.45
-
-        self.badgeText = badgeText
-        badgeLabel.stringValue = badgeText
-        badgeContainer.isHidden = badgeText.isEmpty
-    }
-
-    override func menu(for event: NSEvent) -> NSMenu? {
-        contextMenuProvider?()
-    }
-
-    @objc private func buttonClicked(_ sender: Any?) {
-        onActivate?()
-    }
-}
-
-/// 浏览器工具栏上的紧凑扩展按钮容器视图。
-@MainActor
-final class ExtensionToolbarContainerView: NSView {
-    struct ItemDescriptor {
-        let recordID: UUID
-        let label: String
-        let icon: NSImage?
-        let badgeText: String
-        let isEnabled: Bool
-        let onActivate: () -> Void
-        let contextMenuProvider: () -> NSMenu
-    }
-
-    private let stack = NSStackView()
-    private(set) var buttons: [ExtensionActionButton] = []
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        stack.orientation = .horizontal
-        stack.alignment = .centerY
-        stack.spacing = 4
-        stack.edgeInsets = NSEdgeInsets(top: 0, left: 2, bottom: 0, right: 2)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
-            stack.topAnchor.constraint(equalTo: topAnchor),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
-            heightAnchor.constraint(equalToConstant: 24),
-        ])
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError() }
-
-    func button(for recordID: UUID) -> ExtensionActionButton? {
-        buttons.first { $0.recordID == recordID }
-    }
-
-    func update(items: [ItemDescriptor]) {
-        var existingByID: [UUID: ExtensionActionButton] = [:]
-        for button in buttons {
-            existingByID[button.recordID] = button
-        }
-        for view in stack.arrangedSubviews {
-            stack.removeArrangedSubview(view)
-            view.removeFromSuperview()
-        }
-
-        var nextButtons: [ExtensionActionButton] = []
-        for item in items {
-            let button = existingByID[item.recordID] ?? ExtensionActionButton(recordID: item.recordID)
-            button.configure(label: item.label, icon: item.icon, badgeText: item.badgeText, isEnabled: item.isEnabled)
-            button.onActivate = item.onActivate
-            button.contextMenuProvider = item.contextMenuProvider
-            stack.addArrangedSubview(button)
-            nextButtons.append(button)
-        }
-        buttons = nextButtons
-        invalidateIntrinsicContentSize()
-    }
-}
-
-// MARK: - BrowserWindowController 扩展导入、右键菜单与工具栏
+// MARK: - BrowserWindowController 扩展导入、右键菜单与工具栏协调
 
 extension BrowserWindowController {
-    struct ExtensionLoadOutcome: Equatable {
-        let succeeded: Bool
-        let message: String
-        let record: SafarierExtensionRecord?
-        let action: ExtensionImportAction?
+    typealias ExtensionLoadOutcome = BrowserSession.ExtensionLoadOutcome
 
-        init(
-            succeeded: Bool,
-            message: String,
-            record: SafarierExtensionRecord?,
-            action: ExtensionImportAction? = nil
-        ) {
-            self.succeeded = succeeded
-            self.message = message
-            self.record = record
-            self.action = action
-        }
-    }
-
-    /// 导入或原地升级扩展、为当前环境启用并热加载，按真实运行状态返回精确结果文案并同步通知管理器。
+    /// 委托会话统一门面异步导入/升级并热加载扩展。
     func importAndLoadExtension(from url: URL) async -> ExtensionLoadOutcome {
-        do {
-            let importResult = try session.workspace.importOrUpgradeExtension(from: url)
-            let record = importResult.record
-            if !record.isEnabled(for: session.profile.id) {
-                try session.workspace.enableExtension(record.id, for: session.profile.id)
-            }
-            session.notifyExtensionsChanged()
-
-            let displayLabel: String
-            switch importResult.action {
-            case .installed:
-                displayLabel = record.name
-            case .upgraded(let previousVersion):
-                let prevText = ExtensionVersion.displayString(previousVersion)
-                let nextText = ExtensionVersion.displayString(record.version)
-                displayLabel = "\(record.name) (\(prevText) → \(nextText))"
-            }
-
-            if let runtime = session.extensionRuntime {
-                await runtime.load(record)
-                if #available(macOS 15.4, *), session.extensionBridge != nil {
-                    // runtime.load 已通过 handleRuntimeStateChange 同步刷新全部窗口工具栏与管理面板。
-                } else {
-                    session.refreshAllExtensionToolbars()
-                }
-                switch runtime.states[record.id] {
-                case .loaded?:
-                    return ExtensionLoadOutcome(
-                        succeeded: true,
-                        message: L10n.text("已加载扩展：%@", displayLabel),
-                        record: record,
-                        action: importResult.action
-                    )
-                case .failed(let reason)?:
-                    return ExtensionLoadOutcome(
-                        succeeded: false,
-                        message: L10n.text("扩展已安装但加载失败：%@（%@）", record.name, reason),
-                        record: record,
-                        action: importResult.action
-                    )
-                case .pending?:
-                    return ExtensionLoadOutcome(
-                        succeeded: true,
-                        message: L10n.text("扩展已安装，正在加载：%@", displayLabel),
-                        record: record,
-                        action: importResult.action
-                    )
-                case nil:
-                    return ExtensionLoadOutcome(
-                        succeeded: false,
-                        message: L10n.text("扩展已安装但未完成加载：%@", record.name),
-                        record: record,
-                        action: importResult.action
-                    )
-                }
-            } else {
-                session.refreshAllExtensionToolbars()
-                return ExtensionLoadOutcome(
-                    succeeded: true,
-                    message: L10n.text("已安装扩展：%@；当前 WebKit 不提供扩展运行时，重启环境后仍会保留。", displayLabel),
-                    record: record,
-                    action: importResult.action
-                )
-            }
-        } catch {
-            return ExtensionLoadOutcome(
-                succeeded: false,
-                message: L10n.text("扩展加载失败：%@", DisplayText.describe(error)),
-                record: nil,
-                action: nil
-            )
-        }
+        await session.importAndLoadExtension(from: url)
     }
 
     @objc func loadExtension(_ sender: Any?) {
@@ -291,7 +50,7 @@ extension BrowserWindowController {
         alert.beginSheetModal(for: window)
     }
 
-    // MARK: - 工具栏扩展按钮
+    // MARK: - 工具栏扩展按钮与拼图收纳菜单
 
     var extensionToolbarItem: NSToolbarItem? {
         window.toolbar?.items.first { $0.itemIdentifier == Item.extensions }
@@ -301,15 +60,98 @@ extension BrowserWindowController {
         extensionsToolbarContainer.buttons
     }
 
+    var extensionPuzzleButton: ExtensionPuzzleButton? {
+        extensionsToolbarContainer.showsPuzzleButton ? extensionsToolbarContainer.puzzleButton : nil
+    }
+
     func extensionToolbarAnchorView(for recordID: UUID) -> NSView? {
         extensionsToolbarContainer.button(for: recordID)
     }
 
     func extensionToolbarFallbackAnchorView() -> NSView? {
-        extensionsToolbarContainer.window != nil && !extensionsToolbarContainer.buttons.isEmpty ? extensionsToolbarContainer : nil
+        if extensionsToolbarContainer.showsPuzzleButton,
+           extensionsToolbarContainer.puzzleButton.window != nil {
+            return extensionsToolbarContainer.puzzleButton
+        }
+        return extensionsToolbarContainer.window != nil && !extensionsToolbarContainer.buttons.isEmpty
+            ? extensionsToolbarContainer
+            : nil
     }
 
-    /// 同步刷新本窗口工具栏中的扩展按钮、图标、徽标与启用态；零扩展时隐藏工具栏项。
+    /// 构造当前环境拼图收纳菜单中的全部扩展条目（供界面弹窗与单元测试共用）。
+    func extensionPuzzleMenuItems() -> [ExtensionPuzzleMenuItem] {
+        guard #available(macOS 15.4, *),
+              let runtime = session.extensionRuntime as? WebExtensionRuntime else {
+            return []
+        }
+        let tab = session.extensionBridge?.tab(for: self)
+        let recordsByID = Dictionary(
+            uniqueKeysWithValues: ((try? session.workspace.extensionRecords()) ?? []).map { ($0.id, $0) }
+        )
+        var result: [ExtensionPuzzleMenuItem] = []
+
+        for snapshot in runtime.snapshots() {
+            let recordID = snapshot.id
+            let context = runtime.context(for: recordID)
+            let record = recordsByID[recordID]
+            let action = context?.action(for: tab) ?? context?.action(for: nil)
+            let icon = action?.icon(for: CGSize(width: 18, height: 18))
+                ?? record.flatMap { Self.loadDiskExtensionIcon(for: $0, in: session.workspace) }
+            let isPinned = session.isExtensionPinnedToToolbar(recordID)
+            let hasFailure: Bool
+            if case .failed = snapshot.state { hasFailure = true } else { hasFailure = false }
+            let hasWarning = hasFailure || !snapshot.runtimeErrors.isEmpty
+            let subtitle: String?
+            if case .failed(let reason) = snapshot.state {
+                subtitle = L10n.text("加载失败：%@", reason)
+            } else if !snapshot.runtimeErrors.isEmpty {
+                subtitle = L10n.text("有 %lld 项运行告警", snapshot.runtimeErrors.count)
+            } else if !snapshot.hasAction {
+                subtitle = L10n.text("后台运行（无工具栏图标）")
+            } else if !isPinned {
+                subtitle = L10n.text("已收纳")
+            } else {
+                subtitle = nil
+            }
+
+            result.append(
+                ExtensionPuzzleMenuItem(
+                    recordID: recordID,
+                    name: snapshot.displayName,
+                    icon: icon,
+                    hasAction: snapshot.hasAction && context != nil,
+                    isPinned: isPinned,
+                    hasOptionsPage: snapshot.hasOptionsPage && context?.optionsPageURL != nil,
+                    isActionEnabled: action?.isEnabled ?? true,
+                    hasWarning: hasWarning,
+                    subtitle: subtitle,
+                    onActivate: context.map { ctx in
+                        { [weak self, weak ctx] in
+                            guard let self, let ctx else { return }
+                            let currentTab = self.session.extensionBridge?.tab(for: self)
+                            ctx.performAction(for: currentTab)
+                        }
+                    },
+                    onTogglePin: { [weak self] in
+                        // `setExtensionPinnedToToolbar` 已触发 `refreshAllExtensionToolbars` -> `refreshExtensionsPuzzlePopoverIfShown`，此处不二次重建 Popover。
+                        self?.session.setExtensionPinnedToToolbar(!isPinned, for: recordID)
+                    },
+                    onOpenOptions: { [weak self] in
+                        self?.session.openExtensionOptionsPage(for: recordID, preferredHost: self)
+                    }
+                )
+            )
+        }
+        return result
+    }
+
+    static func loadDiskExtensionIcon(for record: SafarierExtensionRecord, in workspace: SafarierWorkspace) -> NSImage? {
+        let dir = workspace.extensionResourceDirectory(for: record)
+        guard let iconURL = WebExtensionManifest.resolveBestIconURL(in: dir) else { return nil }
+        return NSImage(contentsOf: iconURL)
+    }
+
+    /// 同步刷新本窗口工具栏中的扩展按钮、图标、徽标、拼图收纳入口与启用态；零扩展时隐藏工具栏项。
     func refreshExtensionToolbar() {
         guard let toolbar = window.toolbar else { return }
         guard #available(macOS 15.4, *),
@@ -319,43 +161,70 @@ extension BrowserWindowController {
             return
         }
 
+        let snapshots = runtime.snapshots()
+        let snapshotsByID = Dictionary(uniqueKeysWithValues: snapshots.map { ($0.id, $0) })
         let loaded = runtime.orderedLoadedContexts
-        guard !loaded.isEmpty else {
+        let hasAnyVisibleExtension = !loaded.isEmpty || snapshots.contains {
+            if case .failed = $0.state { return true }
+            return false
+        }
+        guard hasAnyVisibleExtension else {
             extensionsToolbarContainer.update(items: [])
             removeExtensionsToolbarItemIfPresent(from: toolbar)
+            if let popover = extensionsPuzzlePopover, popover.isShown {
+                popover.performClose(nil)
+            }
             return
         }
 
+        let hasRuntimeWarning = snapshots.contains { snapshot in
+            if case .failed = snapshot.state { return true }
+            return !snapshot.runtimeErrors.isEmpty
+        }
+
         let tab = session.extensionBridge?.tab(for: self)
-        let descriptors: [ExtensionToolbarContainerView.ItemDescriptor] = loaded.map { entry in
-            let context = entry.context
+        let descriptors: [ExtensionToolbarContainerView.ItemDescriptor] = loaded.compactMap { entry in
             let recordID = entry.id
+            // 直接复用本次已取的 `snapshotsByID`，避免循环内重复调用 `runtime.snapshot(for:)` 反复运行错误脱敏正则。
+            guard snapshotsByID[recordID]?.hasAction == true,
+                  session.isExtensionPinnedToToolbar(recordID) else {
+                return nil
+            }
+            let context = entry.context
             let action = context.action(for: tab) ?? context.action(for: nil)
             let icon = action?.icon(for: CGSize(width: 18, height: 18))
             let actionLabel = action?.label.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let displayName = context.webExtension.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let label = !actionLabel.isEmpty ? actionLabel : (!displayName.isEmpty ? displayName : (context.inspectionName ?? L10n.text("扩展")))
-            let badgeText = action?.badgeText ?? ""
-            let isEnabled = action?.isEnabled ?? true
 
             return ExtensionToolbarContainerView.ItemDescriptor(
                 recordID: recordID,
                 label: label,
                 icon: icon,
-                badgeText: badgeText,
-                isEnabled: isEnabled,
+                badgeText: action?.badgeText ?? "",
+                isEnabled: action?.isEnabled ?? true,
                 onActivate: { [weak self, weak context] in
                     guard let self, let context else { return }
                     let currentTab = self.session.extensionBridge?.tab(for: self)
                     context.performAction(for: currentTab)
                 },
                 contextMenuProvider: { [weak self, weak context] in
-                    self?.makeExtensionButtonContextMenu(recordID: recordID, hasOptionsPage: context?.optionsPageURL != nil) ?? NSMenu()
+                    self?.makeExtensionButtonContextMenu(
+                        recordID: recordID,
+                        context: context,
+                        hasOptionsPage: context?.optionsPageURL != nil
+                    ) ?? NSMenu()
                 }
             )
         }
 
-        extensionsToolbarContainer.update(items: descriptors)
+        extensionsToolbarContainer.update(
+            items: descriptors,
+            showPuzzleButton: true,
+            hasWarning: hasRuntimeWarning,
+            loadedCount: loaded.count,
+            onTogglePuzzle: { [weak self] in self?.toggleExtensionsPuzzleMenu() }
+        )
         if !toolbar.items.contains(where: { $0.itemIdentifier == Item.extensions }) {
             // 与原生 Safari 一致：扩展按钮紧贴地址栏左侧（在隐私报告与地址栏之间）。
             let insertIndex = toolbar.items.firstIndex(where: { $0.itemIdentifier == Item.address })
@@ -363,6 +232,48 @@ extension BrowserWindowController {
                 ?? toolbar.items.count
             toolbar.insertItem(withItemIdentifier: Item.extensions, at: insertIndex)
         }
+        refreshExtensionsPuzzlePopoverIfShown()
+    }
+
+    private func makeExtensionsPuzzlePopoverViewController(items: [ExtensionPuzzleMenuItem]) -> ExtensionPuzzlePopoverViewController {
+        ExtensionPuzzlePopoverViewController(
+            items: items,
+            onManageExtensions: { [weak self] in self?.manageExtensions(nil) },
+            onLoadExtension: { [weak self] in self?.loadExtension(nil) },
+            onDismiss: { [weak self] in
+                self?.extensionsPuzzlePopover?.performClose(nil)
+                self?.extensionsPuzzlePopover = nil
+            }
+        )
+    }
+
+    func toggleExtensionsPuzzleMenu() {
+        if let popover = extensionsPuzzlePopover, popover.isShown {
+            popover.performClose(nil)
+            extensionsPuzzlePopover = nil
+            return
+        }
+        let items = extensionPuzzleMenuItems()
+        guard !items.isEmpty else { return }
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = makeExtensionsPuzzlePopoverViewController(items: items)
+        let anchorView: NSView = extensionsToolbarContainer.puzzleButton.window != nil
+            ? extensionsToolbarContainer.puzzleButton
+            : addressBar
+        popover.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .maxY)
+        extensionsPuzzlePopover = popover
+    }
+
+    private func refreshExtensionsPuzzlePopoverIfShown() {
+        guard let popover = extensionsPuzzlePopover, popover.isShown else { return }
+        let items = extensionPuzzleMenuItems()
+        if items.isEmpty {
+            popover.performClose(nil)
+            extensionsPuzzlePopover = nil
+            return
+        }
+        popover.contentViewController = makeExtensionsPuzzlePopoverViewController(items: items)
     }
 
     private func removeExtensionsToolbarItemIfPresent(from toolbar: NSToolbar) {
@@ -371,23 +282,75 @@ extension BrowserWindowController {
         }
     }
 
-    private func makeExtensionButtonContextMenu(recordID: UUID, hasOptionsPage: Bool) -> NSMenu {
+    /// 构造扩展工具栏图标右键菜单：动态拼接扩展 `action.menuItems` 于顶部，再附固定切换、选项页、重载、停用与管理入口。
+    @available(macOS 15.4, *)
+    func makeExtensionButtonContextMenu(
+        recordID: UUID,
+        context: WKWebExtensionContext?,
+        hasOptionsPage: Bool
+    ) -> NSMenu {
         let menu = NSMenu()
+        let tab = session.extensionBridge?.tab(for: self)
+        let actionMenuItems = (context?.action(for: tab) ?? context?.action(for: nil))?.menuItems ?? []
+        if !actionMenuItems.isEmpty {
+            for item in actionMenuItems { menu.addItem(item) }
+            menu.addItem(.separator())
+        }
+
+        let isPinned = session.isExtensionPinnedToToolbar(recordID)
+        let pinItem = NSMenuItem(
+            title: isPinned ? L10n.text("从工具栏取消固定") : L10n.text("固定到工具栏"),
+            action: #selector(toggleExtensionPinnedFromMenu(_:)),
+            keyEquivalent: ""
+        )
+        pinItem.target = self
+        pinItem.representedObject = recordID
+        menu.addItem(pinItem)
+
         if hasOptionsPage {
             let optionsItem = NSMenuItem(title: L10n.text("打开选项页"), action: #selector(openExtensionOptionsFromMenu(_:)), keyEquivalent: "")
             optionsItem.target = self
             optionsItem.representedObject = recordID
             menu.addItem(optionsItem)
         }
+
+        let reloadItem = NSMenuItem(title: L10n.text("重新加载扩展"), action: #selector(reloadExtensionFromMenu(_:)), keyEquivalent: "")
+        reloadItem.target = self
+        reloadItem.representedObject = recordID
+        menu.addItem(reloadItem)
+
         let disableItem = NSMenuItem(title: L10n.text("在当前环境停用"), action: #selector(disableExtensionFromMenu(_:)), keyEquivalent: "")
         disableItem.target = self
         disableItem.representedObject = recordID
         menu.addItem(disableItem)
+
         menu.addItem(.separator())
         let manageItem = NSMenuItem(title: L10n.text("管理扩展…"), action: #selector(manageExtensions(_:)), keyEquivalent: "")
         manageItem.target = self
         menu.addItem(manageItem)
         return menu
+    }
+
+    @objc private func toggleExtensionPinnedFromMenu(_ sender: NSMenuItem) {
+        guard let recordID = sender.representedObject as? UUID else { return }
+        session.setExtensionPinnedToToolbar(!session.isExtensionPinnedToToolbar(recordID), for: recordID)
+    }
+
+    @objc private func reloadExtensionFromMenu(_ sender: NSMenuItem) {
+        guard let recordID = sender.representedObject as? UUID else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let record = try await self.session.reloadExtension(id: recordID)
+                if let record,
+                   let runtime = self.session.extensionRuntime,
+                   case .failed(let reason) = runtime.states[recordID] {
+                    self.presentExtensionMessage(L10n.text("重新加载扩展失败：%@（%@）", record.name, reason))
+                }
+            } catch {
+                self.presentExtensionMessage(L10n.text("重新加载扩展失败：%@", DisplayText.describe(error)))
+            }
+        }
     }
 
     @objc private func openExtensionOptionsFromMenu(_ sender: NSMenuItem) {

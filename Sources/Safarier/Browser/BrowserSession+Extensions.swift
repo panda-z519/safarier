@@ -1,0 +1,478 @@
+import AppKit
+import WebKit
+import SafarierCore
+import SafarierWebKit
+
+/// 浏览器会话扩展生命周期、跨进程双向热同步、固定持久化与统一增删改查门面。
+extension BrowserSession {
+    struct ExtensionLoadOutcome: Equatable {
+        let succeeded: Bool
+        let message: String
+        let record: SafarierExtensionRecord?
+        let action: ExtensionImportAction?
+
+        init(
+            succeeded: Bool,
+            message: String,
+            record: SafarierExtensionRecord?,
+            action: ExtensionImportAction? = nil
+        ) {
+            self.succeeded = succeeded
+            self.message = message
+            self.record = record
+            self.action = action
+        }
+    }
+
+    // MARK: - 扩展上下文交换与标签重排
+
+    /// 为 WebView Swap 创建新实例，同步应用机型模拟与检查器状态。
+    func makeWebViewForSwap(configuration customConfiguration: WKWebViewConfiguration?) -> BrowserWebView {
+        let webView = makeWebView(configuration: customConfiguration, alignPopup: false)
+        if let deviceSimulation { _ = deviceSimulation.apply(to: webView) }
+        return webView
+    }
+
+    /// 按目标索引重排多标签窗口中的标签顺序（供 `browser.tabs.create` / `duplicate` 的 `index` 参数使用）。
+    func reorderTab(_ controller: BrowserWindowController, toIndex rawIndex: Int, inWindowOf host: BrowserWindowController) {
+        guard let tabGroup = host.window.tabGroup ?? controller.window.tabGroup else { return }
+        let existing = tabGroup.windows
+        guard existing.count > 1, let currentIndex = existing.firstIndex(where: { $0 === controller.window }) else { return }
+        let targetIndex = min(max(0, rawIndex), existing.count - 1)
+        guard currentIndex != targetIndex else { return }
+        let previouslySelected = tabGroup.selectedWindow
+        tabGroup.removeWindow(controller.window)
+        tabGroup.insertWindow(controller.window, at: min(max(0, targetIndex), tabGroup.windows.count))
+        if let previouslySelected, tabGroup.windows.contains(where: { $0 === previouslySelected }) {
+            tabGroup.selectedWindow = previouslySelected
+        }
+        syncTabGroupMembers(for: host.window)
+    }
+
+    /// 启动初始化阶段加载当前已启用扩展的版本/修订快照并挂载原生扩展桥接与跨进程同步监听。
+    func bootstrapExtensionSupport() {
+        if let enabledRecords = try? workspace.enabledExtensions(for: profile.id) {
+            for record in enabledRecords {
+                syncedExtensionSnapshots[record.id] = (record.version, record.revision)
+            }
+        }
+        if #available(macOS 15.4, *), let runtime = extensionRuntime as? WebExtensionRuntime {
+            extensionBridgeStorage = BrowserExtensionBridge(session: self, runtime: runtime)
+        }
+        installExtensionsSyncObserver()
+    }
+
+    // MARK: - 跨进程扩展通知监听
+
+    func installExtensionsSyncObserver() {
+        let scope = ExtensionsSyncNotification.workspaceScope(for: workspace.root)
+        extensionsSyncObserver = DistributedNotificationCenter.default().addObserver(
+            forName: ExtensionsSyncNotification.notificationName,
+            object: scope,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.reconcileExtensionsFromWorkspace()
+            }
+        }
+    }
+
+    func removeExtensionsSyncObserver() {
+        if let observer = extensionsSyncObserver {
+            DistributedNotificationCenter.default().removeObserver(observer)
+            extensionsSyncObserver = nil
+        }
+    }
+
+    // MARK: - 冷启动等待扩展就位
+
+    /// 带短超时等待当前环境已启用的扩展就位（超时绝不卡死），随后再打开首批 URL。
+    func startAfterWaitingForExtensions(
+        urls: [URL],
+        background: Bool = false,
+        timeout: TimeInterval = 1.5
+    ) async {
+        await waitForExtensionsBeforeInitialNavigation(timeout: timeout)
+        start(urls: urls, background: background)
+    }
+
+    /// 等待扩展运行时完成首批加载，最多等待 `timeout` 秒后立刻放行。
+    /// 使用单次触发续体与独立超时任务竞速：超时或外层取消时立即返回并取消等待任务，即使自定义运行时未响应取消也绝不阻塞冷启动。
+    func waitForExtensionsBeforeInitialNavigation(timeout: TimeInterval = 1.5) async {
+        guard let runtime = extensionRuntime, !runtime.states.isEmpty else { return }
+        let clampedTimeout = max(0.05, timeout)
+        let timeoutNanoseconds = UInt64(clampedTimeout * 1_000_000_000)
+
+        @MainActor
+        final class WaitRaceState {
+            var continuation: CheckedContinuation<Void, Never>?
+            var finished = false
+            var settleTask: Task<Void, Never>?
+            var timeoutTask: Task<Void, Never>?
+
+            func finish() {
+                guard !finished else { return }
+                finished = true
+                let pending = continuation
+                continuation = nil
+                settleTask?.cancel()
+                timeoutTask?.cancel()
+                settleTask = nil
+                timeoutTask = nil
+                pending?.resume()
+            }
+        }
+
+        let state = WaitRaceState()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if Task.isCancelled || state.finished {
+                    state.finish()
+                    continuation.resume()
+                    return
+                }
+                state.continuation = continuation
+                state.settleTask = Task { @MainActor in
+                    await runtime.waitUntilSettled()
+                    state.finish()
+                }
+                state.timeoutTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                    state.finish()
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                state.finish()
+            }
+        }
+    }
+
+    // MARK: - 扩展页面配置与生命周期桥接
+
+    /// 解析目标 URL 所需的 `WKWebViewConfiguration` 与扩展上下文标识（非扩展 URL 返回 `(nil, nil)` 使用默认网页配置）。
+    func resolvedWebViewConfiguration(for url: URL?) -> (configuration: WKWebViewConfiguration?, extensionContextID: String?) {
+        guard let url,
+              #available(macOS 15.4, *),
+              let runtime = extensionRuntime as? WebExtensionRuntime,
+              let extContext = runtime.controller.extensionContext(for: url) else {
+            return (nil, nil)
+        }
+        return (extContext.webViewConfiguration, extContext.uniqueIdentifier)
+    }
+
+    /// 查询扩展页面 URL 对应的友好扩展名称（供地址栏与标签标题显示）。
+    func extensionDisplayName(for url: URL) -> String? {
+        guard #available(macOS 15.4, *),
+              let runtime = extensionRuntime as? WebExtensionRuntime,
+              let extContext = runtime.controller.extensionContext(for: url) else {
+            return nil
+        }
+        return extContext.safarierDisplayName
+    }
+
+    func notifyExtensionWindowOpened(_ controller: BrowserWindowController) {
+        if #available(macOS 15.4, *) { extensionBridge?.didOpenWindow(controller) }
+    }
+
+    func notifyExtensionTabOpened(_ controller: BrowserWindowController, inWindowOf host: BrowserWindowController, active: Bool) {
+        if #available(macOS 15.4, *) { extensionBridge?.didOpenTab(controller, inWindowOf: host, active: active) }
+    }
+
+    func notifyExtensionControllerFocused(_ controller: BrowserWindowController) {
+        if #available(macOS 15.4, *) { extensionBridge?.didFocusController(controller) }
+    }
+
+    @available(macOS 15.4, *)
+    func notifyExtensionTabProperties(_ properties: WKWebExtension.TabChangedProperties, for controller: BrowserWindowController) {
+        extensionBridge?.didChangeTabProperties(properties, for: controller)
+    }
+
+    func reconcileExtensionWindowsIfNeeded() {
+        if #available(macOS 15.4, *) {
+            extensionBridge?.reconcileWindows(emitMoveEvents: true)
+        }
+    }
+
+    // MARK: - 新标签页覆写与工具栏固定持久化
+
+    /// 是否允许已加载扩展覆写新建空白标签页（默认开启，可在偏好中关闭）。
+    var allowsExtensionNewTabOverride: Bool {
+        get { preferences.object(forKey: Self.allowExtensionNewTabOverrideKey) as? Bool ?? true }
+        set { preferences.set(newValue, forKey: Self.allowExtensionNewTabOverrideKey) }
+    }
+
+    /// 返回当前已加载扩展声明的新标签页覆写 URL（未声明或已禁用覆写时返回 `nil`）。
+    func extensionOverrideNewTabPageURL() -> URL? {
+        guard allowsExtensionNewTabOverride,
+              #available(macOS 15.4, *),
+              let runtime = extensionRuntime as? WebExtensionRuntime else {
+            return nil
+        }
+        for entry in runtime.orderedLoadedContexts {
+            if let overrideURL = entry.context.overrideNewTabPageURL {
+                return overrideURL
+            }
+        }
+        return nil
+    }
+
+    private var unpinnedExtensionsKey: String {
+        Self.unpinnedExtensionsKeyPrefix + profile.id.uuidString
+    }
+
+    var unpinnedExtensionIDs: Set<UUID> {
+        let raw = preferences.stringArray(forKey: unpinnedExtensionsKey) ?? []
+        return Set(raw.compactMap(UUID.init(uuidString:)))
+    }
+
+    func isExtensionPinnedToToolbar(_ recordID: UUID) -> Bool {
+        !unpinnedExtensionIDs.contains(recordID)
+    }
+
+    func setExtensionPinnedToToolbar(_ pinned: Bool, for recordID: UUID) {
+        var current = unpinnedExtensionIDs
+        if pinned {
+            current.remove(recordID)
+        } else {
+            current.insert(recordID)
+        }
+        let sorted = current.map(\.uuidString).sorted()
+        preferences.set(sorted, forKey: unpinnedExtensionsKey)
+        refreshAllExtensionToolbars(includeSheets: false)
+    }
+
+    func refreshAllExtensionToolbars(includeSheets: Bool = true) {
+        for controller in openControllers {
+            controller.refreshExtensionToolbar()
+            if includeSheets {
+                controller.extensionsSheet?.reloadFromExternalChange()
+            }
+        }
+    }
+
+    func notifyExtensionsChanged() {
+        onExtensionsDidChange(ExtensionsSyncNotification.workspaceScope(for: workspace.root))
+    }
+
+    @discardableResult
+    func openExtensionOptionsPage(for recordID: UUID, preferredHost: BrowserWindowController? = nil) -> BrowserWindowController? {
+        if #available(macOS 15.4, *) {
+            return extensionBridge?.openOptionsPage(for: recordID, preferredHost: preferredHost)
+        }
+        return nil
+    }
+
+    // MARK: - 扩展启停 / 重载 / 卸载 / 导入统一门面
+
+    /// 记录指定扩展已同步的磁盘版本与修订信息，供跨进程双向热同步增量比对。
+    func markExtensionSynced(_ record: SafarierExtensionRecord) {
+        syncedExtensionSnapshots[record.id] = (record.version, record.revision)
+    }
+
+    /// 后台异步解压并导入/原地升级扩展、为当前环境启用并热加载，绝不冻结主线程。
+    func importAndLoadExtension(from url: URL) async -> ExtensionLoadOutcome {
+        let workspace = self.workspace
+        let profileID = self.profile.id
+        do {
+            let importResult: ExtensionImportResult = try await Task.detached(priority: .userInitiated) {
+                let result = try workspace.importOrUpgradeExtension(from: url)
+                if !result.record.isEnabled(for: profileID) {
+                    try workspace.enableExtension(result.record.id, for: profileID)
+                }
+                return result
+            }.value
+            let record = importResult.record
+            markExtensionSynced(record)
+            if #available(macOS 15.4, *) {
+                extensionBridge?.invalidateNativeMessagingCaches()
+            }
+
+            let displayLabel: String
+            switch importResult.action {
+            case .installed:
+                displayLabel = record.name
+            case .upgraded(let previousVersion):
+                let prevText = ExtensionVersion.displayString(previousVersion)
+                let nextText = ExtensionVersion.displayString(record.version)
+                displayLabel = "\(record.name) (\(prevText) → \(nextText))"
+            }
+
+            if let runtime = extensionRuntime {
+                await runtime.load(record)
+                if #available(macOS 15.4, *), extensionBridge != nil {
+                    // runtime.load 已通过 handleRuntimeStateChange 同步刷新全部窗口工具栏与管理面板。
+                } else {
+                    refreshAllExtensionToolbars()
+                }
+                switch runtime.states[record.id] {
+                case .loaded?:
+                    return ExtensionLoadOutcome(
+                        succeeded: true,
+                        message: L10n.text("已加载扩展：%@", displayLabel),
+                        record: record,
+                        action: importResult.action
+                    )
+                case .failed(let reason)?:
+                    return ExtensionLoadOutcome(
+                        succeeded: false,
+                        message: L10n.text("扩展已安装但加载失败：%@（%@）", record.name, reason),
+                        record: record,
+                        action: importResult.action
+                    )
+                case .pending?:
+                    return ExtensionLoadOutcome(
+                        succeeded: true,
+                        message: L10n.text("扩展已安装，正在加载：%@", displayLabel),
+                        record: record,
+                        action: importResult.action
+                    )
+                case nil:
+                    return ExtensionLoadOutcome(
+                        succeeded: false,
+                        message: L10n.text("扩展已安装但未完成加载：%@", record.name),
+                        record: record,
+                        action: importResult.action
+                    )
+                }
+            } else {
+                refreshAllExtensionToolbars()
+                return ExtensionLoadOutcome(
+                    succeeded: true,
+                    message: L10n.text("已安装扩展：%@；当前 WebKit 不提供扩展运行时，重启环境后仍会保留。", displayLabel),
+                    record: record,
+                    action: importResult.action
+                )
+            }
+        } catch {
+            return ExtensionLoadOutcome(
+                succeeded: false,
+                message: L10n.text("扩展加载失败：%@", DisplayText.describe(error)),
+                record: nil,
+                action: nil
+            )
+        }
+    }
+
+    /// 在当前环境启用并立即热加载指定扩展（`SafarierWorkspace.enableExtension` 已发送跨进程同步通知，此处不重复双发）。
+    @discardableResult
+    func enableAndLoadExtension(id: UUID) async throws -> SafarierExtensionRecord? {
+        try workspace.enableExtension(id, for: profile.id)
+        let record = try workspace.extensionRecords().first(where: { $0.id == id })
+        if let record, let runtime = extensionRuntime {
+            syncedExtensionSnapshots[record.id] = (record.version, record.revision)
+            await runtime.load(record)
+        } else {
+            refreshAllExtensionToolbars()
+        }
+        return record
+    }
+
+    /// 在当前环境停用并立即热卸载指定扩展（`SafarierWorkspace.disableExtension` 已发送跨进程同步通知，此处不重复双发）。
+    func disableAndUnloadExtension(id: UUID) throws {
+        try workspace.disableExtension(id, for: profile.id)
+        syncedExtensionSnapshots.removeValue(forKey: id)
+        let hadTrackedRuntime = extensionRuntime?.states[id] != nil
+        extensionRuntime?.unload(id)
+        if extensionRuntime == nil || !hadTrackedRuntime {
+            refreshAllExtensionToolbars()
+        }
+    }
+
+    /// 显式重载当前环境中的单条扩展（仅重载运行时上下文，不修改磁盘启用开关）。
+    @discardableResult
+    func reloadExtension(id: UUID) async throws -> SafarierExtensionRecord? {
+        guard let record = try workspace.extensionRecords().first(where: { $0.id == id }) else {
+            throw WorkspaceError.extensionNotFound(id)
+        }
+        guard record.isEnabled(for: profile.id) else { return record }
+        markExtensionSynced(record)
+        if let runtime = extensionRuntime {
+            await runtime.reload(record)
+        }
+        refreshAllExtensionToolbars()
+        return record
+    }
+
+    /// 从本地工作区彻底卸载扩展，并同步清理会话快照、卸载运行时上下文及清除扩展本地数据。
+    /// 写盘失败时抛错且保持内存运行时与快照完整，避免状态脱节。
+    func uninstallExtension(id: UUID) async throws {
+        _ = try workspace.removeExtension(id: id)
+        syncedExtensionSnapshots.removeValue(forKey: id)
+        if #available(macOS 15.4, *) {
+            extensionBridge?.invalidateNativeMessagingCaches()
+        }
+        extensionRuntime?.unload(id)
+        await extensionRuntime?.removeExtensionData(for: id)
+    }
+
+    // MARK: - 双向热同步
+
+    /// 监听到跨进程 `ExtensionsSyncNotification` 后的增量双向热同步：
+    /// 新增或版本/revision 变化的扩展自动加载/重载；启动期仍处于 `.pending` 且版本/修订未变的扩展不被打断重跑；
+    /// 被禁用或卸载的扩展自动卸载（彻底卸载时联动清理扩展数据），并刷新工具栏与已打开面板。
+    func reconcileExtensionsFromWorkspace() async {
+        if isReconcilingExtensions {
+            needsAnotherExtensionReconcile = true
+            return
+        }
+        isReconcilingExtensions = true
+        defer {
+            isReconcilingExtensions = false
+            if needsAnotherExtensionReconcile {
+                needsAnotherExtensionReconcile = false
+                Task { @MainActor [weak self] in
+                    await self?.reconcileExtensionsFromWorkspace()
+                }
+            }
+        }
+
+        let allRecords: [SafarierExtensionRecord]
+        do {
+            allRecords = try workspace.extensionRecords()
+        } catch {
+            return
+        }
+        if #available(macOS 15.4, *) {
+            extensionBridge?.invalidateNativeMessagingCaches()
+        }
+        let allIDs = Set(allRecords.map(\.id))
+        let enabledRecords = allRecords.filter { $0.isEnabled(for: profile.id) }
+        let enabledIDs = Set(enabledRecords.map(\.id))
+
+        if let runtime = extensionRuntime {
+            // 1. 卸载被禁用或已彻底卸载的扩展；若已从扩展库彻底移除则联动清理扩展本地数据。
+            let trackedIDs = Set(runtime.loadedRecordIDs()).union(runtime.states.keys)
+            for id in trackedIDs where !enabledIDs.contains(id) {
+                runtime.unload(id)
+                syncedExtensionSnapshots.removeValue(forKey: id)
+                if !allIDs.contains(id) {
+                    await runtime.removeExtensionData(for: id)
+                }
+            }
+
+            // 2. 单次构建已加载集合；加载新增启用或版本/修订变化的扩展，不打断未变化的 `.pending` 启动加载。
+            let loadedSet = Set(runtime.loadedRecordIDs())
+            for record in enabledRecords {
+                let isLoaded = loadedSet.contains(record.id)
+                let previous = syncedExtensionSnapshots[record.id]
+                let changedVersionOrRevision = previous == nil
+                    || previous?.version != record.version
+                    || previous?.revision != record.revision
+                if runtime.states[record.id] == .pending && !changedVersionOrRevision {
+                    continue
+                }
+                if !isLoaded || changedVersionOrRevision {
+                    syncedExtensionSnapshots[record.id] = (record.version, record.revision)
+                    await runtime.load(record)
+                }
+            }
+        } else {
+            syncedExtensionSnapshots = Dictionary(
+                uniqueKeysWithValues: enabledRecords.map { ($0.id, ($0.version, $0.revision)) }
+            )
+        }
+
+        refreshAllExtensionToolbars(includeSheets: true)
+    }
+}

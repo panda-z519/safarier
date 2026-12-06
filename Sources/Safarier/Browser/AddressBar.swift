@@ -15,6 +15,7 @@ final class AddressBar: NSView, NSTextFieldDelegate {
         static let search = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: L10n.text("搜索"))
         static let secure = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: L10n.text("安全连接"))
         static let insecure = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: L10n.text("不安全"))
+        static let extensionPage = NSImage(systemSymbolName: "puzzlepiece.extension", accessibilityDescription: L10n.text("扩展页面"))
         static let stop = NSImage(systemSymbolName: "xmark", accessibilityDescription: L10n.text("停止载入此页面"))
         static let reload = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: L10n.text("重新载入此页面"))
     }
@@ -23,6 +24,7 @@ final class AddressBar: NSView, NSTextFieldDelegate {
         var url: URL?
         var isLoading: Bool
         var secure: Bool
+        var displayName: String?
     }
 
     private let field = AddressTextField()
@@ -125,9 +127,10 @@ final class AddressBar: NSView, NSTextFieldDelegate {
 
     // MARK: - 状态
 
-    func update(url: URL?, isLoading: Bool, progress value: Double, secure: Bool) {
+    func update(url: URL?, isLoading: Bool, progress value: Double, secure: Bool, displayName: String? = nil) {
         updateProgress(value, isLoading: isLoading)
-        let next = RenderedState(url: url, isLoading: isLoading, secure: secure)
+        let normalizedDisplayName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let next = RenderedState(url: url, isLoading: isLoading, secure: secure, displayName: normalizedDisplayName)
         guard next != renderedState else { return }
         let previous = renderedState
         renderedState = next
@@ -138,7 +141,7 @@ final class AddressBar: NSView, NSTextFieldDelegate {
             let hidden = icon == nil
             if securityIcon.isHidden != hidden { securityIcon.isHidden = hidden }
         }
-        if (previous == nil || previous?.url != url), !field.isEditing {
+        if (previous == nil || previous?.url != url || previous?.displayName != normalizedDisplayName), !field.isEditing {
             refresh()
         }
         if previous == nil || previous?.isLoading != isLoading {
@@ -163,15 +166,20 @@ final class AddressBar: NSView, NSTextFieldDelegate {
         switch scheme {
         case "https" where secure: return Icons.secure
         case "http", "https": return Icons.insecure
+        case "webkit-extension": return Icons.extensionPage
         default: return nil
         }
     }
 
-    /// 不编辑时只显示域名（去掉 www.），和 Safari 默认设置一样。
+    /// 不编辑时只显示域名（去掉 www.），扩展页面友好显示扩展名称而非内部 UUID。
     private func refresh() {
         if field.alignment != .center { field.alignment = .center }
         let nextText: String
-        if let url, let host = url.host {
+        if let displayName = renderedState?.displayName, !displayName.isEmpty {
+            nextText = displayName
+        } else if url?.scheme?.lowercased() == "webkit-extension" {
+            nextText = L10n.text("扩展页面")
+        } else if let url, let host = url.host {
             nextText = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
         } else {
             nextText = url?.absoluteString ?? ""

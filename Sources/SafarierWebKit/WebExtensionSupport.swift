@@ -20,6 +20,7 @@ public struct WebExtensionSnapshot: Equatable, Identifiable, Sendable {
     public let state: WebExtensionLoadState
     public let hasOptionsPage: Bool
     public let hasAction: Bool
+    public let runtimeErrors: [String]
 
     public init(
         id: UUID,
@@ -29,7 +30,8 @@ public struct WebExtensionSnapshot: Equatable, Identifiable, Sendable {
         manifestVersion: Double,
         state: WebExtensionLoadState,
         hasOptionsPage: Bool,
-        hasAction: Bool
+        hasAction: Bool,
+        runtimeErrors: [String] = []
     ) {
         self.id = id
         self.name = name
@@ -39,6 +41,7 @@ public struct WebExtensionSnapshot: Equatable, Identifiable, Sendable {
         self.state = state
         self.hasOptionsPage = hasOptionsPage
         self.hasAction = hasAction
+        self.runtimeErrors = runtimeErrors
     }
 }
 
@@ -48,7 +51,10 @@ public protocol WebExtensionRuntimeProtocol: AnyObject {
     var onStateChange: (@MainActor () -> Void)? { get set }
     func waitUntilSettled() async
     func load(_ record: SafarierExtensionRecord) async
+    func reload(_ record: SafarierExtensionRecord) async
     func unload(_ recordID: UUID)
+    func removeExtensionData(for recordID: UUID) async
+    func runtimeErrors(for recordID: UUID) -> [String]
     func setInspectable(_ inspectable: Bool)
     func loadedRecordIDs() -> [UUID]
     func snapshots() -> [WebExtensionSnapshot]
@@ -57,6 +63,55 @@ public protocol WebExtensionRuntimeProtocol: AnyObject {
 @MainActor
 @available(macOS 15.4, *)
 public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
+    /// 跨隔离边界安全管理 `WKWebExtensionContext.errorsDidUpdateNotification` 观察者令牌，
+    /// 确保在卸载与 `deinit` 时可靠移除观察者，不产生内存泄漏或主隔离告警。
+    private final class ContextErrorObserverRegistry: @unchecked Sendable {
+        private let lock = NSLock()
+        private var tokens: [UUID: NSObjectProtocol] = [:]
+
+        func setObserver(_ token: NSObjectProtocol, for recordID: UUID) {
+            let previous: NSObjectProtocol?
+            lock.lock()
+            previous = tokens.updateValue(token, forKey: recordID)
+            lock.unlock()
+            if let previous {
+                NotificationCenter.default.removeObserver(previous)
+            }
+        }
+
+        func removeObserver(for recordID: UUID) {
+            let removed: NSObjectProtocol?
+            lock.lock()
+            removed = tokens.removeValue(forKey: recordID)
+            lock.unlock()
+            if let removed {
+                NotificationCenter.default.removeObserver(removed)
+            }
+        }
+
+        func removeAll() {
+            let all: [NSObjectProtocol]
+            lock.lock()
+            all = Array(tokens.values)
+            tokens.removeAll()
+            lock.unlock()
+            for token in all {
+                NotificationCenter.default.removeObserver(token)
+            }
+        }
+
+        deinit {
+            removeAll()
+        }
+    }
+
+    /// 宿主与 Apple WKWebExtension 明确未实现的 Chrome 独有 API 名称集合（直接复用 Core 单一权威真源）。
+    public static let defaultUnsupportedChromeAPIs: Set<String> = WebExtensionUnsupportedAPI.runtimeAPINames
+
+    /// 传入 `WKWebExtensionContext.unsupportedAPIs` 的完整禁用声明（直接复用 Core 单一权威真源，
+    /// 包含短名以及 `browser.*` / `chrome.*` 命名空间路径），让扩展可通过标准特性探测优雅降级。
+    public static let defaultUnsupportedAPIs: Set<String> = WebExtensionUnsupportedAPI.runtimeUnsupportedAPIIdentifiers
+
     public let controller: WKWebExtensionController
     public private(set) var states: [UUID: WebExtensionLoadState] = [:]
     public var onStateChange: (@MainActor () -> Void)?
@@ -68,12 +123,17 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
     private var contexts: [UUID: WKWebExtensionContext] = [:]
     private var recordsByID: [UUID: SafarierExtensionRecord] = [:]
     private var orderedRecordIDs: [UUID] = []
+    /// 每条扩展异步启动后台脚本时捕获到的脱敏诊断错误（独立于 `.loaded` 主状态）。
+    private var backgroundLoadErrors: [UUID: [String]] = [:]
+    private let errorObservers = ContextErrorObserverRegistry()
     /// 每条扩展的加载代数令牌，用于防止并发 `load`/`unload` 交错导致重复加载或脏状态回写。
     private var loadGenerations: [UUID: UInt64] = [:]
     private var loadTask: Task<Void, Never>?
     private var isStartTaskRunning = false
     private var activeLoadCount = 0
-    private var settledContinuations: [CheckedContinuation<Void, Never>] = []
+    private var settledContinuations: [UUID: CheckedContinuation<Void, Never>] = [:]
+    /// 单测注入的卸载钩子；为 `nil` 时直接调用 `controller.unload(context)`。
+    var unloadContextHook: ((WKWebExtensionContext) throws -> Void)?
 
     /// 预编译本地敏感路径脱敏正则，避免每次描述错误时重复编译。
     private static let localPathRedactionRegexes: [NSRegularExpression] = [
@@ -99,6 +159,10 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
             }
             states[record.id] = .pending
         }
+    }
+
+    deinit {
+        errorObservers.removeAll()
     }
 
     public func start() {
@@ -152,14 +216,26 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
 
     public func waitUntilSettled() async {
         while true {
-            if isStartTaskRunning, let task = loadTask {
-                await task.value
+            if Task.isCancelled {
+                return
             }
             if !isStartTaskRunning && activeLoadCount == 0 {
                 return
             }
-            await withCheckedContinuation { continuation in
-                settledContinuations.append(continuation)
+            let waiterID = UUID()
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    // 挂起前再次检查任务取消与空闲状态，避免进入挂起窗口时错过恢复或取消信号。
+                    if Task.isCancelled || (!isStartTaskRunning && activeLoadCount == 0) {
+                        continuation.resume()
+                        return
+                    }
+                    settledContinuations[waiterID] = continuation
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.cancelSettledWaiter(id: waiterID)
+                }
             }
         }
     }
@@ -176,6 +252,8 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
         if !orderedRecordIDs.contains(record.id) {
             orderedRecordIDs.append(record.id)
         }
+        errorObservers.removeObserver(for: record.id)
+        backgroundLoadErrors.removeValue(forKey: record.id)
         if let existing = contexts.removeValue(forKey: record.id) {
             try? controller.unload(existing)
         }
@@ -183,7 +261,7 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
         notifyStateChange()
 
         do {
-            let baseURL = workspace.extensionsDirectory.appendingPathComponent(record.id.uuidString, isDirectory: true)
+            let baseURL = resolveResourceBaseURL(for: record)
             let extensionObject = try await WKWebExtension(resourceBaseURL: baseURL)
             // 异步解析返回后校验代数，若期间发生新的 load 或 unload 则放弃本次过时结果。
             guard loadGenerations[record.id] == generation else { return }
@@ -195,6 +273,7 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
             }
             context.isInspectable = isInspectable
             context.inspectionName = record.name
+            context.unsupportedAPIs = Self.defaultUnsupportedAPIs
             Self.grantRequiredPermissions(on: context, for: extensionObject)
 
             if let existing = contexts.removeValue(forKey: record.id) {
@@ -202,8 +281,21 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
             }
             try controller.load(context)
             contexts[record.id] = context
+            observeContextErrors(for: context, recordID: record.id, generation: generation)
             states[record.id] = .loaded
             notifyStateChange()
+
+            if extensionObject.hasBackgroundContent {
+                let recordID = record.id
+                Task { @MainActor [weak self] in
+                    do {
+                        try await context.loadBackgroundContent()
+                    } catch {
+                        guard let self, self.loadGenerations[recordID] == generation else { return }
+                        self.recordBackgroundLoadError(error, for: recordID)
+                    }
+                }
+            }
         } catch {
             guard loadGenerations[record.id] == generation else { return }
             states[record.id] = .failed(Self.describe(error))
@@ -211,11 +303,18 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
         }
     }
 
+    /// 显式重载指定扩展记录，卸载旧上下文并按最新磁盘目录重新装载。
+    public func reload(_ record: SafarierExtensionRecord) async {
+        await load(record)
+    }
+
     /// 按扩展记录标识卸载扩展上下文，并令进行中的异步加载失效。
-    /// 仅在 WebKit 控制器卸载成功后才移出 `recordsByID` 与 `orderedRecordIDs`；失败时保留记录可见以便上层展示错误。
+    /// 仅在 WebKit 控制器卸载成功或确认上下文已脱离控制器后才摘除错误观察者与记录；失败且上下文仍驻留时保留观察者与记录可见。
     public func unload(_ recordID: UUID) {
-        _ = nextGeneration(for: recordID)
         guard let context = contexts[recordID] else {
+            _ = nextGeneration(for: recordID)
+            errorObservers.removeObserver(for: recordID)
+            backgroundLoadErrors.removeValue(forKey: recordID)
             let hadTrackedState = states.removeValue(forKey: recordID) != nil
             let hadRecord = recordsByID.removeValue(forKey: recordID) != nil
             orderedRecordIDs.removeAll { $0 == recordID }
@@ -225,7 +324,14 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
             return
         }
         do {
-            try controller.unload(context)
+            if let unloadContextHook {
+                try unloadContextHook(context)
+            } else {
+                try controller.unload(context)
+            }
+            _ = nextGeneration(for: recordID)
+            errorObservers.removeObserver(for: recordID)
+            backgroundLoadErrors.removeValue(forKey: recordID)
             contexts.removeValue(forKey: recordID)
             states.removeValue(forKey: recordID)
             recordsByID.removeValue(forKey: recordID)
@@ -233,6 +339,9 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
             notifyStateChange()
         } catch {
             if !controller.extensionContexts.contains(context) {
+                _ = nextGeneration(for: recordID)
+                errorObservers.removeObserver(for: recordID)
+                backgroundLoadErrors.removeValue(forKey: recordID)
                 contexts.removeValue(forKey: recordID)
             }
             states[recordID] = .failed(Self.describe(error))
@@ -243,6 +352,47 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
     /// 兼容按记录对象卸载的便捷重载。
     public func unload(_ record: SafarierExtensionRecord) {
         unload(record.id)
+    }
+
+    /// 清理指定扩展在当前扩展控制器中留存的本地存储数据。
+    public func removeExtensionData(for recordID: UUID) async {
+        let dataTypes = WKWebExtensionController.allExtensionDataTypes
+        if let context = contexts[recordID] {
+            if let dataRecord = await controller.dataRecord(ofTypes: dataTypes, for: context) {
+                await controller.removeData(ofTypes: dataTypes, from: [dataRecord])
+            }
+            return
+        }
+        let targetIdentifier = recordID.uuidString
+        let dataRecords = await controller.dataRecords(ofTypes: dataTypes)
+        let matchingRecords = dataRecords.filter { $0.uniqueIdentifier == targetIdentifier }
+        guard !matchingRecords.isEmpty else { return }
+        await controller.removeData(ofTypes: dataTypes, from: matchingRecords)
+    }
+
+    /// 收集并脱敏指定扩展的解析期、运行期与后台脚本启动诊断错误（按出现顺序去重）。
+    public func runtimeErrors(for recordID: UUID) -> [String] {
+        var collected: [String] = []
+        var seen = Set<String>()
+        func appendUnique(_ message: String) {
+            guard !message.isEmpty, seen.insert(message).inserted else { return }
+            collected.append(message)
+        }
+
+        if let context = contexts[recordID] {
+            for error in context.webExtension.errors {
+                appendUnique(Self.describe(error))
+            }
+            for error in context.errors {
+                appendUnique(Self.describe(error))
+            }
+        }
+        if let backgroundErrors = backgroundLoadErrors[recordID] {
+            for message in backgroundErrors {
+                appendUnique(message)
+            }
+        }
+        return collected
     }
 
     /// 同步切换所有已加载及后续加载扩展上下文的 Web 检查器调试状态。
@@ -283,6 +433,7 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
         let displayName = webExtension?.displayName.flatMap { $0.isEmpty ? nil : $0 } ?? record.name
         let hasOptionsPage = (webExtension?.hasOptionsPage ?? false) || (context?.optionsPageURL != nil)
         let hasAction = Self.detectHasAction(context: context)
+        let errors = runtimeErrors(for: recordID)
         return WebExtensionSnapshot(
             id: record.id,
             name: record.name,
@@ -291,12 +442,55 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
             manifestVersion: record.manifestVersion,
             state: state,
             hasOptionsPage: hasOptionsPage,
-            hasAction: hasAction
+            hasAction: hasAction,
+            runtimeErrors: errors
         )
     }
 
     public func snapshots() -> [WebExtensionSnapshot] {
         orderedRecordIDs.compactMap { snapshot(for: $0) }
+    }
+
+    /// 解析扩展资源根目录：统一委派 `SafarierWorkspace.extensionResourceDirectory(for:)`（已承接精确 revision 与旧目录安全兜底）。
+    func resolveResourceBaseURL(for record: SafarierExtensionRecord) -> URL {
+        workspace.extensionResourceDirectory(for: record)
+    }
+
+    private func observeContextErrors(
+        for context: WKWebExtensionContext,
+        recordID: UUID,
+        generation: UInt64
+    ) {
+        let token = NotificationCenter.default.addObserver(
+            forName: WKWebExtensionContext.errorsDidUpdateNotification,
+            object: context,
+            queue: nil
+        ) { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    guard let self, self.loadGenerations[recordID] == generation else { return }
+                    self.notifyStateChange()
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    guard let self, self.loadGenerations[recordID] == generation else { return }
+                    self.notifyStateChange()
+                }
+            }
+        }
+        errorObservers.setObserver(token, for: recordID)
+    }
+
+    /// 记录后台脚本异步启动失败错误（脱敏去重），仅作为运行期诊断告警通知上层，不覆盖 `.loaded` 主状态。
+    func recordBackgroundLoadError(_ error: Error, for recordID: UUID) {
+        let summary = Self.describe(error)
+        guard !summary.isEmpty else { return }
+        var existing = backgroundLoadErrors[recordID] ?? []
+        if !existing.contains(summary) {
+            existing.append(summary)
+            backgroundLoadErrors[recordID] = existing
+        }
+        notifyStateChange()
     }
 
     private func nextGeneration(for recordID: UUID) -> UInt64 {
@@ -311,11 +505,49 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
 
     private func resumeSettledWaitersIfIdle() {
         guard !isStartTaskRunning, activeLoadCount == 0, !settledContinuations.isEmpty else { return }
-        let waiters = settledContinuations
+        let waiters = Array(settledContinuations.values)
         settledContinuations.removeAll()
         for waiter in waiters {
             waiter.resume()
         }
+    }
+
+    private func cancelSettledWaiter(id: UUID) {
+        settledContinuations.removeValue(forKey: id)?.resume()
+    }
+
+    /// 解析 `manifest.json` 中 `content_scripts[].matches` 声明的必需注入匹配模式，
+    /// 防止同时出现在 `optional_host_permissions` 中的内容脚本匹配规则被误判为纯可选权限。
+    private static func contentScriptMatchPatterns(
+        from manifest: [String: Any]
+    ) -> Set<WKWebExtension.MatchPattern> {
+        guard let contentScripts = manifest["content_scripts"] as? [[String: Any]] else {
+            return []
+        }
+        var patterns = Set<WKWebExtension.MatchPattern>()
+        for entry in contentScripts {
+            guard let matches = entry["matches"] as? [String] else { continue }
+            for rawPattern in matches {
+                if let pattern = try? WKWebExtension.MatchPattern(string: rawPattern) {
+                    patterns.insert(pattern)
+                }
+            }
+        }
+        return patterns
+    }
+
+    /// 计算扩展在加载时应默认显式授予的必需匹配规则集合：
+    /// 完整保留 `requestedPermissionMatchPatterns` 与 `content_scripts[].matches`，仅排除纯可选且非必需的规则。
+    static func requiredMatchPatterns(
+        for extensionObject: WKWebExtension
+    ) -> Set<WKWebExtension.MatchPattern> {
+        let contentScriptPatterns = contentScriptMatchPatterns(from: extensionObject.manifest)
+        let protectedRequiredPatterns = extensionObject.requestedPermissionMatchPatterns
+            .union(contentScriptPatterns)
+        let optionalOnlyPatterns = extensionObject.optionalPermissionMatchPatterns
+            .subtracting(protectedRequiredPatterns)
+        return protectedRequiredPatterns
+            .union(extensionObject.allRequestedMatchPatterns.subtracting(optionalOnlyPatterns))
     }
 
     /// 显式授予扩展声明的必需权限与非可选匹配规则，使内容脚本和宿主权限在加载后立即可用。
@@ -326,12 +558,7 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
         for permission in extensionObject.requestedPermissions {
             context.setPermissionStatus(.grantedExplicitly, for: permission)
         }
-        let optionalOnlyPatterns = extensionObject.optionalPermissionMatchPatterns
-            .subtracting(extensionObject.requestedPermissionMatchPatterns)
-        let requiredMatchPatterns = extensionObject.requestedPermissionMatchPatterns
-            .union(extensionObject.allRequestedMatchPatterns)
-            .subtracting(optionalOnlyPatterns)
-        for pattern in requiredMatchPatterns {
+        for pattern in requiredMatchPatterns(for: extensionObject) {
             context.setPermissionStatus(.grantedExplicitly, for: pattern)
         }
     }
@@ -404,11 +631,22 @@ public enum WebExtensionSupport {
         }
 
         // 构造独立的扩展基础配置（不挂载 webExtensionController，避免循环引用），
-        // 确保后台脚本、弹窗与选项页严格复用当前环境的隔离存储、代理链路、UA 与公开偏好设置。
+        // 确保后台脚本、弹窗与选项页严格复用当前环境的隔离存储、进程池、代理链路、UA 与公开偏好设置。
         let extensionWebViewConfiguration = WKWebViewConfiguration()
         extensionWebViewConfiguration.websiteDataStore = effectiveStore
+        if case .success(let pool?) = SPIRuntimeBridge.getObject(
+            SPIPrivacyAdapter.Symbols.webKit.processPoolGetter,
+            on: configuration
+        ) {
+            _ = SPIRuntimeBridge.setObject(
+                pool,
+                SPIPrivacyAdapter.Symbols.webKit.processPoolSetter,
+                on: extensionWebViewConfiguration
+            )
+        }
         extensionWebViewConfiguration.applicationNameForUserAgent = configuration.applicationNameForUserAgent
         extensionWebViewConfiguration.preferences.isElementFullscreenEnabled = configuration.preferences.isElementFullscreenEnabled
+        extensionWebViewConfiguration.preferences.javaScriptCanOpenWindowsAutomatically = true
         extensionWebViewConfiguration.mediaTypesRequiringUserActionForPlayback = configuration.mediaTypesRequiringUserActionForPlayback
         extensionWebViewConfiguration.upgradeKnownHostsToHTTPS = configuration.upgradeKnownHostsToHTTPS
 

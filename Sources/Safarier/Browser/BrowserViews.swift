@@ -1158,6 +1158,8 @@ final class BrowserWebView: WKWebView {
     var openNextInBackgroundTab = false
     /// 「用 Google 搜索」：在本环境的新标签页里打开这个网址。由标签控制器设置。
     var onSearchWeb: ((URL) -> Void)?
+    /// 已加载扩展为当前标签提供的网页右键菜单项。由标签控制器注入。
+    var extensionContextMenuItemsProvider: (() -> [NSMenuItem])?
     /// 每次右键「在新窗口 / 后台标签页中打开」加一；两秒后的复位只对同一次生效。
     private var openModeGeneration = 0
 
@@ -1165,6 +1167,26 @@ final class BrowserWebView: WKWebView {
         super.willOpenMenu(menu, with: event)
         // 右键菜单的其它项由 WebKit 按进程语言（环境的语言设置）本地化，新加的项也跟着走，免得一半中文一半英文。
         BrowserContextMenu.customize(menu, target: self)
+        appendExtensionContextMenuItems(to: menu)
+    }
+
+    /// 在保留 `BrowserContextMenu.customize` 空白处判断与「检查元素」末尾位置的前提下，注入扩展右键菜单项。
+    func appendExtensionContextMenuItems(to menu: NSMenu) {
+        guard let extensionItems = extensionContextMenuItemsProvider?(), !extensionItems.isEmpty else { return }
+        var insertIndex = menu.items.firstIndex {
+            $0.identifier?.rawValue == BrowserContextMenu.ID.inspectElement
+        } ?? menu.items.count
+        if insertIndex > 0, !menu.items[insertIndex - 1].isSeparatorItem {
+            menu.insertItem(.separator(), at: insertIndex)
+            insertIndex += 1
+        }
+        for item in extensionItems {
+            menu.insertItem(item, at: insertIndex)
+            insertIndex += 1
+        }
+        if insertIndex < menu.items.count, !menu.items[insertIndex].isSeparatorItem {
+            menu.insertItem(.separator(), at: insertIndex)
+        }
     }
 
     @objc func openInNewWindow(_ sender: NSMenuItem) {

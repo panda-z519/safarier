@@ -72,23 +72,17 @@ struct SafarierAppView: View {
                 .help("同步 Skill 并查看 AI Agent 接入指南")
             }
             ToolbarItem(placement: .primaryAction) {
-                Button { AboutAndUpdateController.checkForUpdates() } label: {
-                    Label("检查更新…", systemImage: "arrow.triangle.2.circlepath")
-                }
-                .help("检查是否有新版本")
-            }
-            ToolbarItem(placement: .primaryAction) {
                 Menu {
-                    Button("关于 Safarier") { AboutAndUpdateController.showAbout() }
                     Button("检查更新…") { AboutAndUpdateController.checkForUpdates() }
+                    Button("关于 Safarier") { AboutAndUpdateController.showAbout() }
                     Divider()
                     Button("Safarier GitHub 主页") { AboutAndUpdateController.openGitHub() }
                     Button("查看最新版本 (GitHub Releases)") { AboutAndUpdateController.openReleases() }
                 } label: {
-                    Label("关于 / GitHub", systemImage: "info.circle")
+                    Label("更多", systemImage: "ellipsis.circle")
                 }
                 .menuIndicator(.hidden)
-                .help("关于 Safarier、检查更新、打开 GitHub 页面")
+                .help("检查更新、关于 Safarier 与 GitHub 页面")
             }
         }
         .onAppear { model.startMonitoring() }

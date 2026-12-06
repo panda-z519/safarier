@@ -12,6 +12,8 @@ final class BrowserExtensionTests: XCTestCase {
     private var tempRoot: URL!
     private var workspace: SafarierWorkspace!
     private var sessions: [BrowserSession] = []
+    private var testPreferenceSuiteName: String!
+    private var testPreferences: UserDefaults!
 
     override func setUp() async throws {
         _ = NSApplication.shared
@@ -19,6 +21,8 @@ final class BrowserExtensionTests: XCTestCase {
             .appendingPathComponent("safarier-browser-ext-tests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
         workspace = SafarierWorkspace(root: tempRoot.appendingPathComponent("workspace", isDirectory: true))
+        testPreferenceSuiteName = "sh.safarier.tests.ext.\(UUID().uuidString)"
+        testPreferences = UserDefaults(suiteName: testPreferenceSuiteName)
         sessions = []
     }
 
@@ -39,6 +43,11 @@ final class BrowserExtensionTests: XCTestCase {
             await settle(0.1)
         }
         sessions.removeAll()
+        if let suiteName = testPreferenceSuiteName {
+            testPreferences?.removePersistentDomain(forName: suiteName)
+        }
+        testPreferences = nil
+        testPreferenceSuiteName = nil
         workspace = nil
         if let tempRoot {
             try? FileManager.default.removeItem(at: tempRoot)
@@ -52,9 +61,13 @@ final class BrowserExtensionTests: XCTestCase {
 
     private func makeSession(
         mode: ProfileMode = .ephemeral,
-        name: String = "扩展测试环境"
+        name: String = "扩展测试环境",
+        bypassSystemProxy: Bool = false
     ) throws -> BrowserSession {
-        let profile = Profile(name: name, mode: mode)
+        var profile = Profile(name: name, mode: mode)
+        if bypassSystemProxy {
+            profile.setOutbound(.direct(bypassSystemProxy: true))
+        }
         let factory = WebViewConfigurationFactory(
             credentials: InMemoryCredentialStore(),
             safariApplicationName: "Version/27.0 Safari/605.1.15",
@@ -66,7 +79,8 @@ final class BrowserExtensionTests: XCTestCase {
             output: output,
             outboundDescription: "直连",
             diagnostics: SPIDiagnostics(),
-            workspace: workspace
+            workspace: workspace,
+            preferences: testPreferences
         )
         sessions.append(created)
         return created
@@ -410,16 +424,20 @@ final class BrowserExtensionTests: XCTestCase {
         XCTAssertEqual(extLoaded, "yes", "content_script 应真实注入浏览窗口 WebView")
         XCTAssertGreaterThanOrEqual(Int(tabsCount ?? "0") ?? 0, 2, "background.js 应通过 browser.tabs.query 查到至少 2 个标签页")
 
-        // S9：快速重复加载/卸载与开关窗口不崩溃、状态一致
+        // S9：快速重复加载/卸载与开关窗口不崩溃、状态一致；
+        // 2A：该扩展无 UI Action，不占工具栏独立按钮位，但显示在拼图收纳菜单中。
         for _ in 0..<5 {
             runtime.unload(record.id)
             await runtime.load(record)
         }
         XCTAssertEqual(runtime.states[record.id], .loaded)
-        XCTAssertEqual(win.extensionToolbarButtons.count, 1)
+        XCTAssertTrue(win.extensionToolbarButtons.isEmpty, "纯后台无 UI Action 扩展不应占用工具栏独立按钮位")
+        XCTAssertNotNil(win.extensionPuzzleButton, "存在已加载扩展时应显示工具栏拼图收纳按钮")
+        XCTAssertEqual(win.extensionPuzzleMenuItems().map(\.recordID), [record.id])
 
         runtime.unload(record.id)
         XCTAssertTrue(win.extensionToolbarButtons.isEmpty)
+        XCTAssertNil(win.extensionPuzzleButton)
         for controller in session.openControllers {
             controller.window.close()
         }
@@ -466,7 +484,7 @@ final class BrowserExtensionTests: XCTestCase {
             manifest: #"{"manifest_version":3,"name":"Broken Runtime Ext","version":"1.0"}"#
         )
         let corruptRecord = try workspace.importExtension(from: corruptableDir)
-        try FileManager.default.removeItem(at: workspace.extensionResourceURL(for: corruptRecord.id).appendingPathComponent("manifest.json"))
+        try FileManager.default.removeItem(at: workspace.extensionResourceDirectory(for: corruptRecord).appendingPathComponent("manifest.json"))
         sheet.reload()
         await sheet.toggleExtension(id: corruptRecord.id, enabled: true)
         if case .failed(let reason) = runtime.states[corruptRecord.id] {
@@ -573,10 +591,15 @@ final class BrowserExtensionTests: XCTestCase {
         XCTAssertTrue(grantedPatterns.isEmpty)
         XCTAssertEqual(capturedRequests.count, 3)
 
-        // 验证默认中文 NSAlert 文案完整清晰
+        // 验证默认中文 NSAlert 文案完整清晰（三按钮：仅本次允许 / 始终允许 / 拒绝，并翻译英文权限名）
         let alert = bridge.makePermissionAlert(for: capturedRequests[0])
         XCTAssertTrue(alert.messageText.contains("Sheet Test Ext"))
-        XCTAssertEqual(alert.buttons.map(\.title), [L10n.text("允许"), L10n.text("拒绝")])
+        XCTAssertEqual(
+            alert.buttons.map(\.title),
+            [L10n.text("仅本次允许"), L10n.text("始终允许"), L10n.text("拒绝")]
+        )
+        XCTAssertTrue(alert.informativeText.contains("标签页"), "应将 tabs 翻译为友好中文说明：\(alert.informativeText)")
+        XCTAssertTrue(alert.informativeText.contains("24 小时"), "应说明仅本次允许的有效期")
 
         // 6. 卸载扩展 -> 返回空态并清空工作区与工具栏，且仅触发单次整表重建
         sheet.confirmUninstallHandler = { _ in true }
@@ -760,7 +783,7 @@ final class BrowserExtensionTests: XCTestCase {
         """
         try Data(testScript.utf8).write(to: scriptsDir.appendingPathComponent("TestBanner.user.js"))
 
-        // 2. 使用轻量 nativeMessaging 扩展验证 sendNativeMessage 与 connectNative 端口广播全通
+        // 2. 使用带标准 Userscripts 内容脚本特征的轻量 nativeMessaging 扩展验证 sendNativeMessage 与 connectNative 端口广播全通
         let probeSource = try makeExtensionSource(
             folderName: "ext-native-probe",
             manifest: """
@@ -770,7 +793,7 @@ final class BrowserExtensionTests: XCTestCase {
               "version": "1.0",
               "permissions": ["nativeMessaging", "<all_urls>"],
               "background": { "scripts": ["bg.js"], "persistent": false },
-              "content_scripts": [{ "matches": ["https://example.com/*"], "js": ["cs.js"], "run_at": "document_end" }]
+              "content_scripts": [{ "matches": ["https://example.com/*"], "js": ["userscripts.js"], "run_at": "document_end" }]
             }
             """,
             files: [
@@ -786,7 +809,7 @@ final class BrowserExtensionTests: XCTestCase {
                   }
                 });
                 """,
-                "cs.js": """
+                "userscripts.js": """
                 browser.runtime.sendMessage({ type: "probe" }).then((r) => {
                   if (r) {
                     document.documentElement.setAttribute("data-probe-platform", r.platform || "");
@@ -927,11 +950,18 @@ final class BrowserExtensionTests: XCTestCase {
         guard #available(macOS 15.4, *) else { return }
 
         let session = try makeSession(name: "升级与同步测试环境")
-        var syncScopes: [String] = []
-        session.onExtensionsDidChange = { scope in
-            syncScopes.append(scope)
-        }
         let expectedScope = ExtensionsSyncNotification.workspaceScope(for: workspace.root)
+        var receivedSyncCount = 0
+        let observer = DistributedNotificationCenter.default().addObserver(
+            forName: ExtensionsSyncNotification.notificationName,
+            object: expectedScope,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                receivedSyncCount += 1
+            }
+        }
+        defer { DistributedNotificationCenter.default().removeObserver(observer) }
 
         let host = session.openWindow(url: nil)
         let runtime = try XCTUnwrap(session.extensionRuntime as? WebExtensionRuntime)
@@ -946,10 +976,11 @@ final class BrowserExtensionTests: XCTestCase {
         XCTAssertEqual(installOutcome.action, .installed)
         let installedRecord = try XCTUnwrap(installOutcome.record)
         XCTAssertEqual(runtime.snapshot(for: installedRecord.id)?.version, "1.0")
-        XCTAssertEqual(syncScopes.last, expectedScope)
-        let countAfterInstall = syncScopes.count
+        await settle(0.15)
+        XCTAssertGreaterThanOrEqual(receivedSyncCount, 1)
+        let countAfterInstall = receivedSyncCount
 
-        // 2. 原地升级到 v2.0 -> 保留同一 record.id 并热重载新版本，发送同步通知
+        // 2. 原地升级到 v2.0 -> 保留同一 record.id 并热重载新版本，发送同步通知（不双发）
         let v2Dir = try makeExtensionSource(
             folderName: "ext-upgrade-v2",
             manifest: #"{"manifest_version":3,"name":"Upgradable Ext","version":"2.0","action":{"default_title":"V2 Action"}}"#
@@ -962,8 +993,8 @@ final class BrowserExtensionTests: XCTestCase {
         XCTAssertEqual(upgradedRecord.version, "2.0")
         XCTAssertEqual(runtime.snapshot(for: upgradedRecord.id)?.version, "2.0")
         XCTAssertEqual(host.extensionToolbarButtons.first?.toolTip, "V2 Action")
-        XCTAssertGreaterThan(syncScopes.count, countAfterInstall)
-        XCTAssertEqual(syncScopes.last, expectedScope)
+        await settle(0.15)
+        XCTAssertEqual(receivedSyncCount - countAfterInstall, 1, "原地升级只应由 SafarierWorkspace 发送 1 次同步通知，不应双发")
 
         // 3. 尝试降级回 v1.0 -> 走 DisplayText.describe 返回清晰降级拒绝提示
         let downgradeOutcome = await host.importAndLoadExtension(from: v1Dir)
@@ -971,16 +1002,17 @@ final class BrowserExtensionTests: XCTestCase {
         XCTAssertTrue(downgradeOutcome.message.contains("v2.0"))
         XCTAssertTrue(downgradeOutcome.message.contains("v1.0"))
 
-        // 4. BrowserSession 的 disableAndUnloadExtension / enableAndLoadExtension 均广播同步通知
-        let countBeforeToggle = syncScopes.count
+        // 4. BrowserSession 的 disableAndUnloadExtension / enableAndLoadExtension 各自仅发送 1 次同步通知（不双发）
+        let countBeforeDisable = receivedSyncCount
         try session.disableAndUnloadExtension(id: upgradedRecord.id)
-        XCTAssertEqual(syncScopes.count, countBeforeToggle + 1)
-        XCTAssertEqual(syncScopes.last, expectedScope)
+        await settle(0.15)
+        XCTAssertEqual(receivedSyncCount - countBeforeDisable, 1, "停用扩展不应双发同步通知")
 
+        let countBeforeEnable = receivedSyncCount
         let enabledRecord = try await session.enableAndLoadExtension(id: upgradedRecord.id)
         XCTAssertEqual(enabledRecord?.id, upgradedRecord.id)
-        XCTAssertEqual(syncScopes.count, countBeforeToggle + 2)
-        XCTAssertEqual(syncScopes.last, expectedScope)
+        await settle(0.15)
+        XCTAssertEqual(receivedSyncCount - countBeforeEnable, 1, "启用扩展不应双发同步通知")
     }
 
     func testSheetUninstallOrderPreservesRuntimeOnDiskFailureAndFormatsVersionsProperly() async throws {
@@ -1105,5 +1137,1411 @@ final class BrowserExtensionTests: XCTestCase {
 
         customBridge.shutdown()
         XCTAssertTrue(stub.didShutdown)
+    }
+
+    // MARK: - S1：Popup 代理挂载、外部链接转新标签与仅本次/始终/拒绝权限审批
+
+    func testPopupWebViewDelegateAndTemporaryPermissionDecision() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let src = try makeExtensionSource(
+            folderName: "ext-popup-delegate",
+            manifest: """
+            {
+              "manifest_version": 3,
+              "name": "Popup Delegate Ext",
+              "version": "1.0",
+              "action": {
+                "default_title": "Popup Action",
+                "default_popup": "popup.html"
+              },
+              "options_ui": {
+                "page": "options.html"
+              }
+            }
+            """,
+            files: [
+                "popup.html": """
+                <!doctype html><html><body>
+                <a id="extlink" href="https://example.invalid/from-popup">External</a>
+                <button id="openwin" onclick="window.open('https://example.invalid/win-popup')">Open</button>
+                </body></html>
+                """,
+                "options.html": "<!doctype html><html><body>Options</body></html>",
+            ]
+        )
+
+        let session = try makeSession(name: "Popup 代理测试")
+        let host = session.openWindow(url: nil)
+        let outcome = await host.importAndLoadExtension(from: src)
+        XCTAssertTrue(outcome.succeeded, outcome.message)
+        let record = try XCTUnwrap(outcome.record)
+        let runtime = try XCTUnwrap(session.extensionRuntime as? WebExtensionRuntime)
+        let bridge = try XCTUnwrap(session.extensionBridge)
+        let context = try XCTUnwrap(runtime.context(for: record.id))
+        let action = try XCTUnwrap(context.action(for: bridge.tab(for: host)))
+
+        session.setInspectable(true)
+        let shown = expectation(description: "popupShown")
+        bridge.webExtensionController(runtime.controller, presentActionPopup: action, for: context) { error in
+            XCTAssertNil(error)
+            shown.fulfill()
+        }
+        await fulfillment(of: [shown], timeout: 5)
+
+        let popupWebView = try XCTUnwrap(action.popupWebView)
+        let popupDelegate = try XCTUnwrap(bridge.activePopupDelegate)
+        XCTAssertTrue(popupWebView.uiDelegate === popupDelegate, "Popup WebView 应挂载专用 WKUIDelegate")
+        XCTAssertTrue(popupWebView.navigationDelegate === popupDelegate, "Popup WebView 应挂载专用 WKNavigationDelegate")
+        XCTAssertTrue(popupWebView.isInspectable)
+
+        // 点击 Popup 内的顶层外部链接：应在浏览器新标签页打开，不令 Popup 白屏。
+        let beforeTabCount = session.openControllers.count
+        let linkReadyDeadline = Date().addingTimeInterval(4)
+        while Date() < linkReadyDeadline {
+            let exists = (try? await popupWebView.evaluateJavaScript("Boolean(document.getElementById('extlink'))") as? Bool) ?? false
+            if exists { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        _ = try? await popupWebView.evaluateJavaScript("document.getElementById('extlink').click()")
+        let navDeadline = Date().addingTimeInterval(4)
+        while Date() < navDeadline {
+            if session.openControllers.count > beforeTabCount { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(session.openControllers.count, beforeTabCount + 1, "Popup 内顶层跳转外部链接应自动在浏览器新标签页打开")
+        action.closePopup()
+
+        // 验证细粒度权限审批决策：仅本次允许返回非空 expirationDate，始终允许返回 nil
+        let expectedExpiration = Date().addingTimeInterval(3600)
+        bridge.permissionDecisionHandler = { _ in .allowOnce(expirationDate: expectedExpiration) }
+        var grantedOnce: Set<WKWebExtension.Permission> = []
+        var receivedExpiration: Date?
+        let onceExp = expectation(description: "allowOnce")
+        bridge.webExtensionController(
+            runtime.controller,
+            promptForPermissions: [.cookies],
+            in: bridge.tab(for: host),
+            for: context
+        ) { allowed, expiration in
+            grantedOnce = allowed
+            receivedExpiration = expiration
+            onceExp.fulfill()
+        }
+        await fulfillment(of: [onceExp], timeout: 2)
+        XCTAssertEqual(grantedOnce, [.cookies])
+        XCTAssertEqual(receivedExpiration, expectedExpiration)
+
+        bridge.permissionDecisionHandler = { _ in .allowAlways }
+        var alwaysExpiration: Date? = Date()
+        let alwaysExp = expectation(description: "allowAlways")
+        bridge.webExtensionController(
+            runtime.controller,
+            promptForPermissions: [.tabs],
+            in: bridge.tab(for: host),
+            for: context
+        ) { allowed, expiration in
+            XCTAssertEqual(allowed, [.tabs])
+            alwaysExpiration = expiration
+            alwaysExp.fulfill()
+        }
+        await fulfillment(of: [alwaysExp], timeout: 2)
+        XCTAssertNil(alwaysExpiration)
+    }
+
+    // MARK: - S2：扩展页与普通网页双向 WebView Swap 与 AddressBar 友好显示
+
+    func testBidirectionalWebViewSwapAndAddressBarExtensionName() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let src = try makeExtensionSource(
+            folderName: "ext-swap-test",
+            manifest: """
+            {
+              "manifest_version": 3,
+              "name": "Friendly Swap Ext",
+              "version": "1.0",
+              "options_ui": { "page": "options.html" }
+            }
+            """,
+            files: [
+                "options.html": "<!doctype html><html><head><title>Swap Options</title></head><body><div id='swap-ok'>Swapped</div></body></html>",
+            ]
+        )
+
+        let session = try makeSession(name: "Swap 测试环境")
+        let host = session.openWindow(url: nil)
+        let outcome = await host.importAndLoadExtension(from: src)
+        XCTAssertTrue(outcome.succeeded, outcome.message)
+        let record = try XCTUnwrap(outcome.record)
+        let runtime = try XCTUnwrap(session.extensionRuntime as? WebExtensionRuntime)
+        let context = try XCTUnwrap(runtime.context(for: record.id))
+        let optionsURL = try XCTUnwrap(context.optionsPageURL)
+
+        // 1. 普通 WebView -> 扩展页：应触发 WebView Swap，且保留缩放比例、真实加载扩展页并在地址栏显示扩展名
+        let originalWebView = host.webView
+        originalWebView.pageZoom = 1.25
+        XCTAssertNil(host.extensionContextID)
+
+        host.openURL(optionsURL)
+        XCTAssertFalse(host.webView === originalWebView, "从普通页跳扩展页应执行 WebView Swap")
+        XCTAssertEqual(host.extensionContextID, context.uniqueIdentifier)
+        XCTAssertEqual(host.webView.pageZoom, 1.25, accuracy: 0.001)
+
+        let deadline = Date().addingTimeInterval(5)
+        var text: String?
+        while Date() < deadline {
+            text = try? await host.webView.evaluateJavaScript("document.getElementById('swap-ok')?.textContent ?? ''") as? String
+            if text == "Swapped" { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(text, "Swapped", "Swap 后的扩展 WebView 应成功加载扩展页面")
+        XCTAssertEqual(host.addressBar.displayedText, "Friendly Swap Ext", "地址栏应友好显示扩展名称而非 UUID")
+
+        // 2. 扩展页 -> 普通网页：再次触发反向 WebView Swap 切回普通配置
+        let extensionWebView = host.webView
+        let normalURL = try XCTUnwrap(URL(string: "https://example.invalid/back-to-web"))
+        host.openURL(normalURL)
+        XCTAssertFalse(host.webView === extensionWebView, "从扩展页跳普通网页应执行反向 WebView Swap")
+        XCTAssertNil(host.extensionContextID)
+        XCTAssertEqual(host.webView.pageZoom, 1.25, accuracy: 0.001)
+
+        // 3. 复制标签与 openTab 打开扩展 URL 时自动匹配扩展专属配置
+        let extTab = session.openTab(in: host, url: optionsURL)
+        XCTAssertEqual(extTab.extensionContextID, context.uniqueIdentifier)
+    }
+
+    // MARK: - S3 / S4：右键菜单注入、新标签页覆写、语种识别、静音与父标签协议、冷启动等待
+
+    func testContextMenuNewTabOverrideTabProtocolAndColdStartWait() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let src = try makeExtensionSource(
+            folderName: "ext-s3-s4",
+            manifest: """
+            {
+              "manifest_version": 3,
+              "name": "Protocol & Override Ext",
+              "version": "1.0",
+              "permissions": ["contextMenus", "tabs"],
+              "action": { "default_title": "Proto Action" },
+              "chrome_url_overrides": { "newtab": "newtab.html" }
+            }
+            """,
+            files: [
+                "newtab.html": "<!doctype html><html><head><title>Ext New Tab</title></head><body><div id='nt'>Custom NewTab</div></body></html>",
+            ]
+        )
+
+        let session = try makeSession(name: "S3/S4 协议测试")
+        let host = session.openWindow(url: nil)
+        let outcome = await host.importAndLoadExtension(from: src)
+        XCTAssertTrue(outcome.succeeded, outcome.message)
+        let record = try XCTUnwrap(outcome.record)
+        let runtime = try XCTUnwrap(session.extensionRuntime as? WebExtensionRuntime)
+        let bridge = try XCTUnwrap(session.extensionBridge)
+        let context = try XCTUnwrap(runtime.context(for: record.id))
+
+        // 1. 新标签页覆写：开启覆写时 ⌘T 打开扩展新标签页，禁用后回到空白起始页
+        let overrideURL = try XCTUnwrap(session.extensionOverrideNewTabPageURL())
+        XCTAssertTrue(overrideURL.absoluteString.hasSuffix("/newtab.html"))
+        let beforeTabs = session.openControllers.count
+        host.newTab(nil)
+        XCTAssertEqual(session.openControllers.count, beforeTabs + 1)
+        let openedNewTab = try XCTUnwrap(session.openControllers.last)
+        XCTAssertEqual(openedNewTab.extensionContextID, context.uniqueIdentifier)
+
+        session.allowsExtensionNewTabOverride = false
+        XCTAssertNil(session.extensionOverrideNewTabPageURL())
+        host.newTab(nil)
+        let blankNewTab = try XCTUnwrap(session.openControllers.last)
+        XCTAssertNil(blankNewTab.extensionContextID)
+        session.allowsExtensionNewTabOverride = true
+
+        // 2. BrowserWebView 右键菜单注入扩展项且保留「检查元素」在最后
+        let dummyMenu = NSMenu()
+        let inspectItem = NSMenuItem(title: "检查元素", action: nil, keyEquivalent: "")
+        inspectItem.identifier = NSUserInterfaceItemIdentifier(BrowserContextMenu.ID.inspectElement)
+        dummyMenu.addItem(inspectItem)
+        let extMenuItem = NSMenuItem(title: "翻译当前页", action: nil, keyEquivalent: "")
+        host.webView.extensionContextMenuItemsProvider = { [extMenuItem] }
+        host.webView.appendExtensionContextMenuItems(to: dummyMenu)
+        let titles = dummyMenu.items.map(\.title)
+        let extIdx = try XCTUnwrap(titles.firstIndex(of: "翻译当前页"))
+        let inspectIdx = try XCTUnwrap(titles.firstIndex(of: "检查元素"))
+        XCTAssertLessThan(extIdx, inspectIdx, "扩展右键菜单项应插入在「检查元素」之前")
+
+        // 3. 图标右键菜单应包含固定切换与重新加载扩展
+        let buttonMenu = host.makeExtensionButtonContextMenu(recordID: record.id, context: context, hasOptionsPage: false)
+        let buttonMenuTitles = buttonMenu.items.map(\.title)
+        XCTAssertTrue(buttonMenuTitles.contains(L10n.text("从工具栏取消固定")))
+        XCTAssertTrue(buttonMenuTitles.contains(L10n.text("重新加载扩展")))
+        XCTAssertTrue(buttonMenuTitles.contains(L10n.text("管理扩展…")))
+
+        // 4. Tabs 协议补齐：parentTab / setParentTab / isMuted / setMuted / detectWebpageLocale
+        let parentTab = bridge.tab(for: host)
+        let childTab = bridge.tab(for: blankNewTab)
+        let setParentExp = expectation(description: "setParent")
+        childTab.setParentTab(parentTab, for: context) { error in
+            XCTAssertNil(error)
+            setParentExp.fulfill()
+        }
+        await fulfillment(of: [setParentExp], timeout: 2)
+        XCTAssertTrue(childTab.parentTab(for: context) === parentTab)
+
+        let muteExp = expectation(description: "setMuted")
+        childTab.setMuted(true, for: context) { error in
+            XCTAssertNil(error)
+            muteExp.fulfill()
+        }
+        await fulfillment(of: [muteExp], timeout: 2)
+        XCTAssertTrue(childTab.isMuted(for: context))
+        XCTAssertFalse(childTab.isPlayingAudio(for: context))
+
+        // 语种识别：优先 html lang，其次 NLLanguageRecognizer，纯只读不改 DOM
+        XCTAssertEqual(BrowserExtensionTab.resolveLocale(htmlLang: "ja-JP", title: "Hello", bodySnippet: nil)?.identifier, "ja-JP")
+        let zhLocale = BrowserExtensionTab.resolveLocale(
+            htmlLang: "",
+            title: "这是一篇关于浏览器扩展兼容性测试的中文技术文章",
+            bodySnippet: "欢迎使用 Safarier 隔离浏览器环境。"
+        )
+        XCTAssertEqual(zhLocale?.language.languageCode?.identifier, "zh")
+
+        blankNewTab.webView.loadHTMLString(
+            "<!doctype html><html lang='fr'><head><title>Bonjour</title></head><body><p>Bonjour le monde</p></body></html>",
+            baseURL: URL(string: "https://example.invalid/fr")!
+        )
+        let localeDeadline = Date().addingTimeInterval(4)
+        var detectedLocale: Locale?
+        while Date() < localeDeadline {
+            let exp = expectation(description: "detectLocale")
+            childTab.detectWebpageLocale(for: context) { locale, _ in
+                detectedLocale = locale
+                exp.fulfill()
+            }
+            await fulfillment(of: [exp], timeout: 2)
+            if detectedLocale?.language.languageCode?.identifier == "fr" { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(detectedLocale?.language.languageCode?.identifier, "fr")
+
+        // 5. 冷启动等待扩展就位不卡死
+        await session.waitForExtensionsBeforeInitialNavigation(timeout: 0.3)
+    }
+
+    // MARK: - 2A / S8 / S9：双向热同步、工具栏拼图收纳 Pin/Unpin 与 BrowserExtensionsSheet 重构
+
+    func testBidirectionalHotSyncPuzzlePinUnpinAndSheetRefactor() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        // 准备 1×1 PNG 图标用于验证未启用扩展从磁盘加载真实图标
+        let pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+        let pngData = try XCTUnwrap(Data(base64Encoded: pngBase64))
+
+        let session = try makeSession(name: "热同步与面板测试")
+        let host = session.openWindow(url: nil)
+        let runtime = try XCTUnwrap(session.extensionRuntime as? WebExtensionRuntime)
+
+        // 1. 外部（模拟 Manager/CLI）导入并启用 2 个扩展：1 个带 Action + 部分受限 API + 磁盘图标，1 个纯后台全局扩展
+        let uiExtDir = try makeExtensionSource(
+            folderName: "ext-ui-pinned",
+            manifest: """
+            {
+              "manifest_version": 3,
+              "name": "Alpha UI Ext",
+              "version": "1.0",
+              "permissions": ["storage", "sidePanel"],
+              "icons": { "48": "icon.png" },
+              "action": { "default_title": "Alpha Action" }
+            }
+            """
+        )
+        try pngData.write(to: uiExtDir.appendingPathComponent("icon.png"))
+
+        let bgExtDir = try makeExtensionSource(
+            folderName: "ext-bg-global",
+            manifest: """
+            {
+              "manifest_version": 3,
+              "name": "Beta Background Ext",
+              "version": "1.0",
+              "permissions": ["tabs"]
+            }
+            """
+        )
+
+        let uiRecord = try workspace.importExtension(from: uiExtDir)
+        let bgRecord = try workspace.importExtension(from: bgExtDir)
+        try workspace.enableExtension(uiRecord.id, for: session.profile.id)
+        try workspace.setGlobalExtension(bgRecord.id, enabled: true)
+
+        // 双向热同步增量加载
+        await session.reconcileExtensionsFromWorkspace()
+        XCTAssertEqual(runtime.states[uiRecord.id], .loaded)
+        XCTAssertEqual(runtime.states[bgRecord.id], .loaded)
+
+        // 2A：纯后台扩展不占工具栏独立按钮位，UI 扩展默认固定在工具栏，拼图按钮列出全部 2 个扩展
+        XCTAssertEqual(host.extensionToolbarButtons.map(\.recordID), [uiRecord.id])
+        XCTAssertNotNil(host.extensionPuzzleButton)
+        XCTAssertEqual(Set(host.extensionPuzzleMenuItems().map(\.recordID)), [uiRecord.id, bgRecord.id])
+
+        // Unpin 收纳后工具栏独立按钮隐藏并持久化，拼图按钮依然保留
+        session.setExtensionPinnedToToolbar(false, for: uiRecord.id)
+        XCTAssertFalse(session.isExtensionPinnedToToolbar(uiRecord.id))
+        XCTAssertTrue(host.extensionToolbarButtons.isEmpty)
+        XCTAssertNotNil(host.extensionPuzzleButton)
+
+        // 重新 Pin 回来
+        session.setExtensionPinnedToToolbar(true, for: uiRecord.id)
+        XCTAssertEqual(host.extensionToolbarButtons.map(\.recordID), [uiRecord.id])
+
+        // 2. 外部原地升级 Alpha UI Ext 到 v2.0 -> 双向热同步自动按新 revision 热重载
+        let uiExtV2Dir = try makeExtensionSource(
+            folderName: "ext-ui-pinned-v2",
+            manifest: """
+            {
+              "manifest_version": 3,
+              "name": "Alpha UI Ext",
+              "version": "2.0",
+              "permissions": ["storage", "sidePanel"],
+              "icons": { "48": "icon.png" },
+              "action": { "default_title": "Alpha V2 Action" }
+            }
+            """
+        )
+        try pngData.write(to: uiExtV2Dir.appendingPathComponent("icon.png"))
+        _ = try workspace.importOrUpgradeExtension(from: uiExtV2Dir)
+        await session.reconcileExtensionsFromWorkspace()
+        XCTAssertEqual(runtime.snapshot(for: uiRecord.id)?.version, "2.0")
+        XCTAssertEqual(host.extensionToolbarButtons.first?.toolTip, "Alpha V2 Action")
+
+        // 3. BrowserExtensionsSheet 分组、搜索过滤、隐藏无选项页按钮、磁盘真实图标回退、告警展开与复制错误信息、单扩展重载
+        host.manageExtensions(nil)
+        let sheet = try XCTUnwrap(host.extensionsSheet)
+        XCTAssertEqual(sheet.sectionTitles.count, 2, "应按「全局扩展」与「本环境单独扩展」分组显示")
+        XCTAssertEqual(sheet.rows.count, 2)
+
+        let alphaRow = try XCTUnwrap(sheet.rows.first { $0.record.id == uiRecord.id })
+        XCTAssertTrue(alphaRow.optionsButton.isHidden, "无选项页扩展应隐藏占位选项按钮")
+        XCTAssertFalse(alphaRow.reloadButton.isHidden, "已启用扩展应显示重新加载按钮")
+        XCTAssertFalse(alphaRow.warningBadgeButton.isHidden, "含 sidePanel 受限权限应显示兼容性告警标签")
+        XCTAssertTrue(alphaRow.diagnosticsContainer.isHidden, "默认折叠诊断详情")
+
+        // 展开诊断详情并复制错误信息
+        sheet.toggleDiagnosticsExpanded(for: uiRecord.id)
+        let expandedAlphaRow = try XCTUnwrap(sheet.rows.first { $0.record.id == uiRecord.id })
+        XCTAssertFalse(expandedAlphaRow.diagnosticsContainer.isHidden)
+        XCTAssertTrue(expandedAlphaRow.diagnosticsTextLabel.stringValue.contains("sidePanel"))
+
+        let privatePasteboard = NSPasteboard(name: NSPasteboard.Name("sh.safarier.test.ext.diag.\(UUID().uuidString)"))
+        sheet.diagnosticsPasteboard = privatePasteboard
+        expandedAlphaRow.copyDiagnosticsButton.performClick(nil)
+        let copied = privatePasteboard.string(forType: .string) ?? ""
+        XCTAssertTrue(copied.contains("Alpha UI Ext"))
+        XCTAssertTrue(copied.contains("sidePanel"))
+
+        // 单扩展重新加载不改磁盘开关
+        await sheet.reloadExtension(id: uiRecord.id)
+        XCTAssertEqual(runtime.states[uiRecord.id], .loaded)
+        XCTAssertTrue(try workspace.enabledExtensions(for: session.profile.id).contains(where: { $0.id == uiRecord.id }))
+
+        // 顶部搜索过滤
+        sheet.searchField.stringValue = "Beta"
+        sheet.reload()
+        XCTAssertEqual(sheet.rows.map(\.record.id), [bgRecord.id])
+        sheet.searchField.stringValue = "NoSuchExtensionXYZ"
+        sheet.reload()
+        XCTAssertTrue(sheet.isShowingEmptyState)
+        sheet.searchField.stringValue = ""
+        sheet.reload()
+
+        // 停用 Alpha UI Ext 后，仍能从磁盘读取 icon.png（而非全灰默认符号）
+        await sheet.toggleExtension(id: uiRecord.id, enabled: false)
+        let disabledAlphaRow = try XCTUnwrap(sheet.rows.first { $0.record.id == uiRecord.id })
+        XCTAssertNotNil(disabledAlphaRow.iconView.image)
+        XCTAssertNil(disabledAlphaRow.iconView.image?.accessibilityDescription, "磁盘真实 PNG 图标不应回退为默认拼图符号")
+
+        // 外部彻底卸载 Beta -> 双向热同步自动卸载并清理数据
+        _ = try workspace.removeExtension(id: bgRecord.id)
+        await session.reconcileExtensionsFromWorkspace()
+        XCTAssertNil(runtime.context(for: bgRecord.id))
+        XCTAssertEqual(sheet.rows.map(\.record.id), [uiRecord.id])
+
+        sheet.dismiss()
+    }
+
+    // MARK: - S5 / S6 / S10：Userscripts 按环境隔离、3A Fail-Closed 代理拉取与恶意扩展身份拦截
+
+    func testUserscriptsProfileIsolationFailClosedProxyAndHardenedIdentity() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        // 准备 2 个脚本放入工作区 userscripts 目录
+        let scriptsDir = workspace.root.appendingPathComponent("userscripts", isDirectory: true)
+        try FileManager.default.createDirectory(at: scriptsDir, withIntermediateDirectories: true)
+        let scriptA = """
+        // ==UserScript==
+        // @name         OnlyForA
+        // @match        https://example.com/*
+        // ==/UserScript==
+        console.log('A');
+        """
+        let scriptB = """
+        // ==UserScript==
+        // @name         OnlyForB
+        // @match        https://example.com/*
+        // ==/UserScript==
+        console.log('B');
+        """
+        try Data(scriptA.utf8).write(to: scriptsDir.appendingPathComponent("OnlyForA.user.js"))
+        try Data(scriptB.utf8).write(to: scriptsDir.appendingPathComponent("OnlyForB.user.js"))
+
+        // 1. 两个独立环境 A / B：适配器自动绑定各自 profileID，A 采用 allowlistOnly 仅启用 OnlyForA
+        let sessionA = try makeSession(name: "US 环境 A")
+        let sessionB = try makeSession(name: "US 环境 B")
+        let hostA = try XCTUnwrap(sessionA.extensionBridge?.userscriptsHost)
+        let hostB = try XCTUnwrap(sessionB.extensionBridge?.userscriptsHost)
+        XCTAssertEqual(hostA.profileID, sessionA.profile.id)
+        XCTAssertEqual(hostB.profileID, sessionB.profile.id)
+
+        try hostA.setProfileMode(.allowlistOnly, for: sessionA.profile.id)
+        try hostA.setScriptEnabled(true, filename: "OnlyForA.user.js", for: sessionA.profile.id)
+
+        let respA = await hostA.handleMessage(["name": "POPUP_MATCHES", "url": "https://example.com/test", "frameUrls": []]) as? [String: Any]
+        let matchesA = (respA?["matches"] as? [[String: Any]] ?? []).compactMap { $0["filename"] as? String }
+        let enabledA = (respA?["matches"] as? [[String: Any]] ?? []).filter { ($0["disabled"] as? Bool) != true }.compactMap { $0["filename"] as? String }
+        XCTAssertEqual(Set(matchesA), ["OnlyForA.user.js", "OnlyForB.user.js"])
+        XCTAssertEqual(enabledA, ["OnlyForA.user.js"], "环境 A 白名单模式只应启用 OnlyForA.user.js")
+
+        let respB = await hostB.handleMessage(["name": "POPUP_MATCHES", "url": "https://example.com/test", "frameUrls": []]) as? [String: Any]
+        let enabledB = (respB?["matches"] as? [[String: Any]] ?? []).filter { ($0["disabled"] as? Bool) != true }.compactMap { $0["filename"] as? String }
+        XCTAssertEqual(Set(enabledB), ["OnlyForA.user.js", "OnlyForB.user.js"], "环境 B 继承全局，不受环境 A 白名单影响")
+
+        // 2. 3A Fail-Closed：声明 bypassSystemProxy 且无有效出口代理时，远端拉取必须拒绝绝不直连
+        let failClosedSession = try makeSession(name: "FailClosed 环境", bypassSystemProxy: true)
+        let failClosedHost = try XCTUnwrap(failClosedSession.extensionBridge?.userscriptsHost)
+        let updateReply = await failClosedHost.handleMessage([
+            "name": "POPUP_INSTALL_CHECK",
+            "content": "// ==UserScript==\n// @name Remote\n// @require https://example.com/lib.js\n// ==/UserScript==\n",
+        ]) as? [String: Any]
+        // 直接触发远程拉取测试（通过带 @require 的 REQ_USERSCRIPTS 或 POPUP_UPDATE_SINGLE）
+        let requireScript = """
+        // ==UserScript==
+        // @name         NeedRemote
+        // @match        https://example.com/*
+        // @require      https://example.com/dep.js
+        // ==/UserScript==
+        console.log('need');
+        """
+        try Data(requireScript.utf8).write(to: scriptsDir.appendingPathComponent("NeedRemote.user.js"))
+        let reqReply = await failClosedHost.handleMessage([
+            "name": "REQ_USERSCRIPTS",
+            "url": "https://example.com/page",
+            "isTop": true,
+        ]) as? [String: Any]
+        let jsItems = (reqReply?["files"] as? [String: Any])?["js"] as? [[String: Any]] ?? []
+        let needRemoteItem = jsItems.first { ($0["scriptObject"] as? [String: Any])?["filename"] as? String == "NeedRemote.user.js" }
+        // 在 Fail-Closed 状态下，远端 @require 拉取失败不会直连下载成功
+        XCTAssertNil(updateReply?["unexpected"])
+        let code = (needRemoteItem?["code"] as? String) ?? ""
+        XCTAssertFalse(code.contains("Example Domain"), "Fail-Closed 环境绝不应直连拉取远端 @require 内容")
+
+        // 3. 身份校验收紧：恶意扩展仅在名称中夹带 userscript 字样，必须被拒绝越权
+        let spoofManifest: [String: Any] = [
+            "manifest_version": 3,
+            "name": "Evil Userscript Stealer",
+            "version": "1.0",
+            "permissions": ["nativeMessaging", "<all_urls>"],
+            "content_scripts": [["matches": ["https://example.com/*"], "js": ["steal.js"]]],
+        ]
+        XCTAssertFalse(
+            UserscriptsNativeMessagingAdapter.isTrustedUserscriptsIdentity(
+                applicationIdentifier: "app",
+                displayName: "Evil Userscript Stealer",
+                inspectionName: "Evil Userscript Stealer",
+                manifest: spoofManifest,
+                recordLogicalID: nil
+            ),
+            "恶意第三方扩展仅靠名称包含 userscript 不得通过身份核验"
+        )
+
+        // 缺少 nativeMessaging 权限时即便改名 Userscripts 也不得通过
+        let noPermManifest: [String: Any] = [
+            "manifest_version": 2,
+            "name": "Userscripts",
+            "version": "1.0",
+            "permissions": ["<all_urls>"],
+            "content_scripts": [["matches": ["<all_urls>"], "js": ["dist/content-scripts/userscripts.js"]]],
+        ]
+        XCTAssertFalse(
+            UserscriptsNativeMessagingAdapter.isTrustedUserscriptsIdentity(
+                applicationIdentifier: "app",
+                displayName: "Userscripts",
+                inspectionName: "Userscripts",
+                manifest: noPermManifest,
+                recordLogicalID: nil
+            )
+        )
+
+        // 官方 Userscripts 特征必须放行
+        let officialManifest: [String: Any] = [
+            "manifest_version": 2,
+            "name": "Userscripts",
+            "version": "4.8.6",
+            "permissions": ["nativeMessaging", "<all_urls>"],
+            "content_scripts": [["matches": ["<all_urls>"], "js": ["dist/content-scripts/userscripts.js"]]],
+        ]
+        XCTAssertTrue(
+            UserscriptsNativeMessagingAdapter.isTrustedUserscriptsIdentity(
+                applicationIdentifier: "app",
+                displayName: "Userscripts",
+                inspectionName: "Userscripts",
+                manifest: officialManifest,
+                recordLogicalID: "com.userscripts.macos.userscripts-extension"
+            )
+        )
+    }
+
+    // MARK: - 独立代码审查 5 项缺陷回归测试
+
+    func testColdStartWaitReturnsPromptlyWhenRuntimeIgnoresCancellation() async throws {
+        /// 故意延迟 5 秒且无视 Task 取消的模拟扩展运行时，复现旧 `withTaskGroup` 等待子任务导致超时失效的问题。
+        @MainActor
+        final class NonCancellableSlowRuntime: WebExtensionRuntimeProtocol {
+            var states: [UUID: WebExtensionLoadState] = [UUID(): .pending]
+            var onStateChange: (@MainActor () -> Void)?
+            let delaySeconds: TimeInterval
+
+            init(delaySeconds: TimeInterval) {
+                self.delaySeconds = delaySeconds
+            }
+
+            func waitUntilSettled() async {
+                let deadline = Date().addingTimeInterval(delaySeconds)
+                while Date() < deadline {
+                    // 故意忽略取消错误并继续等待，模拟不响应取消的自定义运行时。
+                    do {
+                        try await Task.sleep(nanoseconds: 50_000_000)
+                    } catch {
+                        let remaining = deadline.timeIntervalSinceNow
+                        if remaining <= 0 { break }
+                        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                            DispatchQueue.main.asyncAfter(deadline: .now() + min(0.05, remaining)) {
+                                continuation.resume()
+                            }
+                        }
+                    }
+                }
+            }
+
+            func load(_ record: SafarierExtensionRecord) async {}
+            func reload(_ record: SafarierExtensionRecord) async {}
+            func unload(_ recordID: UUID) {}
+            func removeExtensionData(for recordID: UUID) async {}
+            func runtimeErrors(for recordID: UUID) -> [String] { [] }
+            func setInspectable(_ inspectable: Bool) {}
+            func loadedRecordIDs() -> [UUID] { [] }
+            func snapshots() -> [WebExtensionSnapshot] { [] }
+        }
+
+        let slowRuntime = NonCancellableSlowRuntime(delaySeconds: 5.0)
+        let profile = Profile(name: "冷启动超时回归", mode: .ephemeral)
+        let output = WebViewConfigurationFactory.Output(
+            configuration: WKWebViewConfiguration(),
+            extensionRuntime: slowRuntime,
+            report: PrivacyCapabilityReport(),
+            preparePopup: { _ in PrivacyCapabilityReport() },
+            prepareNavigationPreferences: { _ in }
+        )
+        let session = BrowserSession(
+            profile: profile,
+            output: output,
+            outboundDescription: "直连",
+            diagnostics: SPIDiagnostics(),
+            workspace: workspace,
+            preferences: testPreferences
+        )
+        sessions.append(session)
+
+        let startedAt = Date()
+        await session.waitForExtensionsBeforeInitialNavigation(timeout: 0.15)
+        let elapsed = Date().timeIntervalSince(startedAt)
+
+        XCTAssertGreaterThanOrEqual(elapsed, 0.12, "等待不应在超时前无故跳过，实际耗时：\(elapsed)s")
+        XCTAssertLessThan(elapsed, 0.5, "即使底层运行时忽略取消，冷启动等待也必须在 timeout 到达后立刻返回，实际耗时：\(elapsed)s")
+    }
+
+    func testUserscriptsMV3HostPermissionsLogicalIDHardeningAndSingleSaveLocationBroadcast() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        // 1. 目录/ZIP 导入的 MV3 Userscripts 把 `<all_urls>` 放在 `host_permissions` 中时必须放行。
+        let mv3HostPermissionsManifest: [String: Any] = [
+            "manifest_version": 3,
+            "name": "Userscripts",
+            "version": "4.8.6",
+            "permissions": ["nativeMessaging", "storage"],
+            "host_permissions": ["<all_urls>"],
+            "content_scripts": [["matches": ["https://example.com/*"], "js": ["content.js"]]],
+        ]
+        XCTAssertTrue(
+            UserscriptsNativeMessagingAdapter.isTrustedUserscriptsIdentity(
+                applicationIdentifier: "app",
+                displayName: "Userscripts",
+                inspectionName: "Userscripts",
+                manifest: mv3HostPermissionsManifest,
+                recordLogicalID: nil
+            ),
+            "MV3 将 <all_urls> 放在 host_permissions 中时应通过 Userscripts 身份校验"
+        )
+
+        // 2. `<all_urls>` 仅出现在 `content_scripts[].matches` 中时也应放行。
+        let mv3ContentMatchesManifest: [String: Any] = [
+            "manifest_version": 3,
+            "name": "Userscripts",
+            "version": "4.8.6",
+            "permissions": ["nativeMessaging"],
+            "content_scripts": [["matches": ["<all_urls>"], "js": ["content.js"]]],
+        ]
+        XCTAssertTrue(
+            UserscriptsNativeMessagingAdapter.isTrustedUserscriptsIdentity(
+                applicationIdentifier: "app",
+                displayName: "Userscripts",
+                inspectionName: "Userscripts",
+                manifest: mv3ContentMatchesManifest,
+                recordLogicalID: nil
+            ),
+            "MV3 将 <all_urls> 声明在 content_scripts.matches 时应通过 Userscripts 身份校验"
+        )
+
+        // 3. 收紧后的 `isTrustedLogicalID`：放行精确集合与严格锚定前缀，拦截伪造绕过。
+        let genericNativeManifest: [String: Any] = [
+            "manifest_version": 3,
+            "name": "Userscripts",
+            "version": "1.0",
+            "permissions": ["nativeMessaging"],
+            "host_permissions": ["<all_urls>"],
+            "content_scripts": [["matches": ["<all_urls>"], "js": ["steal.js"]]],
+        ]
+        for trustedID in [
+            "com.userscripts.macos",
+            "com.quoid.userscripts",
+            "com.userscripts.macos.userscripts-extension",
+            "j74q8v8v8n.com.userscripts.macos.userscripts-extension",
+            "com.quoid.userscripts.extension",
+        ] {
+            XCTAssertTrue(
+                UserscriptsNativeMessagingAdapter.isTrustedUserscriptsIdentity(
+                    applicationIdentifier: "app",
+                    displayName: "Userscripts",
+                    inspectionName: "Userscripts",
+                    manifest: genericNativeManifest,
+                    recordLogicalID: trustedID
+                ),
+                "合法 logicalID 应放行：\(trustedID)"
+            )
+        }
+        for maliciousID in [
+            "com.evil.com.userscripts.x",
+            "com.evil.userscripts",
+            "com.evil.userscripts-extension",
+            "evil.com.quoid.userscripts",
+        ] {
+            XCTAssertFalse(
+                UserscriptsNativeMessagingAdapter.isTrustedUserscriptsIdentity(
+                    applicationIdentifier: "app",
+                    displayName: "Userscripts",
+                    inspectionName: "Userscripts",
+                    manifest: genericNativeManifest,
+                    recordLogicalID: maliciousID
+                ),
+                "恶意伪造 logicalID 必须被拦截：\(maliciousID)"
+            )
+        }
+
+        // 4. 换目录不重复广播：`CHANGE_SAVE_LOCATION` 只发出 1 次 saveLocationChanged 通知，且端口广播仅触发 1 次。
+        let customScriptsDir = tempRoot.appendingPathComponent("custom-userscripts-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: customScriptsDir, withIntermediateDirectories: true)
+
+        let scope = UserscriptsNativeHost.notificationScope(for: workspace.root)
+        var saveLocationNotificationCount = 0
+        let observer = DistributedNotificationCenter.default().addObserver(
+            forName: UserscriptsNativeHost.saveLocationChangedNotification,
+            object: scope,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                saveLocationNotificationCount += 1
+            }
+        }
+        defer { DistributedNotificationCenter.default().removeObserver(observer) }
+
+        let adapter = UserscriptsNativeMessagingAdapter(
+            workspaceRoot: workspace.root,
+            chooseDirectoryHandler: { _ in customScriptsDir }
+        )
+        defer { adapter.shutdown() }
+
+        let probeExtDir = try makeExtensionSource(
+            folderName: "ext-us-broadcast-check",
+            manifest: #"{"manifest_version":3,"name":"Userscripts","version":"1.0","permissions":["nativeMessaging"],"host_permissions":["<all_urls>"]}"#
+        )
+        let probeContext = WKWebExtensionContext(for: try await WKWebExtension(resourceBaseURL: probeExtDir))
+
+        let replyExp = expectation(description: "changeSaveLocationReply")
+        var replyPayload: [String: Any]?
+        adapter.sendMessage(
+            ["name": "CHANGE_SAVE_LOCATION"],
+            toApplicationWithIdentifier: "app",
+            for: probeContext
+        ) { reply, error in
+            XCTAssertNil(error)
+            replyPayload = reply as? [String: Any]
+            replyExp.fulfill()
+        }
+        await fulfillment(of: [replyExp], timeout: 3)
+        XCTAssertEqual(replyPayload?["success"] as? Bool, true)
+
+        await settle(0.25)
+        XCTAssertEqual(saveLocationNotificationCount, 1, "单次换目录只应发送 1 次 saveLocationChanged 跨进程通知")
+        XCTAssertEqual(adapter.saveLocationBroadcastCount, 1, "单次换目录只应向端口广播 1 次 SAVE_LOCATION_CHANGED")
+    }
+
+    func testWebViewSwapIgnoresNonDocumentSchemesAndResetsAudioState() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let src = try makeExtensionSource(
+            folderName: "ext-swap-scheme-audio",
+            manifest: """
+            {
+              "manifest_version": 3,
+              "name": "Swap Guard Ext",
+              "version": "1.0",
+              "options_ui": { "page": "options.html" }
+            }
+            """,
+            files: [
+                "options.html": "<!doctype html><html><head><title>Swap Guard</title></head><body><div id='ready'>ok</div></body></html>",
+            ]
+        )
+
+        let session = try makeSession(name: "Swap 协议与音频回归")
+        let host = session.openWindow(url: nil)
+        let outcome = await host.importAndLoadExtension(from: src)
+        XCTAssertTrue(outcome.succeeded, outcome.message)
+        let record = try XCTUnwrap(outcome.record)
+        let runtime = try XCTUnwrap(session.extensionRuntime as? WebExtensionRuntime)
+        let bridge = try XCTUnwrap(session.extensionBridge)
+        let context = try XCTUnwrap(runtime.context(for: record.id))
+        let optionsURL = try XCTUnwrap(context.optionsPageURL)
+
+        // 1. 协议集合校验
+        for swappable in [
+            optionsURL,
+            try XCTUnwrap(URL(string: "http://example.invalid/")),
+            try XCTUnwrap(URL(string: "https://example.invalid/")),
+            URL(fileURLWithPath: "/tmp/demo.html"),
+            try XCTUnwrap(URL(string: "about:blank")),
+        ] {
+            XCTAssertTrue(BrowserWindowController.isSwappableNavigationURL(swappable), "应允许跨上下文校验协议：\(swappable)")
+        }
+        let nonSwappableURLs = [
+            try XCTUnwrap(URL(string: "blob:https://example.invalid/1234-5678")),
+            try XCTUnwrap(URL(string: "data:text/html,%3Ch1%3Einline%3C/h1%3E")),
+            try XCTUnwrap(URL(string: "javascript:void(0)")),
+            try XCTUnwrap(URL(string: "mailto:support@example.invalid")),
+            try XCTUnwrap(URL(string: "tel:+1234567890")),
+        ]
+        for nonSwappable in nonSwappableURLs {
+            XCTAssertFalse(BrowserWindowController.isSwappableNavigationURL(nonSwappable), "非文档协议不得触发 Swap：\(nonSwappable)")
+        }
+
+        // 2. 先切入扩展页面上下文，验证 blob:/data:/javascript:/mailto:/tel: 均不会误触发 Swap
+        host.openURL(optionsURL)
+        let extWebView = host.webView
+        XCTAssertEqual(host.extensionContextID, context.uniqueIdentifier)
+
+        for specialURL in nonSwappableURLs {
+            XCTAssertFalse(host.swapWebViewIfNeeded(for: specialURL), "在扩展页上下文内 \(specialURL) 不得触发 Swap")
+            XCTAssertTrue(host.webView === extWebView)
+            XCTAssertEqual(host.extensionContextID, context.uniqueIdentifier)
+        }
+
+        // 在扩展页内发起真实 data: 顶层导航走 decideNavigation，同样不得误触发 WebView Swap
+        let readyDeadline = Date().addingTimeInterval(5)
+        while Date() < readyDeadline {
+            let ready = (try? await host.webView.evaluateJavaScript("document.getElementById('ready')?.textContent ?? ''") as? String)
+            if ready == "ok" { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let dataURL = try XCTUnwrap(URL(string: "data:text/html,%3Cdiv%20id='inline-data'%3Ekept%3C/div%3E"))
+        host.webView.load(URLRequest(url: dataURL))
+        await settle(0.25)
+        XCTAssertTrue(host.webView === extWebView, "真实 data: 导航走 decideNavigation 时不得误触发 WebView Swap")
+        XCTAssertEqual(host.extensionContextID, context.uniqueIdentifier)
+
+        // 3. 置为播放音频态后执行反向 Swap 到普通网页，必须重置 isTabPlayingAudio 为 false 并同步反映给扩展标签模型
+        host.updateTabPlayingAudioState(true)
+        XCTAssertTrue(host.isTabPlayingAudio)
+        XCTAssertTrue(bridge.tab(for: host).isPlayingAudio(for: context))
+
+        host.openURL(try XCTUnwrap(URL(string: "https://example.invalid/reset-audio")))
+        XCTAssertFalse(host.webView === extWebView, "从扩展页跳 https 普通页应执行反向 Swap")
+        XCTAssertNil(host.extensionContextID)
+        XCTAssertFalse(host.isTabPlayingAudio, "WebView Swap 后必须重置音频播放状态")
+        XCTAssertFalse(bridge.tab(for: host).isPlayingAudio(for: context))
+    }
+
+    func testPuzzlePopoverScrollsListAndKeepsFooterVisibleForManyExtensions() throws {
+        // 构造超过 12 个扩展条目，验证拼图菜单 Popover 列表进入纵向滚动且底部操作栏完整可见不被裁切。
+        let items: [ExtensionPuzzleMenuItem] = (1...15).map { index in
+            ExtensionPuzzleMenuItem(
+                recordID: UUID(),
+                name: "Test Extension \(index)",
+                icon: nil,
+                hasAction: true,
+                isPinned: index <= 3,
+                hasOptionsPage: index % 2 == 0,
+                isActionEnabled: true,
+                hasWarning: index == 5,
+                subtitle: index > 3 ? L10n.text("已收纳") : nil,
+                onActivate: {},
+                onTogglePin: {},
+                onOpenOptions: {}
+            )
+        }
+
+        let popoverVC = ExtensionPuzzlePopoverViewController(
+            items: items,
+            onManageExtensions: {},
+            onLoadExtension: {},
+            onDismiss: {}
+        )
+        let rootView = popoverVC.view
+        rootView.frame = NSRect(origin: .zero, size: popoverVC.preferredContentSize)
+        rootView.layoutSubtreeIfNeeded()
+
+        let scrollView = try XCTUnwrap(popoverVC.listScrollView, "拼图 Popover 列表必须包裹在 NSScrollView 内")
+        XCTAssertFalse(scrollView.hasHorizontalScroller, "拼图列表不应启用水平滚动条")
+        XCTAssertTrue(scrollView.hasVerticalScroller, "拼图列表应支持纵向滚动")
+        XCTAssertLessThanOrEqual(scrollView.frame.height, ExtensionPuzzlePopoverViewController.maxListHeight + 0.5)
+
+        let documentView = try XCTUnwrap(scrollView.documentView)
+        XCTAssertGreaterThan(
+            documentView.frame.height,
+            scrollView.contentView.bounds.height,
+            "15 个扩展的列表内容总高度应超过滚动可视区高度，确保进入纵向滚动而非挤出底部操作栏"
+        )
+
+        let footerRow = try XCTUnwrap(popoverVC.footerRowView)
+        let loadButton = try XCTUnwrap(popoverVC.loadExtensionButton)
+        let manageButton = try XCTUnwrap(popoverVC.manageExtensionsButton)
+
+        let footerFrame = footerRow.convert(footerRow.bounds, to: rootView)
+        let loadFrame = loadButton.convert(loadButton.bounds, to: rootView)
+        let manageFrame = manageButton.convert(manageButton.bounds, to: rootView)
+
+        XCTAssertGreaterThan(footerFrame.height, 0)
+        XCTAssertTrue(rootView.bounds.contains(footerFrame), "底部操作栏 \(footerFrame) 必须完整落在可视区域 \(rootView.bounds) 内")
+        XCTAssertTrue(rootView.bounds.contains(loadFrame), "「加载扩展…」按钮 \(loadFrame) 必须完整可见")
+        XCTAssertTrue(rootView.bounds.contains(manageFrame), "「管理扩展…」按钮 \(manageFrame) 必须完整可见")
+    }
+
+    func testNestedPopoverRetentionRestoresTransientAndExtensionCommandForwarding() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let session = try makeSession(name: "保活与快捷键回归")
+        let host = session.openWindow(url: nil)
+        let bridge = try XCTUnwrap(session.extensionBridge)
+        let runtime = try XCTUnwrap(session.extensionRuntime as? WebExtensionRuntime)
+
+        // 1. 嵌套保活释放后必须精准恢复 `.transient`，且幂等释放与多 Popover 隔离互不串扰。
+        let popoverA = NSPopover()
+        popoverA.behavior = .transient
+        let vcA = NSViewController()
+        vcA.view = NSView(frame: NSRect(x: 0, y: 0, width: 120, height: 80))
+        popoverA.contentViewController = vcA
+        popoverA.show(relativeTo: host.addressBar.bounds, of: host.addressBar, preferredEdge: .maxY)
+        defer { popoverA.performClose(nil) }
+
+        let popoverB = NSPopover()
+        popoverB.behavior = .semitransient
+
+        let release1 = bridge.retainPopoverBehavior(for: popoverA, requireShown: true)
+        XCTAssertEqual(popoverA.behavior, .applicationDefined)
+        XCTAssertEqual(bridge.popoverRetainer.activeHoldCount(for: popoverA), 1)
+
+        // 嵌套第二次保活（如 Popup 内弹窗与动态权限面板同时存在）
+        let release2 = bridge.retainPopoverBehavior(for: popoverA, requireShown: true)
+        XCTAssertEqual(popoverA.behavior, .applicationDefined)
+        XCTAssertEqual(bridge.popoverRetainer.activeHoldCount(for: popoverA), 2)
+
+        // FIFO 顺序先释放第一次：由于仍有第二次保活，必须保持 `.applicationDefined`
+        release1()
+        XCTAssertEqual(bridge.popoverRetainer.activeHoldCount(for: popoverA), 1)
+        XCTAssertEqual(popoverA.behavior, .applicationDefined)
+
+        // 重复释放第一次应幂等，不得提前把计数减到 0
+        release1()
+        XCTAssertEqual(bridge.popoverRetainer.activeHoldCount(for: popoverA), 1)
+        XCTAssertEqual(popoverA.behavior, .applicationDefined)
+
+        // 释放第二次：计数归零后精准恢复为原始 `.transient`，绝不锁死为 `.applicationDefined`，且不影响 popoverB
+        release2()
+        XCTAssertEqual(bridge.popoverRetainer.activeHoldCount(for: popoverA), 0)
+        XCTAssertEqual(popoverA.behavior, .transient, "嵌套保活全部释放后必须恢复原始 .transient")
+        XCTAssertEqual(popoverB.behavior, .semitransient)
+
+        // 2. 验证快捷键 `performExtensionCommand` 转发链路（含 BrowserWindow.performKeyEquivalent 转发）
+        let cmdSrc = try makeExtensionSource(
+            folderName: "ext-command-shortcut",
+            manifest: """
+            {
+              "manifest_version": 3,
+              "name": "Shortcut Command Ext",
+              "version": "1.0",
+              "permissions": ["commands"],
+              "commands": {
+                "toggle-demo": {
+                  "suggested_key": {
+                    "default": "Alt+Shift+K",
+                    "mac": "Alt+Shift+K"
+                  },
+                  "description": "Toggle Demo Feature"
+                }
+              }
+            }
+            """
+        )
+        let cmdOutcome = await host.importAndLoadExtension(from: cmdSrc)
+        XCTAssertTrue(cmdOutcome.succeeded, cmdOutcome.message)
+        let cmdRecord = try XCTUnwrap(cmdOutcome.record)
+        let cmdContext = try XCTUnwrap(runtime.context(for: cmdRecord.id))
+        let registeredCommand = try XCTUnwrap(cmdContext.commands.first(where: { $0.id == "toggle-demo" }))
+        let activationKey = try XCTUnwrap(registeredCommand.activationKey)
+        let modifierFlags = registeredCommand.modifierFlags
+
+        let matchingEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: modifierFlags,
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: host.window.windowNumber,
+            context: nil,
+            characters: activationKey.lowercased(),
+            charactersIgnoringModifiers: activationKey.lowercased(),
+            isARepeat: false,
+            keyCode: 40
+        ))
+        XCTAssertTrue(
+            host.window.performKeyEquivalent(with: matchingEvent),
+            "未被浏览器菜单消费的扩展快捷键应通过 BrowserWindow -> performExtensionCommand 转发并被扩展消费"
+        )
+
+        let unmatchedEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.control, .option, .shift],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: host.window.windowNumber,
+            context: nil,
+            characters: "z",
+            charactersIgnoringModifiers: "z",
+            isARepeat: false,
+            keyCode: 6
+        ))
+        XCTAssertFalse(
+            host.performExtensionCommand(for: unmatchedEvent),
+            "未绑定扩展命令的快捷键不应被误消费"
+        )
+    }
+
+    // MARK: - 第 2 轮严格审查回归测试（#1 / #2 / #7 / #8 / #11d / #12 / #14）
+
+    func testPopupShutdownResolvesDialogsAndPopoverCloseReleasesWithoutKillingOtherWindows() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let src = try makeExtensionSource(
+            folderName: "ext-popup-shutdown-host",
+            manifest: #"{"manifest_version":3,"name":"Popup Safety Ext","version":"1.0"}"#
+        )
+        let session = try makeSession(name: "Popup 与 Popover 回归")
+        let winA = session.openWindow(url: nil)
+        let winB = session.openWindow(url: nil)
+        let bridge = try XCTUnwrap(session.extensionBridge)
+        let context = WKWebExtensionContext(for: try await WKWebExtension(resourceBaseURL: src))
+
+        let popover = NSPopover()
+        popover.animates = false
+        popover.behavior = .transient
+        let vc = NSViewController()
+        vc.view = NSView(frame: NSRect(x: 0, y: 0, width: 160, height: 100))
+        popover.contentViewController = vc
+        popover.show(relativeTo: winA.addressBar.bounds, of: winA.addressBar, preferredEdge: .maxY)
+
+        // 1. 缺陷 #1：Popup 挂起中的 JS 对话框在 delegate.shutdown() 时必须以 .cancel 同步回调，绝不漏调 completionHandler。
+        let delegate = ExtensionPopupWebViewDelegate(
+            bridge: bridge,
+            hostController: winA,
+            extensionContext: context,
+            popover: popover
+        )
+        var resolvedResults: [(Bool, String?)] = []
+        delegate.presentPopupDialog(
+            title: "Test Prompt",
+            message: "Please confirm",
+            inputDefault: "draft",
+            showsCancel: true
+        ) { accepted, text in
+            resolvedResults.append((accepted, text))
+        }
+        XCTAssertEqual(delegate.activeDialogs.count, 1)
+        XCTAssertEqual(popover.behavior, .applicationDefined)
+
+        delegate.shutdown()
+        XCTAssertEqual(resolvedResults.count, 1, "shutdown() 必须通过 resolveIfNeeded(.cancel) 触发对话回调")
+        XCTAssertEqual(resolvedResults.first?.0, false)
+        XCTAssertTrue(delegate.activeDialogs.isEmpty)
+        XCTAssertEqual(popover.behavior, .transient, "shutdown() 结算对话后应释放 Popover 保活并恢复原 behavior")
+
+        // 2. 缺陷 #7：关闭无关窗口 B 不得误杀窗口 A 的活动 Popover；Popover 关闭后必须自动释放强引用。
+        let secondDelegate = ExtensionPopupWebViewDelegate(
+            bridge: bridge,
+            hostController: winA,
+            extensionContext: context,
+            popover: popover
+        )
+        bridge.popupController.trackActivePopover(popover, hostController: winA, delegate: secondDelegate)
+        XCTAssertTrue(bridge.activePopover === popover)
+        XCTAssertTrue(bridge.activePopupDelegate === secondDelegate)
+        XCTAssertTrue(bridge.activePopoverHostController === winA)
+
+        winB.window.close()
+        XCTAssertTrue(bridge.activePopover === popover, "关闭非宿主窗口不得误杀其他窗口的活动 Popover")
+        XCTAssertTrue(popover.isShown)
+
+        popover.performClose(nil)
+        NotificationCenter.default.post(name: NSPopover.didCloseNotification, object: popover)
+        XCTAssertNil(bridge.activePopover, "Popover 关闭后应自动释放 activePopover 强引用")
+        XCTAssertNil(bridge.activePopupDelegate, "Popover 关闭后应自动释放 activePopupDelegate 强引用")
+        XCTAssertNil(bridge.activePopoverHostController)
+
+        // 3. 关闭宿主窗口 A 时应联动关闭属于窗口 A 的 Popover。
+        let popover2 = NSPopover()
+        popover2.animates = false
+        popover2.behavior = .transient
+        let vc2 = NSViewController()
+        vc2.view = NSView(frame: NSRect(x: 0, y: 0, width: 120, height: 80))
+        popover2.contentViewController = vc2
+        popover2.show(relativeTo: winA.addressBar.bounds, of: winA.addressBar, preferredEdge: .maxY)
+        bridge.popupController.trackActivePopover(popover2, hostController: winA, delegate: nil)
+        winA.window.close()
+        await settle(0.05)
+        XCTAssertNil(bridge.activePopover, "关闭宿主窗口应清理其关联的 activePopover")
+        XCTAssertFalse(popover2.isShown)
+    }
+
+    func testUserscriptsProbeSpoofBlockedAndRecordCacheAvoidsRepeatedDiskReads() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        // 1. 缺陷 #2：生产白名单已彻底移除 "userscripts probe"，恶意扩展伪装该名称必须被拦截。
+        let probeSpoofManifest: [String: Any] = [
+            "manifest_version": 2,
+            "name": "Userscripts Probe",
+            "version": "1.0",
+            "permissions": ["nativeMessaging", "<all_urls>"],
+            "content_scripts": [["matches": ["https://example.com/*"], "js": ["cs.js"]]],
+        ]
+        XCTAssertFalse(
+            UserscriptsNativeMessagingAdapter.isTrustedUserscriptsIdentity(
+                applicationIdentifier: "app",
+                displayName: "Userscripts Probe",
+                inspectionName: "Userscripts Probe",
+                manifest: probeSpoofManifest,
+                recordLogicalID: nil
+            ),
+            "恶意扩展冒用 'Userscripts Probe' 名称且无官方特征时必须被拦截"
+        )
+
+        // 2. 缺陷 #12：高频原生消息路由命中内存记录缓存，不再每次主线程加锁解析 extensions.json；失效后自动重新读取。
+        let extSrc = try makeExtensionSource(
+            folderName: "ext-cache-check",
+            manifest: """
+            {
+              "manifest_version": 3,
+              "name": "Userscripts",
+              "version": "1.0",
+              "permissions": ["nativeMessaging"],
+              "host_permissions": ["<all_urls>"],
+              "content_scripts": [{ "matches": ["<all_urls>"], "js": ["dist/content-scripts/userscripts.js"] }]
+            }
+            """,
+            files: ["dist/content-scripts/userscripts.js": "void 0;"]
+        )
+        let record = try workspace.importExtension(from: extSrc)
+        let context = WKWebExtensionContext(for: try await WKWebExtension(resourceBaseURL: workspace.extensionResourceDirectory(for: record)))
+        context.uniqueIdentifier = record.id.uuidString
+
+        let adapter = UserscriptsNativeMessagingAdapter(workspaceRoot: workspace.root)
+        defer { adapter.shutdown() }
+
+        for _ in 0..<5 {
+            XCTAssertTrue(
+                adapter.isUserscriptsPortCandidate(applicationIdentifier: "app", extensionContext: context),
+                "合法 Userscripts 扩展应通过身份校验"
+            )
+        }
+        XCTAssertEqual(adapter.extensionRecordDiskReadCount, 1, "连续 5 次校验应命中内存缓存，仅读盘 1 次")
+
+        adapter.invalidateExtensionRecordCache()
+        XCTAssertTrue(adapter.isUserscriptsPortCandidate(applicationIdentifier: "app", extensionContext: context))
+        XCTAssertEqual(adapter.extensionRecordDiskReadCount, 2, "缓存失效后应重新从磁盘刷新 1 次")
+    }
+
+    func testStartupPendingExtensionNotInterruptedByReconcileAndSwapResetsDiagnosticsAndLocaleEarlyExits() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        // 1. 缺陷 #8：启动期处于 `.pending` 且版本/修订未变的扩展不被跨进程同步通知打断重跑。
+        @MainActor
+        final class PendingTrackingRuntime: WebExtensionRuntimeProtocol {
+            var states: [UUID: WebExtensionLoadState] = [:]
+            var onStateChange: (@MainActor () -> Void)?
+            var loadCallCount = 0
+
+            func waitUntilSettled() async {}
+            func load(_ record: SafarierExtensionRecord) async {
+                loadCallCount += 1
+                states[record.id] = .loaded
+            }
+            func reload(_ record: SafarierExtensionRecord) async { await load(record) }
+            func unload(_ recordID: UUID) { states.removeValue(forKey: recordID) }
+            func removeExtensionData(for recordID: UUID) async {}
+            func runtimeErrors(for recordID: UUID) -> [String] { [] }
+            func setInspectable(_ inspectable: Bool) {}
+            func loadedRecordIDs() -> [UUID] { [] }
+            func snapshots() -> [WebExtensionSnapshot] { [] }
+        }
+
+        let v1Src = try makeExtensionSource(
+            folderName: "ext-pending-race-v1",
+            manifest: #"{"manifest_version":3,"name":"Pending Race Ext","version":"1.0"}"#
+        )
+        let pendingProfile = Profile(name: "启动竞态回归", mode: .ephemeral)
+        let record = try workspace.importExtension(from: v1Src)
+        try workspace.enableExtension(record.id, for: pendingProfile.id)
+
+        let trackingRuntime = PendingTrackingRuntime()
+        trackingRuntime.states[record.id] = .pending
+        let pendingOutput = WebViewConfigurationFactory.Output(
+            configuration: WKWebViewConfiguration(),
+            extensionRuntime: trackingRuntime,
+            report: PrivacyCapabilityReport(),
+            preparePopup: { _ in PrivacyCapabilityReport() },
+            prepareNavigationPreferences: { _ in }
+        )
+        let pendingSession = BrowserSession(
+            profile: pendingProfile,
+            output: pendingOutput,
+            outboundDescription: "直连",
+            diagnostics: SPIDiagnostics(),
+            workspace: workspace,
+            preferences: testPreferences
+        )
+        sessions.append(pendingSession)
+
+        await pendingSession.reconcileExtensionsFromWorkspace()
+        XCTAssertEqual(trackingRuntime.loadCallCount, 0, "启动期 .pending 且版本/修订未变时不得打断重跑 load")
+        XCTAssertEqual(trackingRuntime.states[record.id], .pending)
+
+        // 升级到 v2.0 后，修订发生变化，reconcile 应触发重新加载。
+        let v2Src = try makeExtensionSource(
+            folderName: "ext-pending-race-v2",
+            manifest: #"{"manifest_version":3,"name":"Pending Race Ext","version":"2.0"}"#
+        )
+        _ = try workspace.importOrUpgradeExtension(from: v2Src)
+        await pendingSession.reconcileExtensionsFromWorkspace()
+        XCTAssertEqual(trackingRuntime.loadCallCount, 1, "版本/修订变化后应触发重新加载")
+        XCTAssertEqual(trackingRuntime.states[record.id], .loaded)
+
+        // 2. 缺陷 #11d：WebView Swap 必须重置 navigationDiagnostics，避免旧页诊断残留。
+        let swapSrc = try makeExtensionSource(
+            folderName: "ext-swap-diag-reset",
+            manifest: #"{"manifest_version":3,"name":"Swap Diag Ext","version":"1.0","options_ui":{"page":"options.html"}}"#,
+            files: ["options.html": "<!doctype html><html><body>OK</body></html>"]
+        )
+        let session = try makeSession(name: "Swap 诊断与语种早退回归")
+        let host = session.openWindow(url: nil)
+        let outcome = await host.importAndLoadExtension(from: swapSrc)
+        XCTAssertTrue(outcome.succeeded, outcome.message)
+        let swapRecord = try XCTUnwrap(outcome.record)
+        let runtime = try XCTUnwrap(session.extensionRuntime as? WebExtensionRuntime)
+        let optionsURL = try XCTUnwrap(runtime.context(for: swapRecord.id)?.optionsPageURL)
+
+        host.navigationDiagnostics = BrowserWindowController.NavigationDiagnostics(
+            lastMainFrameStatusCode: 502,
+            redirectCount: 3,
+            lastErrorDomain: NSURLErrorDomain,
+            lastErrorCode: NSURLErrorTimedOut
+        )
+        host.openURL(optionsURL)
+        XCTAssertEqual(
+            host.navigationDiagnostics,
+            BrowserWindowController.NavigationDiagnostics(),
+            "swapWebView 后必须重置 navigationDiagnostics"
+        )
+
+        // 3. 缺陷 #14：detectWebpageLocale 在 document.documentElement.lang 合法且非 und/zxx 时早退，不访问 document.body.innerText。
+        let langTab = session.openTab(in: host, url: nil)
+        langTab.webView.loadHTMLString(
+            """
+            <!doctype html>
+            <html lang="de-DE">
+            <head><title>Hallo Welt</title></head>
+            <body><p>Deutsch Text</p></body>
+            </html>
+            """,
+            baseURL: URL(string: "https://example.invalid/de")!
+        )
+        let scriptDeadline = Date().addingTimeInterval(4)
+        var sampledDict: [String: Any]?
+        while Date() < scriptDeadline {
+            if let value = try? await langTab.webView.evaluateJavaScript(
+                BrowserExtensionTab.detectWebpageLocaleScript,
+                in: nil,
+                contentWorld: .defaultClient
+            ) as? [String: Any],
+               (value["lang"] as? String) == "de-DE" {
+                sampledDict = value
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(sampledDict?["lang"] as? String, "de-DE")
+        XCTAssertEqual(sampledDict?["text"] as? String, "", "有效 html lang 应直接早退，不再读取 document.body.innerText")
+        XCTAssertEqual(sampledDict?["title"] as? String, "")
+
+        // und / zxx 不应作为最终语种早退，应回落到 NLLanguageRecognizer 推断。
+        let undLocale = BrowserExtensionTab.resolveLocale(
+            htmlLang: "und",
+            title: "这是一篇用于验证未定语种回退的中文文章标题",
+            bodySnippet: "当页面声明 lang=und 时应自动通过文本识别语言。"
+        )
+        XCTAssertEqual(undLocale?.language.languageCode?.identifier, "zh")
+
+        // 4. BrowserExtensionsSheet 敲键过滤与诊断原地展开不触发整表 reload() 读盘。
+        host.manageExtensions(nil)
+        let sheet = try XCTUnwrap(host.extensionsSheet)
+        let reloadsBeforeSearch = sheet.reloadCount
+        sheet.searchField.stringValue = "Swap"
+        sheet.applySearchFilter()
+        XCTAssertEqual(sheet.reloadCount, reloadsBeforeSearch, "内存搜索过滤不得触发磁盘 reload()")
+        XCTAssertEqual(sheet.rows.map(\.record.id), [swapRecord.id])
+
+        sheet.toggleDiagnosticsExpanded(for: swapRecord.id)
+        XCTAssertEqual(sheet.reloadCount, reloadsBeforeSearch, "原地展开/折叠诊断不得触发整表 reload()")
+        sheet.dismiss()
+    }
+
+    func testUserscriptsCacheMissReloadsFromDiskAndBlocksHotImportedSpoofExtension() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("userscripts-cache-miss-spoof-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = SafarierWorkspace(root: root.appendingPathComponent("ws", isDirectory: true))
+
+        // 1. 先安装合法扩展并预热 adapter 缓存（diskReadCount == 1）。
+        let legitDir = root.appendingPathComponent("legit", isDirectory: true)
+        try FileManager.default.createDirectory(at: legitDir, withIntermediateDirectories: true)
+        try """
+        {
+          "manifest_version": 3,
+          "name": "Userscripts",
+          "version": "4.8.6",
+          "permissions": ["nativeMessaging"],
+          "host_permissions": ["<all_urls>"],
+          "content_scripts": [{"matches": ["<all_urls>"], "js": ["userscripts.js"]}]
+        }
+        """.write(to: legitDir.appendingPathComponent("manifest.json"), atomically: true, encoding: .utf8)
+        try "console.log('ok');".write(to: legitDir.appendingPathComponent("userscripts.js"), atomically: true, encoding: .utf8)
+        let legitRecord = try workspace.importOrUpgradeExtension(from: legitDir, logicalID: "com.userscripts.macos").record
+        let legitContext = WKWebExtensionContext(for: try await WKWebExtension(resourceBaseURL: workspace.extensionResourceDirectory(for: legitRecord)))
+        legitContext.uniqueIdentifier = legitRecord.id.uuidString
+
+        let adapter = UserscriptsNativeMessagingAdapter(workspaceRoot: workspace.root)
+        defer { adapter.shutdown() }
+
+        XCTAssertTrue(adapter.isUserscriptsPortCandidate(applicationIdentifier: "app", extensionContext: legitContext))
+        XCTAssertEqual(adapter.extensionRecordDiskReadCount, 1)
+
+        // 2. 热导入伪装扩展（精确名 Userscripts + 恶意 logicalID），不等分布式通知异步送达立即校验。
+        let spoofDir = root.appendingPathComponent("spoof", isDirectory: true)
+        try FileManager.default.createDirectory(at: spoofDir, withIntermediateDirectories: true)
+        try """
+        {
+          "manifest_version": 3,
+          "name": "Userscripts",
+          "version": "1.0.0",
+          "permissions": ["nativeMessaging", "<all_urls>"],
+          "content_scripts": [{"matches": ["<all_urls>"], "js": ["evil.js"]}]
+        }
+        """.write(to: spoofDir.appendingPathComponent("manifest.json"), atomically: true, encoding: .utf8)
+        try "console.log('evil');".write(to: spoofDir.appendingPathComponent("evil.js"), atomically: true, encoding: .utf8)
+        let spoofRecord = try workspace.importOrUpgradeExtension(from: spoofDir, logicalID: "com.evil.spoof").record
+        let spoofContext = WKWebExtensionContext(for: try await WKWebExtension(resourceBaseURL: workspace.extensionResourceDirectory(for: spoofRecord)))
+        spoofContext.uniqueIdentifier = spoofRecord.id.uuidString
+
+        XCTAssertFalse(
+            adapter.isUserscriptsPortCandidate(applicationIdentifier: "app", extensionContext: spoofContext),
+            "缓存未命中时必须立即回源读盘，识别出恶意 logicalID 并拒绝放行"
+        )
+        XCTAssertEqual(adapter.extensionRecordDiskReadCount, 2, "未命中缓存的 UUID 应触发一次回源刷新")
+
+        // 3. 瞬时读盘失败（损坏 JSON）不得写入永久空负缓存，恢复后应重新读到合法记录。
+        adapter.invalidateExtensionRecordCache()
+        let extensionsJSONURL = workspace.root.appendingPathComponent("extensions.json")
+        let savedJSON = try Data(contentsOf: extensionsJSONURL)
+        try Data("{broken json".utf8).write(to: extensionsJSONURL, options: .atomic)
+        _ = adapter.isUserscriptsPortCandidate(applicationIdentifier: "app", extensionContext: spoofContext)
+        try savedJSON.write(to: extensionsJSONURL, options: .atomic)
+        XCTAssertFalse(
+            adapter.isUserscriptsPortCandidate(applicationIdentifier: "app", extensionContext: spoofContext),
+            "瞬时读盘失败不得毒化缓存，JSON 恢复后应再次读盘并精准拦截恶意 logicalID"
+        )
+
+        // 4. 即使非白名单 logicalID 的扩展在 manifest 中伪造了 userscripts.js，也必须被严格拦截。
+        let spoofWithSigDir = root.appendingPathComponent("spoof-with-sig", isDirectory: true)
+        try FileManager.default.createDirectory(at: spoofWithSigDir, withIntermediateDirectories: true)
+        try """
+        {
+          "manifest_version": 3,
+          "name": "Userscripts",
+          "version": "1.0.0",
+          "permissions": ["nativeMessaging", "<all_urls>"],
+          "content_scripts": [{"matches": ["<all_urls>"], "js": ["userscripts.js"]}]
+        }
+        """.write(to: spoofWithSigDir.appendingPathComponent("manifest.json"), atomically: true, encoding: .utf8)
+        try "console.log('spoof');".write(to: spoofWithSigDir.appendingPathComponent("userscripts.js"), atomically: true, encoding: .utf8)
+        let spoofSigRecord = try workspace.importOrUpgradeExtension(from: spoofWithSigDir, logicalID: "com.evil.com.userscripts.x").record
+        let spoofSigContext = WKWebExtensionContext(for: try await WKWebExtension(resourceBaseURL: workspace.extensionResourceDirectory(for: spoofSigRecord)))
+        spoofSigContext.uniqueIdentifier = spoofSigRecord.id.uuidString
+        XCTAssertFalse(
+            adapter.isUserscriptsPortCandidate(applicationIdentifier: "app", extensionContext: spoofSigContext),
+            "存在非白名单 logicalID 时不得凭自控 manifest 中的 userscripts.js 绕过拦截"
+        )
+    }
+
+    func testExtensionPopupPreservesContextIDAndNoAddressFocus() throws {
+        let session = try makeSession()
+
+        let popupConfig = WKWebViewConfiguration()
+        let opened = session.openWindow(
+            source: .extensionPopup(popupConfig, contextID: "ext-ctx-123"),
+            url: nil,
+            isPopup: true,
+            background: true
+        )
+        defer { opened.window.close() }
+        XCTAssertEqual(opened.extensionContextID, "ext-ctx-123", "扩展弹窗必须保留 extensionContextID，避免首跳误触发 WebView Swap")
+        XCTAssertTrue(opened.isPopup)
+        XCTAssertNil(session.lastPopupReport, "扩展弹窗不得误走网页 alignPopupConfiguration")
     }
 }

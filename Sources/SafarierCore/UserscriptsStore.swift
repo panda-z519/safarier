@@ -2,44 +2,8 @@ import CryptoKit
 import Darwin
 import Foundation
 
-/// Userscripts 兼容原生消息宿主的持久化配置（全局共用同一套脚本目录与开关，便于在多环境间共享脚本）。
-public struct UserscriptsHostSettings: Codable, Equatable, Sendable {
-    public var saveLocationPath: String?
-    public var isActive: Bool
-    public var disabledFilenames: [String]
-    public var blacklist: [String]
-
-    public init(saveLocationPath: String? = nil, isActive: Bool = true, disabledFilenames: [String] = [], blacklist: [String] = []) {
-        self.saveLocationPath = saveLocationPath
-        self.isActive = isActive
-        self.disabledFilenames = disabledFilenames
-        self.blacklist = blacklist
-    }
-}
-
-/// Userscripts 脚本目录当前状态（供管理器展示已加载脚本数与一键关联原版目录）。
-public struct UserscriptsDirectoryStatus: Equatable, Sendable {
-    public let directoryURL: URL
-    public let scriptCount: Int
-    public let isCustomDirectory: Bool
-    public let detectedRestrictedNativeContainer: Bool
-    public let suggestedNativeContainerURL: URL?
-    public let nativeAppURL: URL?
-
-    public init(
-        directoryURL: URL, scriptCount: Int, isCustomDirectory: Bool,
-        detectedRestrictedNativeContainer: Bool, suggestedNativeContainerURL: URL?, nativeAppURL: URL? = nil
-    ) {
-        self.directoryURL = directoryURL
-        self.scriptCount = scriptCount
-        self.isCustomDirectory = isCustomDirectory
-        self.detectedRestrictedNativeContainer = detectedRestrictedNativeContainer
-        self.suggestedNativeContainerURL = suggestedNativeContainerURL
-        self.nativeAppURL = nativeAppURL
-    }
-}
-
 /// Userscripts 存储与缓存层：管理配置原子持久化、只读目录探测、mtime 脚本列表缓存、安全写删与远程 `@require` 本地缓存。
+/// 配置值类型与状态机见同模块 `UserscriptsSettings.swift`。
 internal final class UserscriptsStore: @unchecked Sendable {
     private struct FileFingerprint: Equatable { let filename: String; let modificationDate: Date?; let fileSize: Int? }
     private struct ScriptsCacheEntry {
@@ -50,11 +14,11 @@ internal final class UserscriptsStore: @unchecked Sendable {
         let scripts: [ParsedUserscriptFile]
     }
 
-    let workspaceRoot, settingsURL, defaultScriptsDirectory, requireCacheDirectory, homeDirectory: URL
+    let workspaceRoot, settingsURL, lockURL, defaultScriptsDirectory, requireCacheDirectory, homeDirectory: URL
     let fileManager: FileManager
     var maxRequireCacheEntryBytes, maxRequireCacheTotalBytes: Int
 
-    private let lock = NSLock()
+    private let fileLock: AdvisoryFileLock
     private var scriptsCache: ScriptsCacheEntry?
     private var lastKnownGoodSettings: UserscriptsHostSettings?
     private(set) var scriptsCacheHitCount: Int = 0
@@ -68,24 +32,42 @@ internal final class UserscriptsStore: @unchecked Sendable {
     ) {
         self.workspaceRoot = workspaceRoot
         self.settingsURL = workspaceRoot.appendingPathComponent("userscripts-host.json", isDirectory: false)
+        self.lockURL = workspaceRoot.appendingPathComponent("userscripts.lock", isDirectory: false)
         self.defaultScriptsDirectory = workspaceRoot.appendingPathComponent("userscripts", isDirectory: true)
         self.requireCacheDirectory = workspaceRoot.appendingPathComponent("userscripts-require-cache", isDirectory: true)
         self.homeDirectory = homeDirectory
         self.fileManager = fileManager
+        self.fileLock = AdvisoryFileLock(lockURL: self.lockURL, fileManager: fileManager)
         self.maxRequireCacheEntryBytes = max(1, maxRequireCacheEntryBytes)
         self.maxRequireCacheTotalBytes = max(1, maxRequireCacheTotalBytes)
     }
 
-    func withLock<T>(_ body: () throws -> T) rethrows -> T {
-        lock.lock()
-        defer { lock.unlock() }
-        return try body()
+    /// 进程内互斥与跨进程独占 `flock`（`userscripts.lock`，权限 `0600`）双层保护；加锁失败显式抛错，严禁无锁放行。
+    func withLock<T>(_ body: () throws -> T) throws -> T {
+        try fileLock.withLock(exclusive: true, createIfMissing: true, body)
+    }
+
+    /// 纯只读共享锁：在已有 `userscripts.lock` 时获取共享文件锁，锁文件尚不存在时绝不创建目录或锁文件。
+    func withReadOnlyLock<T>(_ body: () throws -> T) throws -> T {
+        try fileLock.withLock(exclusive: false, createIfMissing: false, body)
+    }
+
+    /// 解码 UTF-8 脚本或依赖文本，自动剥离可选 UTF-8 BOM。
+    static func decodeUTF8StrippingBOM(_ data: Data) -> String? {
+        let cleaned = WebExtensionManifest.strippingUTF8BOM(data)
+        return String(data: cleaned, encoding: .utf8)
     }
 
     // MARK: - 配置读写（区分不存在与读取/解码异常，绝不以空默认覆盖损坏配置）
 
     func loadSettingsBestEffort() -> UserscriptsHostSettings {
-        withLock { (try? loadSettingsStrictUnlocked()) ?? lastKnownGoodSettings ?? UserscriptsHostSettings() }
+        (try? withReadOnlyLock {
+            do {
+                return try loadSettingsStrictUnlocked()
+            } catch {
+                return lastKnownGoodSettings ?? UserscriptsHostSettings()
+            }
+        }) ?? UserscriptsHostSettings()
     }
 
     func loadSettingsStrictUnlocked() throws -> UserscriptsHostSettings {
@@ -117,11 +99,48 @@ internal final class UserscriptsStore: @unchecked Sendable {
         }
     }
 
-    func updateDisabledFilenameUnlocked(removing oldName: String, adding newName: String? = nil) {
+    /// 脚本重命名或删除时，同步更新全局禁用列表与全部单环境配置中的脚本文件名引用。
+    func updateScriptFilenameReferencesUnlocked(removing oldName: String, replacingWith newName: String? = nil) {
+        guard var settings = try? loadSettingsStrictUnlocked() else { return }
+        var changed = false
+
+        var disabled = Set(settings.disabledFilenames)
+        if disabled.remove(oldName) != nil {
+            if let newName { disabled.insert(newName) }
+            settings.disabledFilenames = disabled.sorted()
+            changed = true
+        }
+
+        for (pid, var config) in settings.profileConfigs {
+            var configChanged = false
+            var profEnabled = Set(config.enabledFilenames)
+            if profEnabled.remove(oldName) != nil {
+                if let newName { profEnabled.insert(newName) }
+                config.enabledFilenames = profEnabled.sorted()
+                configChanged = true
+            }
+            var profDisabled = Set(config.disabledFilenames)
+            if profDisabled.remove(oldName) != nil {
+                if let newName { profDisabled.insert(newName) }
+                config.disabledFilenames = profDisabled.sorted()
+                configChanged = true
+            }
+            if configChanged {
+                settings.profileConfigs[pid] = config
+                changed = true
+            }
+        }
+
+        if changed {
+            try? saveSettingsUnlocked(settings)
+        }
+    }
+
+    /// 重装脚本时仅清理全局禁用列表中的旧记录，不触碰任何白名单模式环境的启用集合。
+    func clearGlobalDisabledFilenameUnlocked(_ filename: String) {
         guard var settings = try? loadSettingsStrictUnlocked() else { return }
         var disabled = Set(settings.disabledFilenames)
-        guard disabled.remove(oldName) != nil else { return }
-        if let newName { disabled.insert(newName) }
+        guard disabled.remove(filename) != nil else { return }
         settings.disabledFilenames = disabled.sorted()
         try? saveSettingsUnlocked(settings)
     }
@@ -139,7 +158,15 @@ internal final class UserscriptsStore: @unchecked Sendable {
 
     /// 纯只读查询目录状态：严禁创建目录或改写 `userscripts-host.json`。
     func directoryStatus() -> UserscriptsDirectoryStatus {
-        withLock {
+        let fallback = UserscriptsDirectoryStatus(
+            directoryURL: defaultScriptsDirectory,
+            scriptCount: 0,
+            isCustomDirectory: false,
+            detectedRestrictedNativeContainer: false,
+            suggestedNativeContainerURL: nil,
+            nativeAppURL: detectInstalledNativeUserscriptsApp()
+        )
+        return (try? withReadOnlyLock {
             let currentDir = (try? resolveScriptsDirectoryUnlocked(allowSideEffects: false)) ?? defaultScriptsDirectory
             let isCustom = currentDir.resolvingSymlinksInPath().standardizedFileURL.path
                 != defaultScriptsDirectory.resolvingSymlinksInPath().standardizedFileURL.path
@@ -150,7 +177,7 @@ internal final class UserscriptsStore: @unchecked Sendable {
                 detectedRestrictedNativeContainer: nativeProbe.0, suggestedNativeContainerURL: nativeProbe.1,
                 nativeAppURL: detectInstalledNativeUserscriptsApp()
             )
-        }
+        }) ?? fallback
     }
 
     private func resolveScriptsDirectoryUnlocked(allowSideEffects: Bool) throws -> URL {
@@ -222,7 +249,8 @@ internal final class UserscriptsStore: @unchecked Sendable {
                 nextParsedByFilename[item.fp.filename] = prev
                 continue
             }
-            guard let data = try? Data(contentsOf: item.url), let text = String(data: data, encoding: .utf8),
+            guard let data = try? Data(contentsOf: item.url),
+                  let text = Self.decodeUTF8StrippingBOM(data),
                   let parsed = UserscriptParser.parse(content: text, filename: item.fp.filename, fileURL: item.url, lastModified: item.fp.modificationDate ?? Date()) else {
                 continue
             }
@@ -365,29 +393,29 @@ internal final class UserscriptsStore: @unchecked Sendable {
         guard fileManager.fileExists(atPath: fileURL.path) else { return "File not found: \(filename)" }
         do { try fileManager.trashItem(at: fileURL, resultingItemURL: nil) } catch { try fileManager.removeItem(at: fileURL) }
         scriptsCache = nil
-        updateDisabledFilenameUnlocked(removing: filename)
+        updateScriptFilenameReferencesUnlocked(removing: filename)
         return nil
     }
 
     // MARK: - 远程 @require 本地目录缓存（受体积上限与 LRU 淘汰保护）
 
     func readCachedRemoteRequire(for url: URL) -> String? {
-        withLock {
+        (try? withLock { () -> String? in
             let cacheFile = requireCacheFileURL(for: url)
             guard fileManager.fileExists(atPath: cacheFile.path),
                   isSafeFileWithinDirectory(cacheFile, root: requireCacheDirectory),
                   let v = try? cacheFile.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
                   v.isRegularFile == true, v.isSymbolicLink != true, (v.fileSize ?? 0) <= maxRequireCacheEntryBytes,
-                  let data = try? Data(contentsOf: cacheFile), let text = String(data: data, encoding: .utf8) else { return nil }
+                  let data = try? Data(contentsOf: cacheFile), let text = Self.decodeUTF8StrippingBOM(data) else { return nil }
             try? fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: cacheFile.path)
             return text
-        }
+        }) ?? nil
     }
 
     func writeCachedRemoteRequire(_ text: String, for url: URL) {
         let data = Data(text.utf8)
         guard data.count <= min(maxRequireCacheEntryBytes, maxRequireCacheTotalBytes) else { return }
-        withLock {
+        _ = try? withLock {
             let cacheFile = requireCacheFileURL(for: url)
             guard (try? FileSystemSecurity.writePrivateAtomically(data, to: cacheFile, fileManager: fileManager)) != nil else { return }
             pruneRequireCacheUnlocked(preserving: cacheFile.lastPathComponent)

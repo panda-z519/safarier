@@ -139,7 +139,8 @@ public enum UserscriptParser {
         let isJS = lower.hasSuffix(".user.js")
         guard isJS || isCSS else { return nil }
 
-        let extracted = extractMetadataBlock(from: content, isCSS: isCSS)
+        let normalizedContent = strippingLeadingBOM(content)
+        let extracted = extractMetadataBlock(from: normalizedContent, isCSS: isCSS)
         let metadata = extracted.metadata
         let name = firstValue("name", in: metadata) ?? fallbackDisplayName(for: filename)
         let rawRunAt = firstValue("run-at", in: metadata)?.lowercased() ?? "document-end"
@@ -156,7 +157,7 @@ public enum UserscriptParser {
 
         return ParsedUserscriptFile(
             filename: filename, fileURL: fileURL, type: isCSS ? "css" : "js",
-            content: content, scriptMetaStr: extracted.metaString,
+            content: normalizedContent, scriptMetaStr: extracted.metaString,
             name: name, namespace: firstValue("namespace", in: metadata),
             description: firstValue("description", in: metadata) ?? "",
             version: firstValue("version", in: metadata) ?? "",
@@ -174,6 +175,11 @@ public enum UserscriptParser {
             lastModifiedMs: Int64((lastModified.timeIntervalSince1970 * 1000.0).rounded()),
             rawMetadata: metadata
         )
+    }
+
+    /// 剥离文本开头可能存在的 UTF-8 BOM（`\u{FEFF}`）。
+    internal static func strippingLeadingBOM(_ text: String) -> String {
+        text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
     }
 
     /// 提取闭合的元数据块；缺少结束标记时视为无效元数据，防止吞噬后续 JSDoc `@param` 等正文注释。
@@ -374,9 +380,9 @@ public enum UserscriptMatcher {
             guard urlHost == patternHost else { return false }
         }
 
+        // 按标准 WebExtension / Userscript 规范，@match 仅匹配路径与查询串，不包含 #fragment。
         var fullPath = url.path.isEmpty ? "/" : url.path
         if let query = url.query { fullPath += "?" + query }
-        if let fragment = url.fragment { fullPath += "#" + fragment }
         return wildcardMatch(pattern: patternPath, text: fullPath)
     }
 

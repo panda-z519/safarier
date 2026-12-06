@@ -214,6 +214,252 @@ final class ExtensionVersionAndSecurityTests: XCTestCase {
         XCTAssertTrue(WebExtensionManifest.isValidManifest(in: validExt))
     }
 
+    func testWebExtensionManifestCompatibilityReportAndEmbeddedLocalization() throws {
+        let root = try makeTempDirectory("manifest-compat-i18n")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 1. 纯标准 Web 扩展（含 declarative_net_request 与 host_permissions）→ .full
+        let pureDir = root.appendingPathComponent("pure-web", isDirectory: true)
+        try FileManager.default.createDirectory(at: pureDir, withIntermediateDirectories: true)
+        try Data(#"""
+        {
+          "manifest_version": 3,
+          "name": "Pure Blocker",
+          "version": "1.0.0",
+          "permissions": ["storage", "tabs", "declarativeNetRequest"],
+          "host_permissions": ["https://*.example.com/*"],
+          "declarative_net_request": { "rule_resources": [] }
+        }
+        """#.utf8).write(to: pureDir.appendingPathComponent("manifest.json"))
+        let pureManifest = try WebExtensionManifest.load(from: pureDir)
+        XCTAssertEqual(pureManifest.compatibility.level, .full)
+        XCTAssertTrue(pureManifest.compatibility.warnings.isEmpty)
+        XCTAssertTrue(pureManifest.compatibility.unsupportedFeatures.isEmpty)
+        XCTAssertFalse(pureManifest.compatibility.requiresNativeHost)
+        XCTAssertEqual(pureManifest.permissions, ["storage", "tabs", "declarativeNetRequest"])
+        XCTAssertEqual(pureManifest.hostPermissions, ["https://*.example.com/*"])
+
+        // 2. 内置支持的 Userscripts（含 nativeMessaging 但无其他不支持能力）→ .full 且 requiresNativeHost = true
+        let usDir = root.appendingPathComponent("userscripts-ext", isDirectory: true)
+        try FileManager.default.createDirectory(at: usDir, withIntermediateDirectories: true)
+        try Data(#"{"manifest_version":3,"name":"Userscripts","version":"4.8.6","permissions":["tabs","nativeMessaging"]}"#.utf8)
+            .write(to: usDir.appendingPathComponent("manifest.json"))
+        let usManifest = try WebExtensionManifest.load(from: usDir)
+        XCTAssertTrue(usManifest.compatibility.requiresNativeHost)
+        XCTAssertEqual(usManifest.compatibility.level, .full)
+        XCTAssertTrue(usManifest.compatibility.unsupportedFeatures.isEmpty)
+
+        // 3. 混合能力扩展（带 content_scripts / action 同时含 side_panel、downloads、chrome_url_overrides.newtab）→ .partial
+        //    其中 chrome_url_overrides.newtab 已原生支持，仅记录 hasOverrideNewTab，不记入 unsupportedFeatures。
+        let partialDir = root.appendingPathComponent("partial-ext", isDirectory: true)
+        try FileManager.default.createDirectory(at: partialDir, withIntermediateDirectories: true)
+        try Data(#"""
+        {
+          "manifest_version": 3,
+          "name": "Partial Companion",
+          "version": "2.0.0",
+          "permissions": ["storage", "notifications"],
+          "optional_permissions": ["downloads", "offscreen"],
+          "side_panel": { "default_path": "panel.html" },
+          "chrome_url_overrides": { "newtab": "newtab.html" },
+          "action": { "default_popup": "popup.html" }
+        }
+        """#.utf8).write(to: partialDir.appendingPathComponent("manifest.json"))
+        let partialManifest = try WebExtensionManifest.load(from: partialDir)
+        XCTAssertEqual(partialManifest.compatibility.level, .partial)
+        XCTAssertTrue(partialManifest.hasOverrideNewTab)
+        XCTAssertTrue(partialManifest.compatibility.unsupportedFeatures.contains("sidePanel"))
+        XCTAssertTrue(partialManifest.compatibility.unsupportedFeatures.contains("notifications"))
+        XCTAssertTrue(partialManifest.compatibility.unsupportedFeatures.contains("downloads"))
+        XCTAssertTrue(partialManifest.compatibility.unsupportedFeatures.contains("offscreen"))
+        XCTAssertFalse(partialManifest.compatibility.unsupportedFeatures.contains("chrome_url_overrides.newtab"))
+        XCTAssertFalse(partialManifest.compatibility.warnings.isEmpty)
+
+        // 3.5 纯新标签页接管扩展（chrome_url_overrides.newtab 且无不支持权限）→ .full，绝不误报不兼容
+        let newTabDir = root.appendingPathComponent("newtab-ext", isDirectory: true)
+        try FileManager.default.createDirectory(at: newTabDir, withIntermediateDirectories: true)
+        try Data(#"""
+        {
+          "manifest_version": 3,
+          "name": "Minimal New Tab",
+          "version": "1.0.0",
+          "permissions": ["storage"],
+          "chrome_url_overrides": { "newtab": "newtab.html" }
+        }
+        """#.utf8).write(to: newTabDir.appendingPathComponent("manifest.json"))
+        let newTabManifest = try WebExtensionManifest.load(from: newTabDir)
+        XCTAssertTrue(newTabManifest.hasOverrideNewTab)
+        XCTAssertEqual(newTabManifest.compatibility.level, .full)
+        XCTAssertTrue(newTabManifest.compatibility.warnings.isEmpty)
+        XCTAssertTrue(newTabManifest.compatibility.unsupportedFeatures.isEmpty)
+
+        // 4. 强依赖不支持能力（如 proxy / debugger / 仅 devtools_page / 非内置 nativeMessaging）→ .unsupported
+        let proxyDir = root.appendingPathComponent("proxy-ext", isDirectory: true)
+        try FileManager.default.createDirectory(at: proxyDir, withIntermediateDirectories: true)
+        try Data(#"{"manifest_version":3,"name":"Proxy Switcher","version":"1.0","permissions":["proxy","tabs"]}"#.utf8)
+            .write(to: proxyDir.appendingPathComponent("manifest.json"))
+        let proxyManifest = try WebExtensionManifest.load(from: proxyDir)
+        XCTAssertEqual(proxyManifest.compatibility.level, .unsupported)
+        XCTAssertTrue(proxyManifest.compatibility.unsupportedFeatures.contains("proxy"))
+
+        let devtoolsOnlyDir = root.appendingPathComponent("devtools-only", isDirectory: true)
+        try FileManager.default.createDirectory(at: devtoolsOnlyDir, withIntermediateDirectories: true)
+        try Data(#"{"manifest_version":3,"name":"React Inspector","version":"1.0","devtools_page":"devtools.html"}"#.utf8)
+            .write(to: devtoolsOnlyDir.appendingPathComponent("manifest.json"))
+        let devtoolsManifest = try WebExtensionManifest.load(from: devtoolsOnlyDir)
+        XCTAssertEqual(devtoolsManifest.compatibility.level, .unsupported)
+        XCTAssertTrue(devtoolsManifest.compatibility.unsupportedFeatures.contains("devtools"))
+
+        // 5. 内嵌 __MSG_*__ 占位符（如 "__MSG_extName__ Beta"）与 zh_CN / en 回退
+        let embeddedDir = root.appendingPathComponent("embedded-i18n", isDirectory: true)
+        try FileManager.default.createDirectory(at: embeddedDir.appendingPathComponent("_locales/zh_CN", isDirectory: true), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: embeddedDir.appendingPathComponent("_locales/en", isDirectory: true), withIntermediateDirectories: true)
+        try Data(#"""
+        {
+          "manifest_version": 3,
+          "name": "__MSG_extName__ Beta",
+          "description": "__MSG_prefix__: __MSG_enOnly__",
+          "version": "1.0.0",
+          "default_locale": "zh-CN"
+        }
+        """#.utf8).write(to: embeddedDir.appendingPathComponent("manifest.json"))
+        try Data(#"{"extName":{"message":"翻译器"},"prefix":{"message":"简介"}}"#.utf8)
+            .write(to: embeddedDir.appendingPathComponent("_locales/zh_CN/messages.json"))
+        try Data(#"{"enOnly":{"message":"Fast translation"}}"#.utf8)
+            .write(to: embeddedDir.appendingPathComponent("_locales/en/messages.json"))
+
+        let embeddedManifest = try WebExtensionManifest.load(from: embeddedDir, rejectBuiltInChromiumApps: true)
+        XCTAssertEqual(embeddedManifest.name, "翻译器 Beta")
+        XCTAssertEqual(embeddedManifest.description, "简介: Fast translation")
+
+        // 缺省 default_locale 时仍能回退命中 _locales/zh_CN
+        let zhFallbackDir = root.appendingPathComponent("zh-fallback", isDirectory: true)
+        try FileManager.default.createDirectory(at: zhFallbackDir.appendingPathComponent("_locales/zh_CN", isDirectory: true), withIntermediateDirectories: true)
+        try Data(#"{"manifest_version":3,"name":"__MSG_appTitle__ Pro","version":"1.0.0"}"#.utf8)
+            .write(to: zhFallbackDir.appendingPathComponent("manifest.json"))
+        try Data(#"{"appTitle":{"message":"极简阅读"}}"#.utf8)
+            .write(to: zhFallbackDir.appendingPathComponent("_locales/zh_CN/messages.json"))
+        let zhFallbackManifest = try WebExtensionManifest.load(from: zhFallbackDir)
+        XCTAssertEqual(zhFallbackManifest.name, "极简阅读 Pro")
+    }
+
+    // MARK: - AdvisoryFileLock、SubprocessRunner 与单一权威 UnsupportedAPI
+
+    func testAdvisoryFileLockThrowsOnWriteFailureAndKeepsReadOnlyZeroSideEffects() throws {
+        let root = try makeTempDirectory("advisory-lock")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 1. 纯只读锁在锁文件与父目录均不存在时绝不创建任何文件
+        let absentDir = root.appendingPathComponent("nonexistent-dir", isDirectory: true)
+        let absentLockURL = absentDir.appendingPathComponent("demo.lock")
+        let readOnlyLock = AdvisoryFileLock(lockURL: absentLockURL)
+        let readValue = try readOnlyLock.withLock(exclusive: false, createIfMissing: false) { 42 }
+        XCTAssertEqual(readValue, 42)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: absentDir.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: absentLockURL.path))
+
+        // 2. 写锁自动加固目录为 0700、锁文件为 0600
+        let createdLockURL = root.appendingPathComponent("private/app.lock")
+        let writeLock = AdvisoryFileLock(lockURL: createdLockURL)
+        try writeLock.withLock(exclusive: true, createIfMissing: true) { }
+        XCTAssertEqual(try posixPermissions(of: createdLockURL.deletingLastPathComponent()), 0o700)
+        XCTAssertEqual(try posixPermissions(of: createdLockURL), 0o600)
+
+        // 3. 锁路径被同名目录占位时，写锁必须显式抛出 POSIX EISDIR 错误，严禁静默进入临界区
+        let dirAsLock = root.appendingPathComponent("blocked.lock", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirAsLock, withIntermediateDirectories: true)
+        let blockedLock = AdvisoryFileLock(lockURL: dirAsLock)
+        var enteredOnDirError = false
+        XCTAssertThrowsError(try blockedLock.withLock(exclusive: true, createIfMissing: true) {
+            enteredOnDirError = true
+        }) { error in
+            let nsError = error as NSError
+            XCTAssertEqual(nsError.domain, NSPOSIXErrorDomain)
+            XCTAssertEqual(nsError.code, Int(EISDIR))
+        }
+        XCTAssertFalse(enteredOnDirError, "open() 失败时严禁无锁放行临界区")
+
+        // 4. 锁文件为只读 0400 时，写锁（O_RDWR）必须显式抛出 POSIX EACCES 错误
+        let readOnlyFile = root.appendingPathComponent("ro.lock")
+        try Data().write(to: readOnlyFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: readOnlyFile.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: readOnlyFile.path) }
+        var enteredOnPermissionError = false
+        XCTAssertThrowsError(try AdvisoryFileLock(lockURL: readOnlyFile).withLock(exclusive: true, createIfMissing: true) {
+            enteredOnPermissionError = true
+        }) { error in
+            let nsError = error as NSError
+            XCTAssertEqual(nsError.domain, NSPOSIXErrorDomain)
+            XCTAssertEqual(nsError.code, Int(EACCES))
+        }
+        XCTAssertFalse(enteredOnPermissionError, "权限不足时严禁无锁放行临界区")
+    }
+
+    func testSubprocessRunnerCapturesStdoutIsolatesEnvironmentAndEnforcesTimeout() throws {
+        // 1. 正常捕获 stdout 且仅暴露最小隔离环境变量
+        let envOutput = try SubprocessRunner.run(
+            executablePath: "/usr/bin/env",
+            arguments: [],
+            captureStdout: true,
+            environment: ["SAFARIER_TEST_ONLY": "ok", "PATH": "/usr/bin:/bin"],
+            timeoutSeconds: 3.0
+        )
+        let envText = try XCTUnwrap(String(data: envOutput, encoding: .utf8))
+        XCTAssertTrue(envText.contains("SAFARIER_TEST_ONLY=ok"))
+        XCTAssertFalse(envText.contains("HOME="), "显式隔离环境不应泄露宿主 HOME 变量")
+
+        // 2. 超时必须强杀并抛出 timedOut
+        XCTAssertThrowsError(try SubprocessRunner.run(
+            executablePath: "/bin/sleep",
+            arguments: ["10"],
+            captureStdout: false,
+            timeoutSeconds: 0.1
+        )) { error in
+            guard case SubprocessRunnerError.timedOut = error else {
+                return XCTFail("预期 timedOut，实际：\(error)")
+            }
+        }
+
+        // 3. 非零退出码返回 nonZeroExit
+        XCTAssertThrowsError(try SubprocessRunner.run(
+            executablePath: "/usr/bin/false",
+            arguments: [],
+            captureStdout: false,
+            timeoutSeconds: 2.0
+        )) { error in
+            guard case SubprocessRunnerError.nonZeroExit(let status, _) = error else {
+                return XCTFail("预期 nonZeroExit，实际：\(error)")
+            }
+            XCTAssertNotEqual(status, 0)
+        }
+
+        // 4. 不存在的可执行文件返回 launchFailed
+        XCTAssertThrowsError(try SubprocessRunner.run(
+            executablePath: "/nonexistent/safarier-binary-\(UUID().uuidString)",
+            arguments: [],
+            captureStdout: false,
+            timeoutSeconds: 2.0
+        )) { error in
+            guard case SubprocessRunnerError.launchFailed = error else {
+                return XCTFail("预期 launchFailed，实际：\(error)")
+            }
+        }
+    }
+
+    func testWebExtensionUnsupportedAPISingleSourceOfTruth() {
+        XCTAssertEqual(WebExtensionUnsupportedAPI.runtimeAPINames.count, 17)
+        XCTAssertTrue(WebExtensionUnsupportedAPI.runtimeAPINames.contains("sidePanel"))
+        XCTAssertTrue(WebExtensionUnsupportedAPI.runtimeAPINames.contains("proxy"))
+        XCTAssertFalse(WebExtensionUnsupportedAPI.runtimeAPINames.contains("webRequestBlocking"), "webRequestBlocking 为权限声明而非 JS 命名空间")
+        XCTAssertTrue(WebExtensionUnsupportedAPI.descriptors.contains(where: { $0.name == "webRequestBlocking" && $0.blockingWhenRequired }))
+        XCTAssertEqual(
+            WebExtensionUnsupportedAPI.runtimeUnsupportedAPIIdentifiers.count,
+            WebExtensionUnsupportedAPI.runtimeAPINames.count * 3
+        )
+        XCTAssertTrue(WebExtensionUnsupportedAPI.runtimeUnsupportedAPIIdentifiers.contains("chrome.sidePanel"))
+        XCTAssertTrue(WebExtensionUnsupportedAPI.runtimeUnsupportedAPIIdentifiers.contains("browser.sidePanel"))
+    }
+
     // MARK: - 辅助
 
     private func makeTempDirectory(_ prefix: String) throws -> URL {

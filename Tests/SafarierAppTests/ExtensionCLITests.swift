@@ -287,12 +287,23 @@ final class ExtensionCLITests: XCTestCase {
 
     func testUsageDocumentsNewExtensionCommands() {
         XCTAssertTrue(ManagerCLI.usage.contains("safarier ext list [--profile PROFILE_ID]"))
+        XCTAssertTrue(ManagerCLI.usage.contains("safarier ext add PATH [--global | --profile PROFILE_ID] [--force]"))
+        XCTAssertTrue(ManagerCLI.usage.contains("safarier ext info NAME_OR_ID"))
         XCTAssertTrue(ManagerCLI.usage.contains("safarier ext enable NAME_OR_ID (--global | --profile PROFILE_ID)"))
         XCTAssertTrue(ManagerCLI.usage.contains("safarier ext disable NAME_OR_ID (--global | --profile PROFILE_ID)"))
         XCTAssertTrue(ManagerCLI.usage.contains("safarier ext remove NAME_OR_ID"))
+        XCTAssertTrue(ManagerCLI.usage.contains("safarier ext userscripts list [--profile PROFILE_ID]"))
+        XCTAssertTrue(ManagerCLI.usage.contains("safarier ext userscripts mode inherit|allowlist --profile PROFILE_ID"))
+        XCTAssertTrue(ManagerCLI.usage.contains("safarier ext userscripts enable|disable FILENAME [--profile PROFILE_ID]"))
         XCTAssertFalse(ManagerCLI.usage.contains("safarier ext remove NAME\n"))
+        XCTAssertFalse(ManagerCLI.usage.contains("ext 子命令支持 ext list"), "主用法模板不应残留末尾硬拼补丁")
         XCTAssertTrue(ManagerCLI.usage.contains("--global"))
+        XCTAssertTrue(ManagerCLI.usage.contains("--force"))
+        XCTAssertTrue(ManagerCLI.usage.contains("--bypass-system-proxy"))
+        XCTAssertTrue(ManagerCLI.usage.contains("ext info"))
+        XCTAssertTrue(ManagerCLI.usage.contains("ext userscripts"))
         XCTAssertTrue(ManagerCLI.usage.contains(".app"))
+        XCTAssertTrue(ManagerCLI.usage.contains(".xpi"))
     }
 
     func testAddExtensionUpgradesInPlacePreservingScopeAndRejectsDowngradeOrDuplicate() throws {
@@ -365,6 +376,194 @@ final class ExtensionCLITests: XCTestCase {
         model.removeExtension(remaining)
         XCTAssertTrue(model.extensions.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: workspace.extensionResourceURL(for: v1.id).path))
+    }
+
+    func testProfileLookupByNameAndAmbiguityProtection() throws {
+        let work = Profile(name: "工作环境", mode: .persistent)
+        let test = Profile(name: "Test Env", mode: .persistent)
+        try workspace.profiles.insert(work)
+        try workspace.profiles.insert(test)
+
+        let extDir = try makeExtensionFixture(name: "NameLookupExt", version: "1.0.0", manifestVersion: 3)
+        // ext add / list / enable / disable 均支持直接传环境名称（含大小写不敏感）
+        XCTAssertEqual(ManagerCLI.run(["ext", "add", extDir.path, "--profile", "工作环境"]), 0)
+        XCTAssertEqual(ManagerCLI.run(["ext", "list", "--profile", "工作环境"]), 0)
+        XCTAssertEqual(ManagerCLI.run(["ext", "enable", "NameLookupExt", "--profile", "test env"]), 0)
+        XCTAssertEqual(ManagerCLI.run(["ext", "disable", "NameLookupExt", "--profile", "工作环境"]), 0)
+
+        let record = try XCTUnwrap(workspace.extensionRecords().first)
+        XCTAssertEqual(record.enabledProfileIDs, [test.id])
+
+        // 重名环境必须返回 64 拒绝歧义操作，改用 UUID 仍可精确生效
+        let dupA = Profile(name: "重名环境", mode: .persistent)
+        let dupB = Profile(name: "重名环境", mode: .persistent)
+        try workspace.profiles.insert(dupA)
+        try workspace.profiles.insert(dupB)
+        XCTAssertEqual(ManagerCLI.run(["ext", "enable", "NameLookupExt", "--profile", "重名环境"]), 64)
+        XCTAssertEqual(ManagerCLI.run(["ext", "enable", "NameLookupExt", "--profile", dupA.id.uuidString]), 0)
+        XCTAssertTrue(try workspace.enabledExtensions(for: dupA.id).contains(where: { $0.id == record.id }))
+
+        // 统一 resolveProfile：支持前后空白裁剪、大小写不敏感匹配，并对 ext 与 agent 一致拦截重名歧义
+        XCTAssertEqual(try ManagerCLI.resolveProfile(workspace, "  工作环境  ").id, work.id)
+        XCTAssertEqual(try ManagerCLI.resolveProfile(workspace, "  test env\n").id, test.id)
+        XCTAssertThrowsError(try ManagerCLI.resolveProfile(workspace, "   "))
+        XCTAssertThrowsError(try ManagerCLI.resolveProfile(workspace, "重名环境")) { error in
+            let message = (error as? CLIError)?.message ?? ""
+            XCTAssertTrue(message.contains(dupA.id.uuidString))
+            XCTAssertTrue(message.contains(dupB.id.uuidString))
+        }
+        XCTAssertEqual(ManagerCLI.run(["agent", "snapshot", "重名环境"]), 64, "agent 子命令必须复用统一 resolveProfile 的重名歧义保护")
+    }
+
+    func testAddExtensionSupportsGlobalAndForceFlags() throws {
+        let profile = Profile(name: "重装环境", mode: .persistent)
+        try workspace.profiles.insert(profile)
+
+        let extDir = try makeExtensionFixture(name: "ForceGlobalExt", version: "1.0.0", manifestVersion: 3)
+        // --global 与 --profile 互斥
+        XCTAssertEqual(ManagerCLI.run(["ext", "add", extDir.path, "--global", "--profile", profile.name]), 64)
+        XCTAssertTrue(try workspace.extensionRecords().isEmpty)
+
+        // ext add --global 安装并设为全局启用
+        XCTAssertEqual(ManagerCLI.run(["ext", "add", extDir.path, "--global"]), 0)
+        let first = try XCTUnwrap(workspace.extensionRecords().first)
+        XCTAssertTrue(first.isEnabledGlobally)
+        let firstRevision = try XCTUnwrap(first.revision)
+
+        // 不带 --force 同版本重装被拒绝
+        XCTAssertEqual(ManagerCLI.run(["ext", "add", extDir.path]), 1)
+
+        // 带 --force 允许同版本覆盖重装并生成新 revision，保持全局启用状态
+        XCTAssertEqual(ManagerCLI.run(["ext", "add", extDir.path, "--force"]), 0)
+        let second = try XCTUnwrap(workspace.extensionRecords().first)
+        XCTAssertEqual(second.id, first.id)
+        XCTAssertTrue(second.isEnabledGlobally)
+        XCTAssertNotEqual(second.revision, firstRevision)
+    }
+
+    func testExtInfoOutputsMetadataCompatibilityAndResourceDirectory() throws {
+        let profile = Profile(name: "体检环境", mode: .persistent)
+        try workspace.profiles.insert(profile)
+
+        let dir = fixturesRoot.appendingPathComponent("ext-info-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let manifest: [String: Any] = [
+            "manifest_version": 3,
+            "name": "Inspectable Ext",
+            "version": "3.2.1",
+            "description": "用于测试兼容性体检详情输出",
+            "permissions": ["storage", "sidePanel"],
+            "side_panel": ["default_path": "panel.html"],
+            "action": ["default_popup": "popup.html"],
+        ]
+        try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted])
+            .write(to: dir.appendingPathComponent("manifest.json"))
+
+        XCTAssertEqual(ManagerCLI.run(["ext", "add", dir.path, "--profile", profile.name]), 0)
+        XCTAssertEqual(ManagerCLI.run(["ext", "info", "Inspectable Ext"]), 0)
+        XCTAssertEqual(ManagerCLI.run(["ext", "info", "NoSuchExt"]), 64)
+
+        let record = try XCTUnwrap(workspace.extensionRecords().first)
+        let lines = try ManagerCLI.extensionInfoLines(workspace, identifierOrName: "inspectable ext")
+        let joined = lines.joined(separator: "\n")
+        XCTAssertTrue(joined.contains("ID: \(record.id.uuidString)"))
+        XCTAssertTrue(joined.contains("VERSION: 3.2.1"))
+        XCTAssertTrue(joined.contains("REVISION: \(record.revision ?? "-")"))
+        XCTAssertTrue(joined.contains("DIRECTORY: \(workspace.extensionResourceDirectory(for: record).path)"))
+        XCTAssertTrue(joined.contains("DESCRIPTION: 用于测试兼容性体检详情输出"))
+        XCTAssertTrue(joined.contains("COMPATIBILITY: partial"))
+        XCTAssertTrue(joined.contains("UNSUPPORTED_FEATURES: sidePanel"))
+        XCTAssertTrue(joined.contains("SCOPE: local (体检环境)"))
+    }
+
+    func testProfileCloneSyncsExtensionsAndUserscriptsConfig() throws {
+        let source = Profile(name: "源环境", mode: .persistent)
+        try workspace.profiles.insert(source)
+
+        let extDir = try makeExtensionFixture(name: "CloneSyncExt", version: "1.0.0", manifestVersion: 3)
+        XCTAssertEqual(ManagerCLI.run(["ext", "add", extDir.path, "--profile", source.name]), 0)
+
+        let host = UserscriptsNativeHost(workspaceRoot: workspace.root)
+        try host.setProfileMode(.allowlistOnly, for: source.id)
+        try host.setScriptEnabled(true, filename: "keep.user.js", for: source.id)
+
+        XCTAssertEqual(ManagerCLI.run(["profile", "clone", source.id.uuidString, "--name", "克隆环境"]), 0)
+        let cloned = try XCTUnwrap(workspace.profiles.all().first(where: { $0.name == "克隆环境" }))
+
+        XCTAssertEqual(try workspace.enabledExtensions(for: cloned.id).map(\.name), ["CloneSyncExt"])
+        let clonedUS = host.profileConfig(for: cloned.id)
+        XCTAssertEqual(clonedUS.mode, .allowlistOnly)
+        XCTAssertEqual(clonedUS.enabledFilenames, ["keep.user.js"])
+    }
+
+    func testExtUserscriptsCLICommands() throws {
+        let profileA = Profile(name: "脚本环境A", mode: .persistent)
+        let profileB = Profile(name: "脚本环境B", mode: .persistent)
+        try workspace.profiles.insert(profileA)
+        try workspace.profiles.insert(profileB)
+
+        let host = UserscriptsNativeHost(workspaceRoot: workspace.root)
+        let scriptsDir = try host.currentScriptsDirectory()
+        try """
+        // ==UserScript==
+        // @name Alpha Tool
+        // @version 1.0.0
+        // @match https://example.com/*
+        // ==/UserScript==
+        console.log('a');
+        """.write(to: scriptsDir.appendingPathComponent("alpha.user.js"), atomically: true, encoding: .utf8)
+        try """
+        /* ==UserStyle==
+        @name Beta Style
+        @version 2.0.0
+        @match https://example.com/*
+        ==/UserStyle== */
+        body {}
+        """.write(to: scriptsDir.appendingPathComponent("beta.user.css"), atomically: true, encoding: .utf8)
+
+        // list（全局与按环境名）
+        XCTAssertEqual(ManagerCLI.run(["ext", "userscripts", "list"]), 0)
+        XCTAssertEqual(ManagerCLI.run(["ext", "userscripts", "list", "--profile", "脚本环境A"]), 0)
+        let initialTable = try ManagerCLI.userscriptsListTable(workspace, profileID: profileA.id)
+        XCTAssertEqual(initialTable.mode, .inheritGlobal)
+        XCTAssertEqual(initialTable.rows.count, 2)
+        XCTAssertEqual(initialTable.rows[0][4], "enabled")
+
+        // mode 切换为 allowlist 并仅启用 alpha.user.js
+        XCTAssertEqual(ManagerCLI.run(["ext", "userscripts", "mode", "allowlist", "--profile", "脚本环境A"]), 0)
+        XCTAssertEqual(host.profileConfig(for: profileA.id).mode, .allowlistOnly)
+        XCTAssertFalse(host.isScriptEnabled("alpha.user.js", for: profileA.id))
+        XCTAssertFalse(host.isScriptEnabled("beta.user.css", for: profileA.id))
+
+        XCTAssertEqual(ManagerCLI.run(["ext", "userscripts", "enable", "alpha.user.js", "--profile", "脚本环境A"]), 0)
+        XCTAssertTrue(host.isScriptEnabled("alpha.user.js", for: profileA.id))
+        XCTAssertFalse(host.isScriptEnabled("beta.user.css", for: profileA.id))
+        // 环境 B 不受影响
+        XCTAssertTrue(host.isScriptEnabled("beta.user.css", for: profileB.id))
+
+        let allowlistTable = try ManagerCLI.userscriptsListTable(workspace, profileID: profileA.id)
+        XCTAssertEqual(allowlistTable.mode, .allowlistOnly)
+        XCTAssertEqual(allowlistTable.rows[0][5], "allowlist")
+        XCTAssertEqual(allowlistTable.rows[1][5], "excluded")
+
+        // 禁用单脚本 & 切回 inherit
+        XCTAssertEqual(ManagerCLI.run(["ext", "userscripts", "disable", "alpha.user.js", "--profile", profileA.id.uuidString]), 0)
+        XCTAssertFalse(host.isScriptEnabled("alpha.user.js", for: profileA.id))
+        XCTAssertEqual(ManagerCLI.run(["ext", "userscripts", "mode", "inherit", "--profile", "脚本环境A"]), 0)
+        XCTAssertTrue(host.isScriptEnabled("alpha.user.js", for: profileA.id))
+
+        // 全局禁用/启用脚本
+        XCTAssertEqual(ManagerCLI.run(["ext", "userscripts", "disable", "beta.user.css"]), 0)
+        XCTAssertFalse(host.isScriptEnabled("beta.user.css", for: nil))
+        XCTAssertEqual(ManagerCLI.run(["ext", "userscripts", "enable", "beta.user.css"]), 0)
+        XCTAssertTrue(host.isScriptEnabled("beta.user.css", for: nil))
+
+        // 参数校验错误返回 64
+        XCTAssertEqual(ManagerCLI.run(["ext", "userscripts"]), 64)
+        XCTAssertEqual(ManagerCLI.run(["ext", "userscripts", "unknown"]), 64)
+        XCTAssertEqual(ManagerCLI.run(["ext", "userscripts", "mode", "invalid", "--profile", "脚本环境A"]), 64)
+        XCTAssertEqual(ManagerCLI.run(["ext", "userscripts", "mode", "allowlist"]), 64)
+        XCTAssertEqual(ManagerCLI.run(["ext", "userscripts", "enable", "missing.user.js"]), 64)
     }
 
     // MARK: - Helpers

@@ -265,6 +265,7 @@ struct DraggableProfileRow: View {
     let proxy: ProxyBinding
     let state: RunState
     let isSelected: Bool
+    var extensionCount: Int = 0
     let onSelect: () -> Void
     let onDropProfile: (UUID) -> Void
 
@@ -277,6 +278,7 @@ struct DraggableProfileRow: View {
             proxy: proxy,
             state: state,
             isSelected: isSelected,
+            extensionCount: extensionCount,
             onSelect: onSelect
         )
         .overlay(
@@ -543,6 +545,7 @@ struct SidebarProfilesSection: View {
             proxy: model.proxyBinding(for: profile),
             state: model.runState(profile.id),
             isSelected: model.selection == .profile(profile.id),
+            extensionCount: model.effectiveExtensionCount(for: profile.id),
             onSelect: { model.selection = .profile(profile.id) },
             onDropProfile: { draggedID in
                 model.moveProfile(draggedID, toGroup: groupID, relativeTo: profile.id)

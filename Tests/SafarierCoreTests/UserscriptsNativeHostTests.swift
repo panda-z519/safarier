@@ -655,4 +655,564 @@ final class UserscriptsNativeHostTests: XCTestCase {
         XCTAssertEqual(second.map(\.name), ["Alpha", "Beta", "Gamma"])
         XCTAssertEqual(second.map(\.filename), ["01_alpha.user.js", "02_beta.user.js", "03_gamma.user.js"])
     }
+
+    // MARK: - 按环境精准启停、跨进程文件锁、并发加载与解析修复测试
+
+    func testPerProfileIsolationInheritGlobalAllowlistOnlyAndZeroGhostState() async throws {
+        let wsRoot = tempRoot.appendingPathComponent("ws-profiles", isDirectory: true)
+        try FileManager.default.createDirectory(at: wsRoot, withIntermediateDirectories: true)
+
+        // 1. 兼容解码旧版 userscripts-host.json（无 profileConfigs 字段不报错）
+        let legacyJSON = #"{"isActive":true,"disabledFilenames":["DisabledGlobal.user.js"],"blacklist":["*://blocked.example/*"]}"#
+        try Data(legacyJSON.utf8).write(to: wsRoot.appendingPathComponent("userscripts-host.json"))
+
+        final class FetchTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            var fetched: [String] = []
+            func record(_ url: URL) {
+                lock.lock(); fetched.append(url.absoluteString); lock.unlock()
+            }
+        }
+        let tracker = FetchTracker()
+
+        let profileA = UUID()
+        let profileB = UUID()
+        let profileC = UUID()
+
+        let globalHost = UserscriptsNativeHost(workspaceRoot: wsRoot)
+        let hostA = UserscriptsNativeHost(workspaceRoot: wsRoot, profileID: profileA, remoteFetcher: { url in
+            tracker.record(url)
+            return "window.__lib = 1;"
+        })
+        let hostB = UserscriptsNativeHost(workspaceRoot: wsRoot, profileID: profileB, remoteFetcher: { url in
+            tracker.record(url)
+            return "window.__lib = 1;"
+        })
+
+        let loadedLegacy = globalHost.loadSettings()
+        XCTAssertTrue(loadedLegacy.profileConfigs.isEmpty)
+        XCTAssertEqual(loadedLegacy.disabledFilenames, ["DisabledGlobal.user.js"])
+
+        // 写入两个脚本（其中一个带远程 @require，用于验证禁用时不触发远程拉取）
+        let dir = try globalHost.currentScriptsDirectory()
+        let scriptA = """
+        // ==UserScript==
+        // @name Alpha Script
+        // @match https://example.com/*
+        // @require https://cdn.example.invalid/alpha-dep.js
+        // ==/UserScript==
+        console.log("alpha");
+        """
+        let scriptB = """
+        // ==UserScript==
+        // @name DisabledGlobal
+        // @match https://example.com/*
+        // @run-at context-menu
+        // ==/UserScript==
+        console.log("disabled-global");
+        """
+        try Data(scriptA.utf8).write(to: dir.appendingPathComponent("Alpha Script.user.js"))
+        try Data(scriptB.utf8).write(to: dir.appendingPathComponent("DisabledGlobal.user.js"))
+
+        // 验证跨进程 userscripts.lock 权限为 0600
+        let lockPath = wsRoot.appendingPathComponent("userscripts.lock").path
+        XCTAssertTrue(FileManager.default.fileExists(atPath: lockPath))
+        let lockPerms = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: lockPath)[.posixPermissions] as? Int)
+        XCTAssertEqual(lockPerms, 0o600)
+
+        // 2. Profile A（inheritGlobal）：单独禁用 Alpha、单独启用全局禁用的 DisabledGlobal
+        try hostA.setScriptEnabled(false, filename: "Alpha Script.user.js", for: profileA)
+        try hostA.setScriptEnabled(true, filename: "DisabledGlobal.user.js", for: profileA)
+
+        // REQ_USERSCRIPTS 在 Profile A 中跳过已禁用的 Alpha，绝不拉取其远程 @require
+        let reqA = try await sendDict(hostA, ["name": "REQ_USERSCRIPTS", "url": "https://example.com/home", "isTop": true])
+        let filesA = try XCTUnwrap(reqA["files"] as? [String: Any])
+        XCTAssertTrue((filesA["js"] as? [[String: Any]])?.isEmpty == true)
+        XCTAssertEqual((filesA["menu"] as? [[String: Any]])?.count, 1)
+        XCTAssertTrue(tracker.fetched.isEmpty, "当前环境未启用的脚本不得触发 @require 远程拉取")
+
+        // Profile B 仍继承全局：Alpha 启用、DisabledGlobal 禁用
+        let badgeA = try await sendDict(hostA, ["name": "POPUP_BADGE_COUNT", "url": "https://example.com/home", "frameUrls": []])
+        let badgeB = try await sendDict(hostB, ["name": "POPUP_BADGE_COUNT", "url": "https://example.com/home", "frameUrls": []])
+        XCTAssertEqual(badgeA["count"] as? Int, 1)
+        XCTAssertEqual(badgeB["count"] as? Int, 1)
+        let matchesAResp = try await sendDict(hostA, ["name": "POPUP_MATCHES", "url": "https://example.com/home", "frameUrls": []])
+        let matchesA = try XCTUnwrap(matchesAResp["matches"] as? [[String: Any]])
+        XCTAssertEqual(matchesA.first(where: { $0["filename"] as? String == "Alpha Script.user.js" })?["disabled"] as? Bool, true)
+        XCTAssertEqual(matchesA.first(where: { $0["filename"] as? String == "DisabledGlobal.user.js" })?["disabled"] as? Bool, false)
+
+        // 3. 零幽灵态校验：全局禁用 Alpha 后再全局重新启用，Profile A 不会残留旧的 disabledFilenames 覆盖
+        try globalHost.setScriptEnabled(false, filename: "Alpha Script.user.js", for: nil)
+        XCTAssertFalse(globalHost.profileConfig(for: profileA).disabledFilenames.contains("Alpha Script.user.js"))
+        try globalHost.setScriptEnabled(true, filename: "Alpha Script.user.js", for: nil)
+        XCTAssertTrue(globalHost.isScriptEnabled("Alpha Script.user.js", for: profileA))
+
+        // 4. Profile B 切换为 allowlistOnly：只启用白名单脚本，新装脚本绝不自动启用
+        try hostB.setProfileMode(.allowlistOnly, for: profileB)
+        try hostB.setAllScriptsEnabled(true, filenames: ["Alpha Script.user.js"], for: profileB)
+        XCTAssertTrue(hostB.isScriptEnabled("Alpha Script.user.js", for: profileB))
+        XCTAssertFalse(hostB.isScriptEnabled("DisabledGlobal.user.js", for: profileB))
+
+        let brandNewScript = """
+        // ==UserScript==
+        // @name Brand New Tool
+        // @match https://example.com/*
+        // ==/UserScript==
+        console.log("new");
+        """
+        let installResp = try await sendDict(globalHost, ["name": "POPUP_INSTALL_SCRIPT", "content": brandNewScript])
+        XCTAssertEqual(installResp["success"] as? Bool, true)
+        XCTAssertTrue(globalHost.isScriptEnabled("Brand New Tool.user.js", for: profileA), "inheritGlobal 环境应自动继承新装脚本")
+        XCTAssertFalse(globalHost.isScriptEnabled("Brand New Tool.user.js", for: profileB), "allowlistOnly 环境新装脚本绝不可自动启用")
+
+        // 5. TOGGLE_EXTENSION 与 PAGE_UPDATE_BLACKLIST 按环境隔离
+        _ = try await sendDict(hostA, ["name": "TOGGLE_EXTENSION", "active": false])
+        _ = try await sendDict(hostB, ["name": "PAGE_UPDATE_BLACKLIST", "blacklist": ["*://only-b.example/*"]])
+        let initA = try await sendDict(hostA, ["name": "PAGE_INIT_DATA"])
+        let initB = try await sendDict(hostB, ["name": "PAGE_INIT_DATA"])
+        XCTAssertEqual(initA["active"] as? Bool, false)
+        XCTAssertEqual(initB["active"] as? Bool, true)
+        XCTAssertEqual(initA["blacklist"] as? [String], ["*://blocked.example/*"])
+        XCTAssertEqual(initB["blacklist"] as? [String], ["*://only-b.example/*"])
+
+        // 6. cloneProfileConfig 与 removeProfileConfig
+        try globalHost.cloneProfileConfig(from: profileB, to: profileC)
+        XCTAssertEqual(globalHost.profileConfig(for: profileC), globalHost.profileConfig(for: profileB))
+        try globalHost.removeProfileConfig(for: profileC)
+        XCTAssertNil(globalHost.loadSettings().profileConfigs[profileC])
+
+        // 7. 并发多宿主修改配置，跨进程 flock + NSLock 保护不丢更新
+        let profileIDs = (0..<8).map { _ in UUID() }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for pid in profileIDs {
+                group.addTask {
+                    let concurrentHost = UserscriptsNativeHost(workspaceRoot: wsRoot, profileID: pid)
+                    try concurrentHost.setProfileMode(.allowlistOnly, for: pid)
+                    try concurrentHost.setScriptEnabled(true, filename: "Alpha Script.user.js", for: pid)
+                }
+            }
+            try await group.waitForAll()
+        }
+        let finalSettings = globalHost.loadSettings()
+        for pid in profileIDs {
+            XCTAssertEqual(finalSettings.profileConfigs[pid]?.mode, .allowlistOnly)
+            XCTAssertEqual(finalSettings.profileConfigs[pid]?.enabledFilenames, ["Alpha Script.user.js"])
+        }
+    }
+
+    func testConcurrentRequireOrderBOMStrippingFragmentMatchAndNamespaceRename() async throws {
+        let wsRoot = tempRoot.appendingPathComponent("ws-concurrent", isDirectory: true)
+        let host = UserscriptsNativeHost(
+            workspaceRoot: wsRoot,
+            remoteFetcher: { url in
+                switch url.lastPathComponent {
+                case "first.js":
+                    try await Task.sleep(nanoseconds: 30_000_000)
+                    return "/*FIRST*/"
+                case "second.js":
+                    return "/*SECOND*/"
+                case "theme.css":
+                    return "body{color:green;}"
+                default:
+                    throw URLError(.fileDoesNotExist)
+                }
+            }
+        )
+
+        // 1. @match 不再拼接 #fragment：带 #hash 的页面必须正常命中精确路径规则
+        XCTAssertTrue(UserscriptMatcher.matchPattern("https://example.com/page", urlString: "https://example.com/page#section-2"))
+        XCTAssertTrue(UserscriptMatcher.matchPattern("https://example.com/page?tab=1", urlString: "https://example.com/page?tab=1#top"))
+        XCTAssertFalse(UserscriptMatcher.matchPattern("https://example.com/other", urlString: "https://example.com/page#other"))
+
+        // 2. 带 UTF-8 BOM 的脚本文件读取与并发 @require / @resource 加载保持声明顺序
+        let dir = try host.currentScriptsDirectory()
+        let bom = Data([0xEF, 0xBB, 0xBF])
+        let bomScript = """
+        // ==UserScript==
+        // @name BOM Script
+        // @match https://example.com/page
+        // @require https://cdn.example.invalid/first.js
+        // @require https://cdn.example.invalid/second.js
+        // @resource theme https://cdn.example.invalid/theme.css
+        // ==/UserScript==
+        /*BODY*/
+        """
+        try (bom + Data(bomScript.utf8)).write(to: dir.appendingPathComponent("BOM Script.user.js"))
+
+        let loaded = try host.loadAllScripts()
+        XCTAssertEqual(loaded.count, 1)
+        XCTAssertEqual(loaded[0].name, "BOM Script")
+        XCTAssertFalse(loaded[0].content.hasPrefix("\u{FEFF}"), "读取脚本时应自动剥离 UTF-8 BOM")
+
+        let req = try await sendDict(host, ["name": "REQ_USERSCRIPTS", "url": "https://example.com/page#anchor", "isTop": true])
+        let files = try XCTUnwrap(req["files"] as? [String: Any])
+        let jsList = try XCTUnwrap(files["js"] as? [[String: Any]])
+        XCTAssertEqual(jsList.count, 1)
+        let code = try XCTUnwrap(jsList[0]["code"] as? String)
+        let firstIdx = try XCTUnwrap(code.range(of: "/*FIRST*/")?.lowerBound)
+        let secondIdx = try XCTUnwrap(code.range(of: "/*SECOND*/")?.lowerBound)
+        let bodyIdx = try XCTUnwrap(code.range(of: "/*BODY*/")?.lowerBound)
+        XCTAssertLessThan(firstIdx, secondIdx, "并发加载多个 @require 后必须按声明顺序拼接")
+        XCTAssertLessThan(secondIdx, bodyIdx)
+        let scriptObj = try XCTUnwrap(jsList[0]["scriptObject"] as? [String: Any])
+        let resources = try XCTUnwrap(scriptObj["resources"] as? [String: String])
+        XCTAssertEqual(resources["theme"], "body{color:green;}")
+
+        // 3. PAGE_SAVE 重命名时遇到同 @name 不同 @namespace 的既有文件，自动分配防碰撞文件名并迁移单环境开关
+        let nsA = """
+        // ==UserScript==
+        // @name Common Name
+        // @namespace https://ns-a.example/
+        // @match https://example.com/*
+        // ==/UserScript==
+        console.log("ns-a");
+        """
+        let nsB = """
+        // ==UserScript==
+        // @name Original B
+        // @namespace https://ns-b.example/
+        // @match https://example.com/*
+        // ==/UserScript==
+        console.log("ns-b");
+        """
+        _ = try await sendDict(host, ["name": "POPUP_INSTALL_SCRIPT", "content": nsA])
+        let installB = try await sendDict(host, ["name": "POPUP_INSTALL_SCRIPT", "content": nsB])
+        let oldBFilename = try XCTUnwrap(installB["filename"] as? String)
+
+        let pid = UUID()
+        try host.setProfileMode(.allowlistOnly, for: pid)
+        try host.setScriptEnabled(true, filename: oldBFilename, for: pid)
+
+        let renamedBContent = nsB.replacingOccurrences(of: "Original B", with: "Common Name")
+        let renameResp = try await sendDict(host, [
+            "name": "PAGE_SAVE",
+            "item": ["name": "Original B", "filename": oldBFilename, "type": "js", "temp": false],
+            "content": renamedBContent,
+        ])
+        XCTAssertNil(renameResp["error"], "不同 @namespace 重命名为同名时不应碰撞失败：\(String(describing: renameResp["error"]))")
+        let newBFilename = try XCTUnwrap(renameResp["filename"] as? String)
+        XCTAssertNotEqual(newBFilename, "Common Name.user.js")
+        XCTAssertTrue(host.isScriptEnabled(newBFilename, for: pid), "重命名后应同步迁移单环境白名单文件名")
+        XCTAssertFalse(host.profileConfig(for: pid).enabledFilenames.contains(oldBFilename))
+
+        // 删除脚本时同步清理单环境配置中的残留文件名
+        let trashResp = try await sendDict(host, ["name": "PAGE_TRASH", "item": ["filename": newBFilename]])
+        XCTAssertEqual(trashResp["success"] as? Bool, true)
+        XCTAssertFalse(host.profileConfig(for: pid).enabledFilenames.contains(newBFilename))
+    }
+
+    func testScriptWriteMessagesPostConfigChangedNotification() async throws {
+        let wsRoot = tempRoot.appendingPathComponent("ws-notify-\(UUID().uuidString)", isDirectory: true)
+        let expectedScope = UserscriptsNativeHost.notificationScope(for: wsRoot)
+
+        final class NotificationWaiter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var pendingExpectation: XCTestExpectation?
+            private var count = 0
+
+            var totalCount: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return count
+            }
+
+            func expectNext(_ expectation: XCTestExpectation) {
+                lock.lock()
+                pendingExpectation = expectation
+                lock.unlock()
+            }
+
+            func recordDelivery() {
+                lock.lock()
+                count += 1
+                let exp = pendingExpectation
+                pendingExpectation = nil
+                lock.unlock()
+                exp?.fulfill()
+            }
+        }
+
+        let waiter = NotificationWaiter()
+        let observerQueue = OperationQueue()
+        observerQueue.maxConcurrentOperationCount = 1
+        let observer = DistributedNotificationCenter.default().addObserver(
+            forName: UserscriptsNativeHost.configChangedNotification,
+            object: expectedScope,
+            queue: observerQueue
+        ) { _ in
+            waiter.recordDelivery()
+        }
+        defer { DistributedNotificationCenter.default().removeObserver(observer) }
+
+        final class RemoteVersionBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var versions: [String: String] = [:]
+            func set(_ version: String, for key: String) {
+                lock.lock(); versions[key] = version; lock.unlock()
+            }
+            func get(_ key: String) -> String? {
+                lock.lock(); defer { lock.unlock() }; return versions[key]
+            }
+        }
+        let remoteVersions = RemoteVersionBox()
+        remoteVersions.set("2.0.0", for: "alpha.user.js")
+        remoteVersions.set("2.0.0", for: "beta.user.js")
+
+        let host = UserscriptsNativeHost(
+            workspaceRoot: wsRoot,
+            remoteFetcher: { url in
+                let key = url.lastPathComponent
+                guard let version = remoteVersions.get(key) else {
+                    throw URLError(.fileDoesNotExist)
+                }
+                let scriptName = key == "alpha.user.js" ? "Alpha Notify" : "Beta Notify"
+                return """
+                // ==UserScript==
+                // @name \(scriptName)
+                // @version \(version)
+                // @match https://example.com/*
+                // @downloadURL \(url.absoluteString)
+                // ==/UserScript==
+                console.log("\(version)");
+                """
+            }
+        )
+
+        // 1. POPUP_INSTALL_SCRIPT 成功写盘后应广播 configChangedNotification
+        let installExp = expectation(description: "POPUP_INSTALL_SCRIPT 触发跨进程配置变更通知")
+        waiter.expectNext(installExp)
+        let alphaV1 = """
+        // ==UserScript==
+        // @name Alpha Notify
+        // @version 1.0.0
+        // @match https://example.com/*
+        // @downloadURL https://example.invalid/alpha.user.js
+        // ==/UserScript==
+        console.log("1.0.0");
+        """
+        let installResp = try await sendDict(host, ["name": "POPUP_INSTALL_SCRIPT", "content": alphaV1])
+        XCTAssertEqual(installResp["success"] as? Bool, true)
+        await fulfillment(of: [installExp], timeout: 3.0)
+
+        // 2. PAGE_SAVE 成功写盘后应广播 configChangedNotification
+        let saveExp = expectation(description: "PAGE_SAVE 触发跨进程配置变更通知")
+        waiter.expectNext(saveExp)
+        let betaV1 = """
+        // ==UserScript==
+        // @name Beta Notify
+        // @version 1.0.0
+        // @match https://example.com/*
+        // @downloadURL https://example.invalid/beta.user.js
+        // ==/UserScript==
+        console.log("beta-1.0.0");
+        """
+        let saveResp = try await sendDict(host, [
+            "name": "PAGE_SAVE",
+            "item": ["name": "Beta Notify", "filename": "Beta Notify.user.js", "type": "js", "temp": true],
+            "content": betaV1,
+        ])
+        XCTAssertNil(saveResp["error"])
+        await fulfillment(of: [saveExp], timeout: 3.0)
+
+        // 3. POPUP_UPDATE_SINGLE 成功写盘后应广播 configChangedNotification
+        let updateSingleExp = expectation(description: "POPUP_UPDATE_SINGLE 触发跨进程配置变更通知")
+        waiter.expectNext(updateSingleExp)
+        let singleResp = try await sendDict(host, [
+            "name": "POPUP_UPDATE_SINGLE",
+            "filename": "Alpha Notify.user.js",
+            "url": "https://example.com/",
+            "frameUrls": [],
+        ])
+        XCTAssertNil(singleResp["error"])
+        await fulfillment(of: [updateSingleExp], timeout: 3.0)
+
+        // 4. POPUP_UPDATE_ALL 成功写盘后应广播 configChangedNotification
+        let updateAllExp = expectation(description: "POPUP_UPDATE_ALL 触发跨进程配置变更通知")
+        waiter.expectNext(updateAllExp)
+        let allResp = try await sendDict(host, ["name": "POPUP_UPDATE_ALL"])
+        XCTAssertNil(allResp["error"])
+        await fulfillment(of: [updateAllExp], timeout: 3.0)
+
+        // 5. 无实际写盘的 POPUP_UPDATE_ALL（所有脚本均已最新）不应重复触发多余通知
+        let countBeforeNoop = waiter.totalCount
+        let noopResp = try await sendDict(host, ["name": "POPUP_UPDATE_ALL"])
+        XCTAssertNil(noopResp["error"])
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(waiter.totalCount, countBeforeNoop, "未发生实际写盘的更新调用不应发送多余广播")
+    }
+
+    func testAllowlistSwitchClearsInheritOverrideNoopBatchDoesNotPersistAndReturnSettings() throws {
+        let wsRoot = tempRoot.appendingPathComponent("ws-allowlist-clean", isDirectory: true)
+        let host = UserscriptsNativeHost(workspaceRoot: wsRoot)
+        let profileA = UUID()
+        let profileB = UUID()
+        let freshProfile = UUID()
+
+        // 1. 空操作 setAllScriptsEnabled 绝不凭空创建 userscripts-host.json 或默认 profileConfig
+        let noopEmpty = try host.setAllScriptsEnabled(true, filenames: [], for: freshProfile)
+        XCTAssertTrue(noopEmpty.profileConfigs.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: wsRoot.appendingPathComponent("userscripts-host.json").path))
+
+        let noopAlreadyGlobal = try host.setAllScriptsEnabled(true, filenames: ["GlobalOn.user.js"], for: freshProfile)
+        XCTAssertNil(noopAlreadyGlobal.profileConfigs[freshProfile])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: wsRoot.appendingPathComponent("userscripts-host.json").path))
+
+        // 2. 在 inheritGlobal 下对全局禁用脚本做反向覆写启用，随后切换到 allowlistOnly（默认 initialEnabledFilenames = nil）
+        let afterGlobalDisable = try host.setGlobalScriptEnabled(false, filename: "GlobalOff.user.js")
+        XCTAssertEqual(afterGlobalDisable.disabledFilenames, ["GlobalOff.user.js"])
+
+        let afterReverseOverride = try host.setScriptEnabled(true, filename: "GlobalOff.user.js", for: profileA)
+        XCTAssertEqual(afterReverseOverride.profileConfigs[profileA]?.enabledFilenames, ["GlobalOff.user.js"])
+        XCTAssertTrue(afterReverseOverride.isScriptEnabled("GlobalOff.user.js", for: profileA))
+
+        let afterSwitchClean = try host.setProfileMode(.allowlistOnly, for: profileA)
+        XCTAssertEqual(afterSwitchClean.profileConfigs[profileA]?.mode, .allowlistOnly)
+        XCTAssertEqual(
+            afterSwitchClean.profileConfigs[profileA]?.enabledFilenames,
+            [],
+            "从 inheritGlobal 切到 allowlistOnly 默认必须清空，绝不能把全局禁用反向覆写残留误当作白名单"
+        )
+        XCTAssertFalse(afterSwitchClean.isScriptEnabled("GlobalOff.user.js", for: profileA))
+
+        // 3. 显式传入 initialEnabledFilenames 时按去重排序结果初始化白名单
+        let afterExplicitInit = try host.setProfileMode(
+            .allowlistOnly,
+            for: profileB,
+            initialEnabledFilenames: ["b.user.js", "a.user.js", "a.user.js"]
+        )
+        XCTAssertEqual(afterExplicitInit.profileConfigs[profileB]?.enabledFilenames, ["a.user.js", "b.user.js"])
+        XCTAssertEqual(afterExplicitInit, host.loadSettings())
+
+        // 4. 批量单次 Set 运算：同时启用/禁用多脚本正确处理全局禁用覆写与白名单
+        let afterBatchInherit = try host.setAllScriptsEnabled(false, filenames: ["GlobalOff.user.js", "NormalA.user.js", "NormalB.user.js"], for: freshProfile)
+        XCTAssertEqual(afterBatchInherit.profileConfigs[freshProfile]?.disabledFilenames, ["NormalA.user.js", "NormalB.user.js"])
+        XCTAssertEqual(afterBatchInherit.profileConfigs[freshProfile]?.enabledFilenames, [])
+
+        let afterBatchClearAllowlist = try host.setAllScriptsEnabled(false, filenames: [], for: profileB)
+        XCTAssertEqual(afterBatchClearAllowlist.profileConfigs[profileB]?.enabledFilenames, [])
+    }
+
+    func testWriteLockFailureThrowsAndPreventsUnlockedWrites() async throws {
+        let wsRoot = tempRoot.appendingPathComponent("ws-lock-fail", isDirectory: true)
+        try FileManager.default.createDirectory(at: wsRoot, withIntermediateDirectories: true)
+        // 用同名目录占位 userscripts.lock，模拟写锁 open() 失败（EISDIR）
+        try FileManager.default.createDirectory(
+            at: wsRoot.appendingPathComponent("userscripts.lock", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+
+        let host = UserscriptsNativeHost(workspaceRoot: wsRoot)
+        let pid = UUID()
+        XCTAssertThrowsError(try host.setProfileMode(.allowlistOnly, for: pid)) { error in
+            let nsError = error as NSError
+            XCTAssertEqual(nsError.domain, NSPOSIXErrorDomain)
+            XCTAssertEqual(nsError.code, Int(EISDIR))
+        }
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: wsRoot.appendingPathComponent("userscripts-host.json").path),
+            "写锁失败时绝不能静默无锁落盘配置"
+        )
+
+        let saveResp = try await sendDict(host, [
+            "name": "PAGE_SAVE",
+            "item": ["name": "Blocked", "filename": "Blocked.user.js", "type": "js", "temp": true],
+            "content": "// ==UserScript==\n// @name Blocked\n// @match https://example.com/*\n// ==/UserScript==\nconsole.log(1);",
+        ])
+        XCTAssertNotNil(saveResp["error"], "写锁失败时 PAGE_SAVE 必须拒绝写入并返回错误")
+
+        // 纯只读 directoryStatus() 在全新不存在目录上绝不创建锁文件或配置
+        let untouchedRoot = tempRoot.appendingPathComponent("ws-untouched-\(UUID().uuidString)", isDirectory: true)
+        let untouchedHost = UserscriptsNativeHost(workspaceRoot: untouchedRoot, homeDirectory: tempRoot)
+        _ = untouchedHost.directoryStatus()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: untouchedRoot.path))
+    }
+
+    func testAsyncGateWithPermitReleasesOnErrorAndNotificationScopeAndSingleSaveLocationBroadcast() async throws {
+        // 1. UserscriptsAsyncGate.withPermit 抛出异常后必须释放许可，后续等待者不得死锁
+        enum GateTestError: Error { case boom }
+        let gate = UserscriptsAsyncGate()
+
+        do {
+            let _: Int = try await gate.withPermit {
+                throw GateTestError.boom
+            }
+            XCTFail("预期抛出 GateTestError.boom")
+        } catch GateTestError.boom {
+            // expected
+        }
+
+        let secondResult = await gate.withPermit { "released-ok" }
+        XCTAssertEqual(secondResult, "released-ok")
+
+        // 2. notificationScope 与 ExtensionsSyncNotification.workspaceScope 路径顺序完全一致（含符号链接）
+        let realWS = tempRoot.appendingPathComponent("ws-real-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: realWS, withIntermediateDirectories: true)
+        let symlinkWS = tempRoot.appendingPathComponent("ws-link-\(UUID().uuidString)")
+        try FileManager.default.createSymbolicLink(at: symlinkWS, withDestinationURL: realWS)
+        XCTAssertEqual(
+            UserscriptsNativeHost.notificationScope(for: symlinkWS),
+            ExtensionsSyncNotification.workspaceScope(for: symlinkWS)
+        )
+        XCTAssertEqual(
+            UserscriptsNativeHost.notificationScope(for: symlinkWS),
+            UserscriptsNativeHost.notificationScope(for: realWS)
+        )
+
+        // 3. setSaveLocation 只发 saveLocationChangedNotification，不再叠加重复 configChangedNotification
+        let customDir = tempRoot.appendingPathComponent("custom-save-loc-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: customDir, withIntermediateDirectories: true)
+
+        final class DualCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            var saveLocCount = 0
+            var configCount = 0
+            var onSaveLoc: XCTestExpectation?
+            func recordSaveLoc() {
+                lock.lock()
+                saveLocCount += 1
+                let exp = onSaveLoc
+                onSaveLoc = nil
+                lock.unlock()
+                exp?.fulfill()
+            }
+            func recordConfig() {
+                lock.lock()
+                configCount += 1
+                lock.unlock()
+            }
+            func snapshot() -> (Int, Int) {
+                lock.lock(); defer { lock.unlock() }
+                return (saveLocCount, configCount)
+            }
+        }
+        let dual = DualCounter()
+        let scope = UserscriptsNativeHost.notificationScope(for: realWS)
+        let obsQueue = OperationQueue()
+        obsQueue.maxConcurrentOperationCount = 1
+        let saveObs = DistributedNotificationCenter.default().addObserver(
+            forName: UserscriptsNativeHost.saveLocationChangedNotification,
+            object: scope,
+            queue: obsQueue
+        ) { _ in dual.recordSaveLoc() }
+        let cfgObs = DistributedNotificationCenter.default().addObserver(
+            forName: UserscriptsNativeHost.configChangedNotification,
+            object: scope,
+            queue: obsQueue
+        ) { _ in dual.recordConfig() }
+        defer {
+            DistributedNotificationCenter.default().removeObserver(saveObs)
+            DistributedNotificationCenter.default().removeObserver(cfgObs)
+        }
+
+        let saveExp = expectation(description: "setSaveLocation 仅触发一次 saveLocationChangedNotification")
+        dual.onSaveLoc = saveExp
+        let host = UserscriptsNativeHost(workspaceRoot: realWS)
+        try host.setSaveLocation(customDir)
+        await fulfillment(of: [saveExp], timeout: 3.0)
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        let counts = dual.snapshot()
+        XCTAssertEqual(counts.0, 1)
+        XCTAssertEqual(counts.1, 0, "setSaveLocation 不应同时叠加发送 configChangedNotification")
+    }
 }

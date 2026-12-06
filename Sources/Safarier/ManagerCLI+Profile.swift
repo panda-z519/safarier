@@ -252,6 +252,13 @@ extension ManagerCLI {
         let name = args.value("--name") ?? Profile.duplicateName(for: source.name, existing: existing)
         let copy = source.duplicated(name: name)
         try workspace.profiles.insert(copy)
+        do {
+            try workspace.cloneExtensionScopes(from: source.id, to: copy.id)
+        } catch {
+            _ = try? workspace.profiles.delete(id: copy.id)
+            workspace.removeRunnerArtifacts(for: copy.id)
+            throw error
+        }
         print(copy.id.uuidString)
         print(L10n.text(
             "已复制「%@」为「%@」（%@，SPI %@，不含网站数据）",

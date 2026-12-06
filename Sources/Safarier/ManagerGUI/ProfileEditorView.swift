@@ -181,6 +181,12 @@ struct ProfileEditorView: View {
                     Button(original == nil ? L10n.text("创建") : L10n.text("保存")) { save() }
                         .keyboardShortcut(.defaultAction)
                         .disabled(editor.values.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (inline && !editor.hasChanges))
+                } else {
+                    // 占位以保持与常规/环境/隐私标签及左侧底栏完全一致的 0pt 底栏高度
+                    Button("保存") {}
+                        .hidden()
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
             }
             .padding(16)
@@ -188,22 +194,6 @@ struct ProfileEditorView: View {
         .frame(width: inline ? nil : 580, height: inline ? nil : 600)
         .disabled(editor.isSaving)
         .interactiveDismissDisabled(editor.isSaving)
-        .toolbar {
-            if inline, let original {
-                ToolbarItemGroup(placement: .primaryAction) {
-                    Button { model.duplicate(original) } label: {
-                        Label("复制环境", systemImage: "plus.square.on.square")
-                    }
-                    .help("复制环境（不复制网站数据）")
-                    .disabled(editor.hasChanges || editor.isSaving)
-                    Button { model.launch(original) } label: {
-                        Label("启动浏览器", systemImage: "play.fill")
-                    }
-                    .help(editor.hasChanges ? L10n.text("请先保存或还原修改") : L10n.text("启动浏览器"))
-                    .disabled(model.runState(original.id) != .stopped || editor.hasChanges || editor.isSaving)
-                }
-            }
-        }
         .onChange(of: [editor.values.name, editor.values.languages, editor.values.timeZone]) { editor.errorText = nil }
         .onChange(of: editor.values.startupTabs) { editor.errorText = nil }
         .onChange(of: editor.values.subscriptionID) {
@@ -340,6 +330,7 @@ struct ProfileEditorView: View {
                             Image(systemName: "character.bubble")
                         }
                         .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
                         .fixedSize()
                         .help("常用语言")
                     }
@@ -545,6 +536,7 @@ struct TimeZoneMenu: View {
             Image(systemName: "globe")
         }
         .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
         .fixedSize()
         .help("选择时区")
     }

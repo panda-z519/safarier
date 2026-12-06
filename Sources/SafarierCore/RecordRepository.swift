@@ -1,5 +1,4 @@
 import Foundation
-import Darwin
 
 /// 可落盘、可校验的记录。
 public protocol ValidatableRecord: Codable, Identifiable, Sendable where ID == UUID {
@@ -17,19 +16,24 @@ public enum RepositoryError: Error, Equatable {
 /// 基于 `JSONDocumentStore` 的通用 CRUD。每次操作都 load → 改 → save，不做缓存。
 public final class RecordRepository<Record: ValidatableRecord>: @unchecked Sendable {
     private let store: JSONDocumentStore<Record>
-    private let lock = NSLock()
+    private let fileLock: AdvisoryFileLock
 
     public init(store: JSONDocumentStore<Record>) {
         self.store = store
+        self.fileLock = AdvisoryFileLock(lockURL: store.fileURL.appendingPathExtension("lock"))
     }
 
     /// 保持文件里的顺序。
     public func all() throws -> [Record] {
-        try locked { try store.load() }
+        try fileLock.withLock(exclusive: false, createIfMissing: false) {
+            try store.load()
+        }
     }
 
     public func record(id: UUID) throws -> Record? {
-        try locked { try store.load().first { $0.id == id } }
+        try fileLock.withLock(exclusive: false, createIfMissing: false) {
+            try store.load().first { $0.id == id }
+        }
     }
 
     /// `check` 在文件锁内拿到写入前的全部记录，用于跨记录的约束；抛错时不写入。
@@ -100,28 +104,12 @@ public final class RecordRepository<Record: ValidatableRecord>: @unchecked Senda
     /// 在同一把文件锁内完成读取、修改和保存；修改失败不写回。
     /// JSON 原子替换会改变 inode，因此锁独立文件，且不在解锁后删除它。
     private func mutate<T>(_ body: (inout [Record]) throws -> T) throws -> T {
-        try locked {
-            let url = store.fileURL.appendingPathExtension("lock")
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let fd = open(url.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
-            guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: url.path]) }
-            defer { close(fd) }
-            while flock(fd, LOCK_EX) != 0 {
-                if errno == EINTR { continue }
-                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: url.path])
-            }
-            defer { flock(fd, LOCK_UN) }
+        try fileLock.withLock(exclusive: true, createIfMissing: true) {
             var records = try store.load()
             let result = try body(&records)
             try store.save(records)
             return result
         }
-    }
-
-    private func locked<T>(_ body: () throws -> T) rethrows -> T {
-        lock.lock()
-        defer { lock.unlock() }
-        return try body()
     }
 }
 

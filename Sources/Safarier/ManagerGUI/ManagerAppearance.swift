@@ -169,6 +169,7 @@ enum ManagerColorTheme: String, CaseIterable, Identifiable, Sendable {
             return ManagerAppearancePalette(
                 usesSystemChrome: true,
                 windowBackground: Color(nsColor: .windowBackgroundColor),
+                canvasBackground: isDark ? Color.black.opacity(0.16) : Color(red: 0.961, green: 0.965, blue: 0.973),
                 sidebarBackground: .clear,
                 sidebarBottomBarBackground: Color(nsColor: .windowBackgroundColor),
                 cardBackground: Color(nsColor: .controlBackgroundColor),
@@ -182,6 +183,8 @@ enum ManagerColorTheme: String, CaseIterable, Identifiable, Sendable {
                 hoverBackground: Color.primary.opacity(isDark ? 0.08 : 0.055),
                 accentColor: Color.accentColor,
                 accentForeground: .white,
+                accentSoftBackground: Color.accentColor.opacity(isDark ? 0.20 : 0.11),
+                floatingShadowColor: Color.black.opacity(isDark ? 0.45 : 0.14),
                 selectedRowBackground: selectedBg,
                 selectedRowBorder: .clear,
                 selectedRowShadow: .clear,
@@ -200,6 +203,13 @@ enum ManagerColorTheme: String, CaseIterable, Identifiable, Sendable {
                 warningBadgeText: isDark ? Color(red: 0.99, green: 0.78, blue: 0.38) : Color(red: 0.62, green: 0.27, blue: 0.02),
                 warningBadgeBackground: Color(red: 0.92, green: 0.55, blue: 0.06).opacity(isDark ? 0.22 : 0.14),
                 warningBadgeBorder: Color(red: 0.92, green: 0.55, blue: 0.06).opacity(isDark ? 0.38 : 0.30),
+                dangerBadgeText: isDark ? Color(red: 1.0, green: 0.62, blue: 0.62) : Color(red: 0.68, green: 0.09, blue: 0.09),
+                dangerBadgeFill: isDark
+                    ? Color(red: 0.94, green: 0.27, blue: 0.27).opacity(0.20)
+                    : Color(red: 0.86, green: 0.15, blue: 0.15).opacity(0.12),
+                dangerBadgeStroke: isDark
+                    ? Color(red: 0.94, green: 0.27, blue: 0.27).opacity(0.38)
+                    : Color(red: 0.86, green: 0.15, blue: 0.15).opacity(0.28),
                 runningDotColor: Color(red: 0.133, green: 0.773, blue: 0.369),
                 startingDotColor: .orange
             )
@@ -210,6 +220,7 @@ enum ManagerColorTheme: String, CaseIterable, Identifiable, Sendable {
             return ManagerAppearancePalette(
                 usesSystemChrome: false,
                 windowBackground: base.surface,
+                canvasBackground: base.surface,
                 sidebarBackground: Color(red: 0.980, green: 0.984, blue: 0.992),
                 sidebarBottomBarBackground: Color(red: 0.969, green: 0.976, blue: 0.988),
                 cardBackground: .white,
@@ -223,6 +234,8 @@ enum ManagerColorTheme: String, CaseIterable, Identifiable, Sendable {
                 hoverBackground: ink.opacity(0.045),
                 accentColor: blue,
                 accentForeground: .white,
+                accentSoftBackground: blue.opacity(0.11),
+                floatingShadowColor: ink.opacity(0.14),
                 selectedRowBackground: active ? ink : Color(red: 0.894, green: 0.914, blue: 0.945),
                 selectedRowBorder: .clear,
                 selectedRowShadow: .clear,
@@ -241,6 +254,9 @@ enum ManagerColorTheme: String, CaseIterable, Identifiable, Sendable {
                 warningBadgeText: Color(red: 0.608, green: 0.263, blue: 0.031),
                 warningBadgeBackground: Color(red: 0.996, green: 0.941, blue: 0.835),
                 warningBadgeBorder: Color(red: 0.969, green: 0.780, blue: 0.451),
+                dangerBadgeText: Color(red: 0.651, green: 0.094, blue: 0.125),
+                dangerBadgeFill: Color(red: 0.996, green: 0.886, blue: 0.886),
+                dangerBadgeStroke: Color(red: 0.969, green: 0.631, blue: 0.631),
                 runningDotColor: Color(red: 0.133, green: 0.773, blue: 0.369),
                 startingDotColor: .orange
             )
@@ -250,6 +266,7 @@ enum ManagerColorTheme: String, CaseIterable, Identifiable, Sendable {
             return ManagerAppearancePalette(
                 usesSystemChrome: false,
                 windowBackground: base.surface,
+                canvasBackground: base.surface,
                 sidebarBackground: Color(red: 0.075, green: 0.110, blue: 0.192),
                 sidebarBottomBarBackground: Color(red: 0.090, green: 0.133, blue: 0.231),
                 cardBackground: Color(red: 0.106, green: 0.141, blue: 0.220),
@@ -263,6 +280,8 @@ enum ManagerColorTheme: String, CaseIterable, Identifiable, Sendable {
                 hoverBackground: Color.white.opacity(0.06),
                 accentColor: emerald,
                 accentForeground: Color(red: 0.024, green: 0.157, blue: 0.078), // #062814，与 #22C55E 对比度 > 7.8:1
+                accentSoftBackground: emerald.opacity(0.16),
+                floatingShadowColor: Color.black.opacity(0.55),
                 selectedRowBackground: Color(red: 0.145, green: 0.200, blue: 0.310),
                 selectedRowBorder: emerald.opacity(active ? 0.45 : 0.22),
                 selectedRowShadow: .clear,
@@ -281,6 +300,9 @@ enum ManagerColorTheme: String, CaseIterable, Identifiable, Sendable {
                 warningBadgeText: Color(red: 0.992, green: 0.812, blue: 0.349),
                 warningBadgeBackground: Color(red: 0.961, green: 0.580, blue: 0.043).opacity(0.20),
                 warningBadgeBorder: Color(red: 0.961, green: 0.580, blue: 0.043).opacity(0.38),
+                dangerBadgeText: Color(red: 0.988, green: 0.647, blue: 0.647),
+                dangerBadgeFill: Color(red: 0.937, green: 0.267, blue: 0.267).opacity(0.20),
+                dangerBadgeStroke: Color(red: 0.937, green: 0.267, blue: 0.267).opacity(0.40),
                 runningDotColor: emerald,
                 startingDotColor: Color(red: 0.984, green: 0.749, blue: 0.141)
             )
@@ -290,6 +312,7 @@ enum ManagerColorTheme: String, CaseIterable, Identifiable, Sendable {
             return ManagerAppearancePalette(
                 usesSystemChrome: false,
                 windowBackground: Color(red: 0.980, green: 0.973, blue: 0.953),
+                canvasBackground: Color(red: 0.961, green: 0.949, blue: 0.922),
                 sidebarBackground: base.surface,
                 sidebarBottomBarBackground: Color(red: 0.918, green: 0.894, blue: 0.847),
                 cardBackground: Color(red: 1.0, green: 0.992, blue: 0.976),
@@ -303,6 +326,8 @@ enum ManagerColorTheme: String, CaseIterable, Identifiable, Sendable {
                 hoverBackground: Color(red: 0.153, green: 0.133, blue: 0.106).opacity(0.05),
                 accentColor: terracotta,
                 accentForeground: .white,
+                accentSoftBackground: terracotta.opacity(0.12),
+                floatingShadowColor: Color(red: 0.267, green: 0.204, blue: 0.133).opacity(0.16),
                 selectedRowBackground: .white,
                 selectedRowBorder: Color(red: 0.851, green: 0.725, blue: 0.608),
                 selectedRowShadow: Color(red: 0.267, green: 0.204, blue: 0.133).opacity(0.10),
@@ -321,6 +346,9 @@ enum ManagerColorTheme: String, CaseIterable, Identifiable, Sendable {
                 warningBadgeText: Color(red: 0.592, green: 0.247, blue: 0.047),
                 warningBadgeBackground: Color(red: 0.988, green: 0.929, blue: 0.831),
                 warningBadgeBorder: Color(red: 0.906, green: 0.729, blue: 0.467),
+                dangerBadgeText: Color(red: 0.631, green: 0.133, blue: 0.118),
+                dangerBadgeFill: Color(red: 0.988, green: 0.894, blue: 0.875),
+                dangerBadgeStroke: Color(red: 0.894, green: 0.612, blue: 0.576),
                 runningDotColor: Color(red: 0.231, green: 0.510, blue: 0.345),
                 startingDotColor: Color(red: 0.851, green: 0.467, blue: 0.024)
             )
@@ -347,6 +375,7 @@ enum ManagerColorTheme: String, CaseIterable, Identifiable, Sendable {
 struct ManagerAppearancePalette {
     let usesSystemChrome: Bool
     let windowBackground: Color
+    let canvasBackground: Color
     let sidebarBackground: Color
     let sidebarBottomBarBackground: Color
     let cardBackground: Color
@@ -360,6 +389,8 @@ struct ManagerAppearancePalette {
     let hoverBackground: Color
     let accentColor: Color
     let accentForeground: Color
+    let accentSoftBackground: Color
+    let floatingShadowColor: Color
     let selectedRowBackground: Color
     let selectedRowBorder: Color
     let selectedRowShadow: Color
@@ -378,6 +409,9 @@ struct ManagerAppearancePalette {
     let warningBadgeText: Color
     let warningBadgeBackground: Color
     let warningBadgeBorder: Color
+    let dangerBadgeText: Color
+    let dangerBadgeFill: Color
+    let dangerBadgeStroke: Color
     let runningDotColor: Color
     let startingDotColor: Color
 }
@@ -506,6 +540,7 @@ struct SemanticStatusBadge: View {
     enum Tone {
         case positive
         case warning
+        case danger
         case neutral
     }
 
@@ -521,6 +556,8 @@ struct SemanticStatusBadge: View {
             return (palette.positiveBadgeText, palette.positiveBadgeBackground, palette.positiveBadgeBorder)
         case .warning:
             return (palette.warningBadgeText, palette.warningBadgeBackground, palette.warningBadgeBorder)
+        case .danger:
+            return (palette.dangerBadgeText, palette.dangerBadgeFill, palette.dangerBadgeStroke)
         case .neutral:
             return (palette.secondaryText, palette.cardSecondaryBackground, palette.borderColor)
         }
