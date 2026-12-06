@@ -4,7 +4,7 @@
   <p><strong>The Native Safari Multi-Environment Browser for macOS</strong></p>
   <p>Run dozens of isolated accounts side-by-side — powered by Apple's real Safari engine, Safari Private Browsing protection, 34 authentic Mac hardware presets, and built-in global proxy routing.</p>
   <p>
-    <a href="https://github.com/panda-z519/safarier/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.13-0A84FF?style=flat-square" alt="Release v1.5.13" /></a>
+    <a href="https://github.com/panda-z519/safarier/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.14-0A84FF?style=flat-square" alt="Release v1.5.14" /></a>
     <img src="https://img.shields.io/badge/macOS-14.0%2B-1d1d1f?style=flat-square&logo=apple" alt="macOS 14.0+" />
     <img src="https://img.shields.io/badge/Apple%20Silicon%20%26%20Intel-Universal-34C759?style=flat-square" alt="Universal" />
     <img src="https://img.shields.io/badge/Engine-Native%20Safari-007AFF?style=flat-square&logo=safari" alt="Native Safari" />
@@ -35,7 +35,7 @@ This fork tracks upstream [Cd1s/safarier](https://github.com/Cd1s/safarier) (syn
 | **Decoupled Sidebar Styles, Color Themes & Network Workbench** | Choose 4 sidebar styles (**Classic Native**, **Group Pills**, **Drawer Cards**, **Compact Geek**) independently from 4 color themes (**Follow System**, **Apple Blue**, **Dark Console**, **Warm Paper**) via the toolbar palette popover while keeping the detail form untouched; adds live sidebar search, keyboard navigation, a dedicated Proxies & Subscriptions workbench from the aligned footer bar, and points in-app updates / Homebrew Cask to this fork (`panda-z519/safarier`). | Local fork feature (tested) |
 | **Window Undo (`⌘Z`) & Navigation Performance** | Restores closed multi-tab or single-tab standalone windows as independent windows via `⌘Z` / `⇧⌘T` with original tab order, selection, and lazy background tab loading (prioritizing text editing undo in address/find bars and web inputs); reduces main-thread stalls via debounced async history writes, lazy start page construction, differential address bar & `CALayer` progress updates, and cached runtime signature verification. | PR submitted: [Cd1s/safarier#55](https://github.com/Cd1s/safarier/pull/55) (reviewed & tested, awaiting merge) |
 | **Reliable In-App Update & Language Relaunch** | Dismisses blocking sheets/modals before terminating on relaunch (with lock-safe fallback exit), waits for the old process PID to exit before opening the updated bundle while forwarding `SAFARIER_HOME` and saved UI language, cleans up temporary update archives before exit, guards against concurrent installs, fixes a startup language relaunch lock race, and suppresses false update banners in dev/test builds. | Local fork fix (tested) |
-| **Native WebExtensions, Local Discovery & Userscripts Host** | Built on Apple's public `WKWebExtension` API (macOS 15.4+) with multi-format (folder / `.app` / `.appex` / `.zip` / `.crx`) secure import and atomic in-place upgrades; adds a dedicated Extensions Workspace, deduplicated local Safari/Chromium discovery with one-click folder authorization, global defaults with per-profile disable overrides, native-positioned Safari toolbar actions/popups/hot-toggle sheet, `safarier ext` CLI, full Userscripts native messaging host (auto-detecting and drag-linking existing scripts folders, strictly blocking direct remote fetches under proxies), 4-tab profile editor rework, and EN/RU localization. | Local fork feature (tested, not yet submitted upstream) |
+| **Native WebExtensions, Local Discovery & Userscripts Host** | Built on Apple's public `WKWebExtension` API (macOS 15.4+) with multi-format (folder / `.app` / `.appex` / `.zip` / `.crx`) secure import and atomic in-place upgrades; adds a dedicated Master-Detail Extensions Hub (compatibility & permission diagnostics, grouped batch toggles, deep-link jump from profiles), deduplicated local Safari/Chromium discovery with one-click folder authorization, global defaults with per-profile disable overrides, native-positioned Safari toolbar actions/popups/hot-toggle sheet, `safarier ext` CLI, full Chrome extension compatibility & Userscripts per-profile isolation (`inheritGlobal` / `allowlistOnly` + Fail-Closed proxied remote fetch), a noise-reduced sidebar with a 4-icon grouped footer dock, and EN/RU localization. | Local fork feature (tested, not yet submitted upstream) |
 | **GitHub Actions Tag-Based Release Workflow** | Automatically builds and publishes Apple Silicon, Intel, and Universal packages with SHA-256 checksums on `vX.Y.Z` tag pushes or manual dispatch, with selectable macOS runners. | Not submitted (fork release automation) |
 
 ---
@@ -75,9 +75,9 @@ Choose the package for your Mac from [GitHub Releases](https://github.com/panda-
 
 | Edition | Recommended For | Download Package |
 |---|---|---|
-| **Apple Silicon** | Mac with **Apple Silicon** chip | [**`Safarier-v1.5.13-macOS-arm64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
-| **Intel** | Intel-based Mac | [**`Safarier-v1.5.13-macOS-x86_64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
-| **Universal** | Works on both Apple Silicon & Intel Macs | [**`Safarier-v1.5.13-macOS-universal.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Apple Silicon** | Mac with **Apple Silicon** chip | [**`Safarier-v1.5.14-macOS-arm64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Intel** | Intel-based Mac | [**`Safarier-v1.5.14-macOS-x86_64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Universal** | Works on both Apple Silicon & Intel Macs | [**`Safarier-v1.5.14-macOS-universal.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
 
 1. Unzip the downloaded file and drag **`Safarier.app`** into your **`Applications`** folder.
 2. If macOS prompts that the app cannot be verified on first launch, run this single command in Terminal:
