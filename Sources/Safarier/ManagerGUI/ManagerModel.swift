@@ -77,23 +77,21 @@ final class ManagerModel: ObservableObject {
     @Published private(set) var subscriptions: [Subscription] = []
     /// 扩展库与发现状态（读写逻辑集中在 `ManagerModel+Extensions.swift`）。
     @Published var extensions: [SafarierExtensionRecord] = []
-    @Published private(set) var profileDetailTabs: [UUID: ProfileDetailTab] = [:]
     @Published var extensionsWorkspaceTab: ExtensionsWorkspaceTab = .installed
     @Published var selectedExtensionID: UUID?
     @Published var discoveredExtensions: [DiscoveredLocalExtension] = []
-    @Published var restrictedExtensionSources: [RestrictedLocalExtensionSource] = []
     @Published var isDiscoveringExtensions = false
     @Published var hasCompletedExtensionDiscovery = false
     @Published var lastExtensionDiscoveryDurationMs: Int?
     @Published var userscriptsDirectoryStatus: UserscriptsDirectoryStatus?
     @Published var userscriptsList: [ParsedUserscriptFile] = []
     @Published var userscriptsSettings: UserscriptsHostSettings = UserscriptsHostSettings()
+    @Published var userscriptsNativeState: NativeSafariUserscriptsState = .notAvailable
     @Published var isLoadingUserscripts = false
     @Published var isImportingExtension = false
     @Published var isBatchUpgradingExtensions = false
     @Published var importingExtensionIDs: Set<String> = []
     @Published var extensionBanner: ExtensionActionBanner?
-    @Published var authorizedExtensionScanDirectories: [URL] = []
     @Published private(set) var running: Set<UUID> = []
     @Published private(set) var starting: Set<UUID> = []
     /// 正在拉取的订阅。
@@ -124,12 +122,6 @@ final class ManagerModel: ObservableObject {
         return editor
     }
 
-    func detailTab(for profileID: UUID) -> ProfileDetailTab { profileDetailTabs[profileID] ?? .general }
-
-    func setDetailTab(_ tab: ProfileDetailTab, for profileID: UUID) {
-        if profileDetailTabs[profileID] != tab { profileDetailTabs[profileID] = tab }
-    }
-
     private func requireSavedProfile(_ profile: Profile) -> Bool {
         guard let editor = profileEditors[profile.id], editor.hasChanges || editor.isSaving else { return true }
         message = Message(title: L10n.text("环境还有未保存的修改"), detail: L10n.text("请先在详情页保存或还原修改。"))
@@ -138,7 +130,7 @@ final class ManagerModel: ObservableObject {
 
     private var didCheckForUpdate = false
     private var orphanCleanupTask: Task<Void, Never>?
-    let extensionDiscoveryReport: @Sendable ([URL]) -> LocalExtensionDiscoveryReport
+    let extensionDiscoveryReport: @Sendable () -> LocalExtensionDiscoveryReport
     var discoveryTask: Task<Void, Never>?
     var discoveryGeneration: UInt64 = 0
     private var monitor: Timer?
@@ -163,7 +155,7 @@ final class ManagerModel: ObservableObject {
          nodeTester: ProxyConnectionTester.NodeTest? = nil,
          nodeBatchTester: ProxyConnectionTester.NodeBatchTest? = nil,
          extensionDiscovery: (@Sendable () -> [DiscoveredLocalExtension])? = nil,
-         extensionDiscoveryReport: (@Sendable ([URL]) -> LocalExtensionDiscoveryReport)? = nil) {
+         extensionDiscoveryReport: (@Sendable () -> LocalExtensionDiscoveryReport)? = nil) {
         self.workspace = workspace
         self.userscriptsHost = UserscriptsNativeHost(workspaceRoot: workspace.root)
         self.credentials = credentials
@@ -172,7 +164,6 @@ final class ManagerModel: ObservableObject {
             extensionDiscovery: extensionDiscovery,
             extensionDiscoveryReport: extensionDiscoveryReport
         )
-        self.authorizedExtensionScanDirectories = Self.loadAuthorizedExtensionScanDirectories(for: workspace)
         if let nodeBatchTester { self.nodeBatchTester = nodeBatchTester }
         else if let nodeTester {
             self.nodeBatchTester = { nodes, update in
@@ -218,8 +209,6 @@ final class ManagerModel: ObservableObject {
                     profileEditors.removeValue(forKey: id)
                 }
             }
-            let validProfileIDs = Set(profiles.map(\.id))
-            profileDetailTabs = profileDetailTabs.filter { validProfileIDs.contains($0.key) }
             if profiles != self.profiles { self.profiles = profiles }
             if profileGroups != self.profileGroups { self.profileGroups = profileGroups }
             if proxies != self.proxies {

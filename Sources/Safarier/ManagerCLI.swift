@@ -62,7 +62,7 @@ enum ManagerCLI {
            多条用换行分隔，也可以是 Base64；- 表示从标准输入读）。直接给的链接保存在元数据目录的 subscriptions-inline/ 里，
            sub update 时重新读它。订阅里 hysteria2 等暂不支持的协议会跳过，其余节点照常导入。
     ext：全部子命令的 --profile 均支持传入环境 UUID 或名称，且 --global 与 --profile 互斥；
-           ext add 支持目录、.app、.appex、.zip、.xpi、.crx（--force 允许同版本覆盖重装）；ext info 查看元数据与兼容性体检；
+           ext add 支持目录、.app、.appex、.zip（--force 允许同版本覆盖重装）；ext info 查看元数据与权限摘要；
            ext userscripts 管理脚本运行模式与按环境/全局启停。
     profile clone：复制全部设置到新环境（新 ID，不复制 Cookie 等网站数据），默认名字加「副本」。
     前置连接：本机 → 前置代理/节点 → 当前代理 → 网站。仅支持两跳；--upstream-proxy none 清除前置。

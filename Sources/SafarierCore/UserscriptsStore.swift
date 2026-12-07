@@ -18,8 +18,16 @@ internal final class UserscriptsStore: @unchecked Sendable {
     let fileManager: FileManager
     var maxRequireCacheEntryBytes, maxRequireCacheTotalBytes: Int
 
+    private struct NativeStateCacheEntry {
+        let sourcePath: String
+        let modificationDate: Date?
+        let fileSize: Int?
+        let state: NativeSafariUserscriptsState
+    }
+
     private let fileLock: AdvisoryFileLock
     private var scriptsCache: ScriptsCacheEntry?
+    private var nativeStateCache: NativeStateCacheEntry?
     private var lastKnownGoodSettings: UserscriptsHostSettings?
     private(set) var scriptsCacheHitCount: Int = 0
 
@@ -104,6 +112,12 @@ internal final class UserscriptsStore: @unchecked Sendable {
         guard var settings = try? loadSettingsStrictUnlocked() else { return }
         var changed = false
 
+        if let policy = settings.globalScriptPolicies.removeValue(forKey: oldName) {
+            if let newName {
+                settings.globalScriptPolicies[newName] = policy
+            }
+            changed = true
+        }
         var disabled = Set(settings.disabledFilenames)
         if disabled.remove(oldName) != nil {
             if let newName { disabled.insert(newName) }
@@ -136,12 +150,12 @@ internal final class UserscriptsStore: @unchecked Sendable {
         }
     }
 
-    /// 重装脚本时仅清理全局禁用列表中的旧记录，不触碰任何白名单模式环境的启用集合。
+    /// 重装脚本时仅清理全局禁用策略中的旧记录，不触碰任何白名单模式环境的启用集合。
     func clearGlobalDisabledFilenameUnlocked(_ filename: String) {
         guard var settings = try? loadSettingsStrictUnlocked() else { return }
-        var disabled = Set(settings.disabledFilenames)
-        guard disabled.remove(filename) != nil else { return }
-        settings.disabledFilenames = disabled.sorted()
+        guard settings.globalPolicy(for: filename) == .forceDisabled else { return }
+        settings.globalScriptPolicies.removeValue(forKey: filename)
+        settings.disabledFilenames = settings.disabledFilenames.filter { $0 != filename }
         try? saveSettingsUnlocked(settings)
     }
 
@@ -211,7 +225,168 @@ internal final class UserscriptsStore: @unchecked Sendable {
             settings.saveLocationPath = standardized.path
             try saveSettingsUnlocked(settings)
             scriptsCache = nil
+            nativeStateCache = nil
         }
+    }
+
+    @discardableResult
+    func setNativeStateDirectory(_ directoryURL: URL) throws -> (UserscriptsHostSettings, NativeSafariUserscriptsState) {
+        var isDir: ObjCBool = false
+        let standardized = directoryURL.standardizedFileURL
+        guard fileManager.fileExists(atPath: standardized.path, isDirectory: &isDir), isDir.boolValue else {
+            throw CocoaError(.fileReadNoSuchFile)
+        }
+        return try withLock {
+            var settings = try loadSettingsStrictUnlocked()
+            settings.nativeStateDirectoryPath = standardized.path
+            try saveSettingsUnlocked(settings)
+            nativeStateCache = nil
+            let nativeState = readNativeSafariScriptStateUnlocked(settings: settings)
+            return (settings, nativeState)
+        }
+    }
+
+    // MARK: - 原生 Safari Userscripts 单脚本状态只读探测（带 mtime 缓存）
+
+    func readNativeSafariScriptState() -> NativeSafariUserscriptsState {
+        (try? withReadOnlyLock {
+            readNativeSafariScriptStateUnlocked()
+        }) ?? .notAvailable
+    }
+
+    func readNativeSafariScriptStateUnlocked(settings overrideSettings: UserscriptsHostSettings? = nil) -> NativeSafariUserscriptsState {
+        let settings = overrideSettings ?? ((try? loadSettingsStrictUnlocked()) ?? lastKnownGoodSettings ?? UserscriptsHostSettings())
+        let scriptsDir = (try? resolveScriptsDirectoryUnlocked(allowSideEffects: false)) ?? defaultScriptsDirectory
+        let lib = homeDirectory.appendingPathComponent("Library", isDirectory: true)
+        let defaultContainerDocs = lib.appendingPathComponent("Containers/com.userscripts.macos/Data/Documents", isDirectory: true)
+        let defaultGroupPrefs = lib.appendingPathComponent(
+            "Group Containers/J74Q8V8V8N.com.userscripts.macos/Library/Preferences/J74Q8V8V8N.com.userscripts.macos.plist",
+            isDirectory: false
+        )
+
+        var candidateFiles: [(url: URL, label: String)] = []
+        if let customPath = settings.nativeStateDirectoryPath?.trimmingCharacters(in: .whitespacesAndNewlines), !customPath.isEmpty {
+            let customURL = URL(fileURLWithPath: customPath, isDirectory: true)
+            candidateFiles.append((customURL.appendingPathComponent("manifest.json"), "已授权原生目录"))
+            candidateFiles.append((customURL.appendingPathComponent("scripts/manifest.json"), "已授权原生目录"))
+            candidateFiles.append((customURL.appendingPathComponent("Data/Documents/manifest.json"), "已授权原生容器"))
+            candidateFiles.append((customURL.appendingPathComponent("Data/Documents/scripts/manifest.json"), "已授权原生容器"))
+            candidateFiles.append((customURL.appendingPathComponent("Documents/manifest.json"), "已授权原生容器"))
+            candidateFiles.append((customURL.appendingPathComponent("Documents/scripts/manifest.json"), "已授权原生容器"))
+            candidateFiles.append((customURL.appendingPathComponent("Library/Preferences/J74Q8V8V8N.com.userscripts.macos.plist"), "已授权原生偏好"))
+            candidateFiles.append((customURL.appendingPathComponent("J74Q8V8V8N.com.userscripts.macos.plist"), "已授权原生偏好"))
+        }
+        candidateFiles.append((scriptsDir.appendingPathComponent("manifest.json"), "脚本目录 manifest.json"))
+        candidateFiles.append((scriptsDir.deletingLastPathComponent().appendingPathComponent("manifest.json"), "脚本上级 manifest.json"))
+        candidateFiles.append((defaultContainerDocs.appendingPathComponent("manifest.json"), "原生 Userscripts 容器"))
+        candidateFiles.append((defaultContainerDocs.appendingPathComponent("scripts/manifest.json"), "原生 Userscripts 容器"))
+        candidateFiles.append((defaultGroupPrefs, "原生 Userscripts 偏好"))
+
+        var sawPermissionDenied = false
+        for candidate in candidateFiles {
+            let result = inspectNativeStateFile(candidate.url, label: candidate.label)
+            switch result {
+            case .synced(let state):
+                return state
+            case .permissionDenied:
+                sawPermissionDenied = true
+            case .notFound:
+                continue
+            }
+        }
+
+        if !sawPermissionDenied {
+            let probe = probeNativeContainerAccess()
+            if probe.0 {
+                sawPermissionDenied = true
+            }
+        }
+
+        if sawPermissionDenied {
+            let suggested = fileManager.fileExists(atPath: defaultContainerDocs.path)
+                ? defaultContainerDocs
+                : lib.appendingPathComponent("Containers/com.userscripts.macos", isDirectory: true)
+            return NativeSafariUserscriptsState(
+                status: .permissionRequired,
+                disabledFilenames: [],
+                sourceDescription: nil,
+                suggestedAuthorizationDirectory: suggested
+            )
+        }
+        return .notAvailable
+    }
+
+    private enum NativeFileProbeResult {
+        case synced(NativeSafariUserscriptsState)
+        case permissionDenied
+        case notFound
+    }
+
+    private func inspectNativeStateFile(_ url: URL, label: String) -> NativeFileProbeResult {
+        let std = url.standardizedFileURL
+        do {
+            let values = try std.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey])
+            guard values.isRegularFile == true else { return .notFound }
+            if let cached = nativeStateCache,
+               cached.sourcePath == std.path,
+               cached.modificationDate == values.contentModificationDate,
+               cached.fileSize == values.fileSize {
+                return .synced(cached.state)
+            }
+            let data = try Data(contentsOf: std)
+            guard let disabled = Self.parseNativeDisabledFilenames(from: data, fileExtension: std.pathExtension.lowercased()) else {
+                return .notFound
+            }
+            let state = NativeSafariUserscriptsState(
+                status: .synced,
+                disabledFilenames: disabled,
+                sourceDescription: label,
+                suggestedAuthorizationDirectory: nil
+            )
+            nativeStateCache = NativeStateCacheEntry(
+                sourcePath: std.path,
+                modificationDate: values.contentModificationDate,
+                fileSize: values.fileSize,
+                state: state
+            )
+            return .synced(state)
+        } catch {
+            if FileSystemSecurity.isPermissionDeniedError(error) {
+                return .permissionDenied
+            }
+            return .notFound
+        }
+    }
+
+    /// 兼容解析原版 Safari Userscripts 的 `manifest.json`（含 `disabled: [...]`）与偏好 `.plist` 中的禁用脚本列表。
+    static func parseNativeDisabledFilenames(from data: Data, fileExtension: String) -> Set<String>? {
+        if fileExtension == "json" {
+            let cleaned = WebExtensionManifest.strippingUTF8BOM(data)
+            guard let object = try? JSONSerialization.jsonObject(with: cleaned) as? [String: Any] else { return nil }
+            if let disabled = object["disabled"] as? [String] {
+                return Set(disabled.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+            }
+            // 原版 manifest.json 含 settings / blacklist / declarativeNetRequest 之一但 disabled 缺省时视为 0 个禁用。
+            if object["settings"] != nil || object["blacklist"] != nil {
+                return []
+            }
+            return nil
+        }
+
+        if fileExtension == "plist" {
+            guard let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else { return nil }
+            for key in ["disabled", "disabledScripts", "US_DISABLED_SCRIPTS", "disabledFilenames"] {
+                if let list = plist[key] as? [String] {
+                    return Set(list.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+                }
+            }
+            if let manifestDict = plist["manifest"] as? [String: Any],
+               let list = manifestDict["disabled"] as? [String] {
+                return Set(list.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+            }
+            return nil
+        }
+        return nil
     }
 
     // MARK: - 统一脚本加载与 mtime 内存缓存

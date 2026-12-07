@@ -1215,4 +1215,111 @@ final class UserscriptsNativeHostTests: XCTestCase {
         XCTAssertEqual(counts.0, 1)
         XCTAssertEqual(counts.1, 0, "setSaveLocation 不应同时叠加发送 configChangedNotification")
     }
+
+    func testNativeSafariSyncThreeTierPolicyStateMatrixAndFallback() async throws {
+        let wsRoot = tempRoot.appendingPathComponent("ws-native-sync", isDirectory: true)
+        let fakeHome = tempRoot.appendingPathComponent("home-native-sync", isDirectory: true)
+        let scriptsDir = tempRoot.appendingPathComponent("shared-scripts", isDirectory: true)
+        try FileManager.default.createDirectory(at: wsRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: scriptsDir, withIntermediateDirectories: true)
+
+        for name in ["Alpha", "Beta", "Gamma", "Delta"] {
+            let content = """
+            // ==UserScript==
+            // @name \(name)
+            // @match https://example.com/*
+            // ==/UserScript==
+            console.log("\(name)");
+            """
+            try Data(content.utf8).write(to: scriptsDir.appendingPathComponent("\(name).user.js"))
+        }
+
+        let profileA = UUID()
+        let profileB = UUID()
+        let globalHost = UserscriptsNativeHost(workspaceRoot: wsRoot, homeDirectory: fakeHome)
+        let hostA = UserscriptsNativeHost(workspaceRoot: wsRoot, profileID: profileA, homeDirectory: fakeHome)
+        let hostB = UserscriptsNativeHost(workspaceRoot: wsRoot, profileID: profileB, homeDirectory: fakeHome)
+        try globalHost.setSaveLocation(scriptsDir)
+
+        // 1. 原生状态不可用时，followNativeSafari 降级为默认启用
+        XCTAssertEqual(globalHost.nativeSafariState().status, .notAvailable)
+        XCTAssertTrue(globalHost.isScriptEnabled("Alpha.user.js", for: profileA))
+
+        // 2. 写入脚本目录同级 manifest.json 模拟原生 Safari 状态：禁用 Beta 与 Gamma
+        let nativeManifest = #"{"disabled":["Beta.user.js","Gamma.user.js"],"settings":{"active":"true"}}"#
+        try Data(nativeManifest.utf8).write(to: scriptsDir.appendingPathComponent("manifest.json"))
+
+        let synced = globalHost.nativeSafariState()
+        XCTAssertEqual(synced.status, .synced)
+        XCTAssertEqual(synced.disabledFilenames, ["Beta.user.js", "Gamma.user.js"])
+
+        // 跟随原生 Safari：Alpha 启用，Beta/Gamma 禁用
+        XCTAssertTrue(globalHost.isScriptEnabled("Alpha.user.js", for: profileA))
+        XCTAssertFalse(globalHost.isScriptEnabled("Beta.user.js", for: profileA))
+        XCTAssertFalse(globalHost.isScriptEnabled("Gamma.user.js", for: profileA))
+
+        // 3. 第 2 层全局策略覆盖原生：Beta 强制全局启用，Alpha 强制全局禁用
+        try globalHost.setGlobalScriptPolicy(.forceEnabled, filename: "Beta.user.js")
+        try globalHost.setGlobalScriptPolicy(.forceDisabled, filename: "Alpha.user.js")
+        XCTAssertTrue(globalHost.isScriptEnabled("Beta.user.js", for: profileA))
+        XCTAssertFalse(globalHost.isScriptEnabled("Alpha.user.js", for: profileA))
+
+        // 4. 第 3 层单环境覆写与恢复继承：Profile A 单独启用原生禁用的 Gamma
+        try hostA.setScriptEnabled(true, filename: "Gamma.user.js", for: profileA)
+        XCTAssertEqual(
+            hostA.loadSettings().scriptEffectiveSource("Gamma.user.js", for: profileA, nativeState: synced),
+            .profileOverrideEnabled
+        )
+        XCTAssertTrue(hostA.isScriptEnabled("Gamma.user.js", for: profileA))
+        XCTAssertFalse(hostB.isScriptEnabled("Gamma.user.js", for: profileB))
+
+        // 验证 REQ_USERSCRIPTS 在 Profile A 仅注入 Beta、Gamma、Delta（Alpha 已全局禁用）
+        let reqA = try await sendDict(hostA, ["name": "REQ_USERSCRIPTS", "url": "https://example.com/a", "isTop": true])
+        let jsA = try XCTUnwrap((reqA["files"] as? [String: Any])?["js"] as? [[String: Any]])
+        let injectedFilenames = Set(jsA.compactMap { ($0["scriptObject"] as? [String: Any])?["filename"] as? String })
+        XCTAssertEqual(injectedFilenames, ["Beta.user.js", "Gamma.user.js", "Delta.user.js"])
+
+        // 恢复继承后 Gamma 回到跟随原生 Safari（禁用）
+        try hostA.restoreProfileScriptInherit(filename: "Gamma.user.js", for: profileA)
+        XCTAssertFalse(hostA.isScriptEnabled("Gamma.user.js", for: profileA))
+        XCTAssertEqual(
+            hostA.loadSettings().scriptEffectiveSource("Gamma.user.js", for: profileA, nativeState: synced),
+            .nativeSafariDisabled
+        )
+
+        // 5. Profile B 白名单隔离：仅勾选 Alpha，即便全局禁用 Alpha 或原生启用 Delta 均不干扰白名单
+        try hostB.setProfileMode(.allowlistOnly, for: profileB, initialEnabledFilenames: ["Alpha.user.js"])
+        XCTAssertTrue(hostB.isScriptEnabled("Alpha.user.js", for: profileB))
+        XCTAssertFalse(hostB.isScriptEnabled("Beta.user.js", for: profileB))
+        XCTAssertFalse(hostB.isScriptEnabled("Delta.user.js", for: profileB))
+
+        // 6. 授权原生容器根目录（内含 Data/Documents/manifest.json）时应正确定位并同步原生状态
+        let containerRoot = tempRoot.appendingPathComponent("mock-native-container", isDirectory: true)
+        let containerDocs = containerRoot.appendingPathComponent("Data/Documents", isDirectory: true)
+        try FileManager.default.createDirectory(at: containerDocs, withIntermediateDirectories: true)
+        try #"{"disabled":["Delta.user.js"]}"#.write(
+            to: containerDocs.appendingPathComponent("manifest.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try hostA.setNativeStateDirectory(containerRoot)
+        let containerSynced = hostA.nativeSafariState()
+        XCTAssertEqual(containerSynced.status, .synced)
+        XCTAssertEqual(containerSynced.disabledFilenames, ["Delta.user.js"])
+
+        // 7. 解码同时含 legacy disabledFilenames 与显式 followNativeSafari 策略时，显式策略不得被旧字段覆写
+        let mixedJSON = """
+        {
+          "isActive": true,
+          "disabledFilenames": ["Gamma.user.js", "LegacyOnly.user.js"],
+          "globalScriptPolicies": {
+            "Gamma.user.js": "followNativeSafari"
+          }
+        }
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(UserscriptsHostSettings.self, from: mixedJSON)
+        XCTAssertEqual(decoded.globalPolicy(for: "Gamma.user.js"), .followNativeSafari)
+        XCTAssertEqual(decoded.globalPolicy(for: "LegacyOnly.user.js"), .forceDisabled)
+    }
 }

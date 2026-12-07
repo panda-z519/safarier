@@ -320,7 +320,7 @@ public extension SafarierWorkspace {
         return try WebExtensionManifest.load(from: prepared.resourceRoot)
     }
 
-    /// 导入新扩展或按逻辑 ID / 名称原地升级已有扩展（支持解包目录、`.app`、`.appex`、`.zip`、`.xpi`、`.crx`）。
+    /// 导入新扩展或按逻辑 ID / 名称原地升级已有 Safari 扩展（支持解包目录、`.app`、`.appex`、`.zip`）。
     /// - 安装与升级均写入独立的版本化子目录 `extensions/<UUID>/<revision>/`，原地升级安全保留上一版资源，避免覆写运行中 Runner 正在读取的文件；
     /// - 保留既有 `id`、`enabledProfileIDs`、`isEnabledGlobally`、`disabledProfileIDs`；
     /// - 版本相同且 `allowSameVersionReinstall == false` 时抛 `.extensionAlreadyInstalled`；显式传 `true` 时允许同版本重装修复；

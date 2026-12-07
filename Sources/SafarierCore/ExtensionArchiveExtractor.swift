@@ -1,7 +1,7 @@
 import Foundation
 
-/// 扩展包归档（`.zip` / `.xpi` / `.crx`）与宿主应用包的安全解析与解压工具。
-/// 负责处理解包目录、`.app`、`.appex`、`.zip`、`.xpi` 以及 Chrome CRX2 / CRX3 归档的隔离暂存、解压与目录定位；
+/// Safari 扩展包归档（`.zip`）与宿主应用包的安全解析与解压工具。
+/// 负责处理解包目录、`.app`、`.appex` 与 `.zip` 归档的隔离暂存、解压与目录定位；
 /// 二进制 ZIP/CRX 头部与 `zipinfo` 校验逻辑拆分为同模块 `ExtensionArchiveZIPValidator.swift`。
 enum ExtensionArchiveExtractor {
     /// 准备好的扩展资源根目录；若来源于临时解压目录，则附带待清理的临时目录路径。
@@ -61,7 +61,7 @@ enum ExtensionArchiveExtractor {
         }
 
         let ext = standardized.pathExtension.lowercased()
-        guard ext == "zip" || ext == "xpi" || ext == "crx" else {
+        guard ext == "zip" else {
             throw WorkspaceError.invalidExtensionManifest
         }
 
@@ -256,7 +256,7 @@ enum ExtensionArchiveExtractor {
         }
     }
 
-    /// 所有归档（含 `.zip` / `.xpi` / `.crx`）先复制到 `0700` 临时目录的 `0600` 私有文件后再校验与解压，彻底消除 TOCTOU。
+    /// 所有 `.zip` 归档先复制到 `0700` 临时目录的 `0600` 私有文件后再校验与解压，彻底消除 TOCTOU。
     private static func extractArchiveInPrivateStaging(from sourceURL: URL, fileExtension: String) throws -> PreparedResource {
         let fm = FileManager.default
         let stagingRoot = fm.temporaryDirectory
@@ -288,24 +288,12 @@ enum ExtensionArchiveExtractor {
             throw WorkspaceError.invalidExtensionManifest
         }
 
-        let tempZIPURL: URL
-        let zipData: Data
-        if fileExtension == "crx" {
-            zipData = try ExtensionArchiveZIPValidator.extractZIPPayload(fromCRXData: stagedData)
-            try? fm.removeItem(at: stagedSourceURL)
-            tempZIPURL = stagingRoot.appendingPathComponent("payload.zip", isDirectory: false)
-            try FileSystemSecurity.writePrivateAtomically(zipData, to: tempZIPURL, fileManager: fm)
-        } else {
-            zipData = stagedData
-            tempZIPURL = stagedSourceURL
-        }
-
-        try ExtensionArchiveZIPValidator.validateZIPArchiveSafety(zipData, archiveURL: tempZIPURL)
+        try ExtensionArchiveZIPValidator.validateZIPArchiveSafety(stagedData, archiveURL: stagedSourceURL)
 
         let extractRoot = stagingRoot.appendingPathComponent("extracted", isDirectory: true)
         try FileSystemSecurity.ensurePrivateDirectory(extractRoot, fileManager: fm)
-        try runUnzip(archiveURL: tempZIPURL, destinationURL: extractRoot)
-        try? fm.removeItem(at: tempZIPURL)
+        try runUnzip(archiveURL: stagedSourceURL, destinationURL: extractRoot)
+        try? fm.removeItem(at: stagedSourceURL)
 
         try validateExtractedTree(at: extractRoot)
         let resourceRoot = try locateExtractedResourceRoot(in: extractRoot)

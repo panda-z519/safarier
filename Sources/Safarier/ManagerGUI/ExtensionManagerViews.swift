@@ -105,60 +105,7 @@ extension View {
     }
 }
 
-/// 静态兼容性体检徽章（同时供环境详情页与扩展工作台复用，100% 消费外观色板）。
-struct ExtensionCompatibilityBadge: View {
-    let report: WebExtensionCompatibilityReport
-    var compact: Bool = false
-
-    private var title: String {
-        switch report.level {
-        case .full:
-            return compact ? L10n.text("兼容") : L10n.text("完全兼容")
-        case .partial:
-            return L10n.text("部分受限")
-        case .unsupported:
-            return L10n.text("核心受限")
-        }
-    }
-
-    private var systemImage: String {
-        switch report.level {
-        case .full: return "checkmark.seal.fill"
-        case .partial: return "exclamationmark.triangle.fill"
-        case .unsupported: return "xmark.octagon.fill"
-        }
-    }
-
-    private var helpText: String {
-        if !report.warnings.isEmpty {
-            return report.warnings.joined(separator: "\n")
-        }
-        switch report.level {
-        case .full:
-            return L10n.text("静态体检通过：仅使用当前内核完整支持的 WebExtension 标准能力。")
-        case .partial:
-            return L10n.text("包含部分当前内核暂不支持的 Chrome 专属能力，核心功能仍可能降级运行。")
-        case .unsupported:
-            return L10n.text("核心功能强依赖当前内核未实现的专属 API 或外部原生宿主。")
-        }
-    }
-
-    var body: some View {
-        Group {
-            switch report.level {
-            case .full:
-                SemanticStatusBadge(title: title, systemImage: systemImage, tone: .positive)
-            case .partial:
-                SemanticStatusBadge(title: title, systemImage: systemImage, tone: .warning)
-            case .unsupported:
-                SemanticStatusBadge(title: title, systemImage: systemImage, tone: .danger)
-            }
-        }
-        .help(helpText)
-    }
-}
-
-/// 环境详情页「扩展 (N)」分页视图（原生 `Form` `Section` 风格）：顶部精炼摘要 + 全局/单环境分组 + 防误删「详情」直达 + 无嵌套滚动 Userscripts 精控台。
+/// 环境详情页单页流内的「Safari 扩展」分区（原生 `Form` `Section` 风格）：顶部精炼摘要 + 全局/单环境分组 + 防误删「详情」直达 + 无嵌套滚动 Userscripts 三层脚本精控台。
 struct ProfileExtensionsSection: View {
     @ObservedObject var model: ManagerModel
     let profile: Profile
@@ -249,7 +196,7 @@ struct ProfileExtensionsSection: View {
             Button {
                 model.openExtensionsWorkspace(tab: .discover)
             } label: {
-                Label("发现本机扩展", systemImage: "magnifyingglass")
+                Label("发现本机 Safari 扩展", systemImage: "magnifyingglass")
                     .lineLimit(1)
             }
             .buttonStyle(.borderedProminent)
@@ -281,6 +228,23 @@ struct ProfileExtensionsSection: View {
                 }
             }
             .padding(.vertical, 2)
+        } header: {
+            HStack(spacing: 8) {
+                Text("Safari 扩展")
+                Text(verbatim: "\(effectiveCount)")
+                    .font(.caption2.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(effectiveCount > 0 ? palette.positiveBadgeText : palette.secondaryText)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(
+                        Capsule().fill(effectiveCount > 0 ? palette.positiveBadgeBackground : palette.cardSecondaryBackground)
+                    )
+                Spacer(minLength: 8)
+                Text("立即生效")
+                    .font(.caption2)
+                    .foregroundStyle(palette.tertiaryText)
+            }
         } footer: {
             if isRunning {
                 Label("环境运行中修改扩展或脚本开关后，运行中窗口将实时热生效。", systemImage: "bolt.circle")
@@ -350,7 +314,7 @@ struct ProfileExtensionsSection: View {
                 countBadge(localExtensions.count)
             }
         } footer: {
-            Text("支持直接导入 /Applications/*.app、.appex、.zip、.xpi、.crx 或解包扩展目录；未设为全局的扩展按环境独立开关。")
+            Text("仅支持 Safari 原生 Web 扩展（/Applications/*.app、.appex、.zip 或解包扩展目录）；开关立即生效，不影响下方草稿保存。")
                 .font(.caption)
                 .foregroundStyle(palette.secondaryText)
         }
@@ -407,10 +371,10 @@ struct ProfileExtensionsSection: View {
                 .accessibilityHidden(true)
 
             VStack(spacing: 3) {
-                Text("还没有已安装扩展")
+                Text("还没有已安装 Safari 扩展")
                     .font(.callout.weight(.medium))
                     .foregroundStyle(palette.primaryText)
-                Text("可前往「发现本机扩展」一键导入 Safari / Chrome / Edge / Arc / Brave / Vivaldi / Opera 扩展，或手动导入 .app、.appex、.zip、.xpi、.crx 或目录。")
+                Text("可前往「发现本机 Safari 扩展」一键导入已安装的 Safari Web 扩展，或手动导入 .app、.appex、.zip 或扩展目录。")
                     .font(.caption)
                     .foregroundStyle(palette.secondaryText)
                     .multilineTextAlignment(.center)
@@ -536,10 +500,6 @@ private struct ProfileExtensionRow: View {
                         .fixedSize()
                     ManifestVersionBadge(record: record)
                         .fixedSize()
-                    if let compatibility = record.compatibility {
-                        ExtensionCompatibilityBadge(report: compatibility, compact: true)
-                            .fixedSize()
-                    }
                 }
 
                 Text(scopeSubtitle)

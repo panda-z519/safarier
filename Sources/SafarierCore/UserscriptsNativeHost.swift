@@ -109,11 +109,18 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
     }
 
     public func loadSettings() -> UserscriptsHostSettings { store.loadSettingsBestEffort() }
+    public func nativeSafariState() -> NativeSafariUserscriptsState { store.readNativeSafariScriptState() }
     public func currentScriptsDirectory() throws -> URL { try store.currentScriptsDirectory() }
     public func directoryStatus() -> UserscriptsDirectoryStatus { store.directoryStatus() }
     public func setSaveLocation(_ directoryURL: URL) throws {
         try store.setSaveLocation(directoryURL)
         Self.postSaveLocationChanged(for: store.workspaceRoot)
+    }
+    @discardableResult
+    public func setNativeStateDirectory(_ directoryURL: URL) throws -> (UserscriptsHostSettings, NativeSafariUserscriptsState) {
+        let result = try store.setNativeStateDirectory(directoryURL)
+        Self.postConfigChanged(for: store.workspaceRoot)
+        return result
     }
     public func loadAllScripts() throws -> [ParsedUserscriptFile] { try store.loadAllScripts() }
 
@@ -124,7 +131,9 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
     }
 
     public func isScriptEnabled(_ filename: String, for profileID: UUID?) -> Bool {
-        store.loadSettingsBestEffort().isScriptEnabled(filename, for: profileID)
+        let settings = store.loadSettingsBestEffort()
+        let nativeState = store.readNativeSafariScriptState()
+        return settings.isScriptEnabled(filename, for: profileID, nativeState: nativeState)
     }
 
     @discardableResult
@@ -133,8 +142,9 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         for profileID: UUID,
         initialEnabledFilenames: [String]? = nil
     ) throws -> UserscriptsHostSettings {
-        let updated = try store.mutateSettings {
-            $0.setProfileMode(mode, for: profileID, initialEnabledFilenames: initialEnabledFilenames)
+        let updated = try store.mutateSettings { settings in
+            let nativeState = store.readNativeSafariScriptStateUnlocked(settings: settings)
+            settings.setProfileMode(mode, for: profileID, initialEnabledFilenames: initialEnabledFilenames, nativeState: nativeState)
         }
         Self.postConfigChanged(for: store.workspaceRoot)
         return updated
@@ -146,8 +156,34 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         filename: String,
         for profileID: UUID?
     ) throws -> UserscriptsHostSettings {
-        let updated = try store.mutateSettings {
-            $0.setScriptEnabled(enabled, filename: filename, for: profileID)
+        let updated = try store.mutateSettings { settings in
+            let nativeState = store.readNativeSafariScriptStateUnlocked(settings: settings)
+            settings.setScriptEnabled(enabled, filename: filename, for: profileID, nativeState: nativeState)
+        }
+        Self.postConfigChanged(for: store.workspaceRoot)
+        return updated
+    }
+
+    @discardableResult
+    public func restoreProfileScriptInherit(
+        filename: String,
+        for profileID: UUID
+    ) throws -> UserscriptsHostSettings {
+        let updated = try store.mutateSettings { settings in
+            settings.restoreProfileScriptInherit(filename: filename, for: profileID)
+        }
+        Self.postConfigChanged(for: store.workspaceRoot)
+        return updated
+    }
+
+    @discardableResult
+    public func setGlobalScriptPolicy(
+        _ policy: UserscriptsGlobalScriptPolicy,
+        filename: String
+    ) throws -> UserscriptsHostSettings {
+        let updated = try store.mutateSettings { settings in
+            let nativeState = store.readNativeSafariScriptStateUnlocked(settings: settings)
+            settings.setGlobalScriptPolicy(policy, filename: filename, nativeState: nativeState)
         }
         Self.postConfigChanged(for: store.workspaceRoot)
         return updated
@@ -158,8 +194,9 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         _ enabled: Bool,
         filename: String
     ) throws -> UserscriptsHostSettings {
-        let updated = try store.mutateSettings {
-            $0.setGlobalScriptEnabled(enabled, filename: filename)
+        let updated = try store.mutateSettings { settings in
+            let nativeState = store.readNativeSafariScriptStateUnlocked(settings: settings)
+            settings.setGlobalScriptEnabled(enabled, filename: filename, nativeState: nativeState)
         }
         Self.postConfigChanged(for: store.workspaceRoot)
         return updated
@@ -173,8 +210,9 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
     ) throws -> UserscriptsHostSettings {
         let (updated, didChange) = try store.withLock { () -> (UserscriptsHostSettings, Bool) in
             var settings = try store.loadSettingsStrictUnlocked()
+            let nativeState = store.readNativeSafariScriptStateUnlocked(settings: settings)
             let before = settings
-            settings.setAllScriptsEnabled(enabled, filenames: filenames, for: profileID)
+            settings.setAllScriptsEnabled(enabled, filenames: filenames, for: profileID, nativeState: nativeState)
             guard settings != before else {
                 return (settings, false)
             }
@@ -282,22 +320,25 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
 
     private func handlePageAllFiles() -> Any {
         do {
-            let (settings, scripts) = try store.withLock { (try store.loadSettingsStrictUnlocked(), try store.loadAllScriptsUnlocked()) }
+            let (settings, nativeState, scripts) = try store.withLock {
+                let s = try store.loadSettingsStrictUnlocked()
+                return (s, store.readNativeSafariScriptStateUnlocked(settings: s), try store.loadAllScriptsUnlocked())
+            }
             return UserscriptParser.encodeJSON(scripts.map {
-                UserscriptEditorItemPayload($0, disabled: !settings.isScriptEnabled($0.filename, for: profileID), includeContent: true)
+                UserscriptEditorItemPayload($0, disabled: !settings.isScriptEnabled($0.filename, for: profileID, nativeState: nativeState), includeContent: true)
             })
         } catch { return ["error": "Failed to read userscripts directory: \(error.localizedDescription)"] }
     }
 
     private func handleReqUserscripts(urlString: String, isTop: Bool) async -> [String: Any] {
         do {
-            let (settings, dir, scripts) = try loadActiveSnapshot()
+            let (settings, nativeState, dir, scripts) = try loadActiveSnapshot()
             guard settings.effectiveIsActive(for: profileID) else {
                 return ["files": ["js": [Any](), "css": [Any](), "menu": [Any]()], "scriptHandler": "Userscripts", "scriptHandlerVersion": Self.handlerVersion]
             }
             let blacklist = settings.effectiveBlacklist(for: profileID)
             var jsFiles: [UserscriptInjectableJSPayload] = [], cssFiles: [UserscriptInjectableCSSPayload] = [], menuFiles: [UserscriptInjectableJSPayload] = []
-            for script in scripts where !script.isRequestRule && settings.isScriptEnabled(script.filename, for: profileID) {
+            for script in scripts where !script.isRequestRule && settings.isScriptEnabled(script.filename, for: profileID, nativeState: nativeState) {
                 guard UserscriptMatcher.matches(script: script, urlString: urlString, isTopFrame: isTop, blacklist: blacklist) else { continue }
                 if script.type == "css" {
                     cssFiles.append(.init(name: script.name, filename: script.filename, code: script.content, weight: script.weight))
@@ -315,10 +356,10 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
 
     private func handleContextMenuScripts() async -> [String: Any] {
         do {
-            let (settings, dir, scripts) = try loadActiveSnapshot()
+            let (settings, nativeState, dir, scripts) = try loadActiveSnapshot()
             guard settings.effectiveIsActive(for: profileID) else { return ["files": ["menu": [Any]()]] }
             var menuFiles: [UserscriptInjectableJSPayload] = []
-            for script in scripts where script.type == "js" && script.runAt == "context-menu" && settings.isScriptEnabled(script.filename, for: profileID) {
+            for script in scripts where script.type == "js" && script.runAt == "context-menu" && settings.isScriptEnabled(script.filename, for: profileID, nativeState: nativeState) {
                 menuFiles.append(await buildInjectableJSObject(for: script, in: dir))
             }
             return ["files": ["menu": UserscriptParser.encodeJSON(menuFiles)]]
@@ -369,9 +410,10 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         let requestedNextDisabled = (item["disabled"] as? Bool).map { !$0 }
         do {
             try store.mutateSettings { settings in
-                let currentlyEnabled = settings.isScriptEnabled(filename, for: profileID)
+                let nativeState = store.readNativeSafariScriptStateUnlocked(settings: settings)
+                let currentlyEnabled = settings.isScriptEnabled(filename, for: profileID, nativeState: nativeState)
                 let nextEnabled = requestedNextDisabled.map { !$0 } ?? !currentlyEnabled
-                settings.setScriptEnabled(nextEnabled, filename: filename, for: profileID)
+                settings.setScriptEnabled(nextEnabled, filename: filename, for: profileID, nativeState: nativeState)
             }
             Self.postConfigChanged(for: store.workspaceRoot)
             return ["success": true]
@@ -425,7 +467,8 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
                     return (["error": "Failed to parse saved script"], true)
                 }
                 let settings = try store.loadSettingsStrictUnlocked()
-                let disabled = !settings.isScriptEnabled(parsed.filename, for: profileID)
+                let nativeState = store.readNativeSafariScriptStateUnlocked(settings: settings)
+                let disabled = !settings.isScriptEnabled(parsed.filename, for: profileID, nativeState: nativeState)
                 return (UserscriptParser.encodeJSON(UserscriptEditorItemPayload(parsed, disabled: disabled, includeContent: true)), true)
             }
             response = lockedResponse
@@ -645,23 +688,26 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
 
     // MARK: - 内部辅助方法
 
-    private func loadActiveSnapshot() throws -> (UserscriptsHostSettings, URL, [ParsedUserscriptFile]) {
+    private func loadActiveSnapshot() throws -> (UserscriptsHostSettings, NativeSafariUserscriptsState, URL, [ParsedUserscriptFile]) {
         try store.withLock {
             let s = try store.loadSettingsStrictUnlocked()
-            return s.effectiveIsActive(for: profileID) ? (s, try store.currentScriptsDirectoryUnlocked(), try store.loadAllScriptsUnlocked())
-                : (s, store.defaultScriptsDirectory, [])
+            let nativeState = store.readNativeSafariScriptStateUnlocked(settings: s)
+            return s.effectiveIsActive(for: profileID)
+                ? (s, nativeState, try store.currentScriptsDirectoryUnlocked(), try store.loadAllScriptsUnlocked())
+                : (s, nativeState, store.defaultScriptsDirectory, [])
         }
     }
 
     private func matchedPopupItemsUnlocked(urlString: String, frameUrls: [String]) throws -> [UserscriptEditorItemPayload] {
         let settings = try store.loadSettingsStrictUnlocked()
+        let nativeState = store.readNativeSafariScriptStateUnlocked(settings: settings)
         let blacklist = settings.effectiveBlacklist(for: profileID)
         return (try store.loadAllScriptsUnlocked()).compactMap { script in
             guard !script.isRequestRule else { return nil }
             let top = UserscriptMatcher.matches(script: script, urlString: urlString, isTopFrame: true, blacklist: blacklist)
             let sub = !top && frameUrls.contains { UserscriptMatcher.matches(script: script, urlString: $0, isTopFrame: false, blacklist: blacklist) }
             guard top || sub else { return nil }
-            return UserscriptEditorItemPayload(script, disabled: !settings.isScriptEnabled(script.filename, for: profileID), includeContent: false, subframe: sub)
+            return UserscriptEditorItemPayload(script, disabled: !settings.isScriptEnabled(script.filename, for: profileID, nativeState: nativeState), includeContent: false, subframe: sub)
         }
     }
 

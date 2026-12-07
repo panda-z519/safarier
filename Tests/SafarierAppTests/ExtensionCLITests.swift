@@ -303,7 +303,9 @@ final class ExtensionCLITests: XCTestCase {
         XCTAssertTrue(ManagerCLI.usage.contains("ext info"))
         XCTAssertTrue(ManagerCLI.usage.contains("ext userscripts"))
         XCTAssertTrue(ManagerCLI.usage.contains(".app"))
-        XCTAssertTrue(ManagerCLI.usage.contains(".xpi"))
+        XCTAssertTrue(ManagerCLI.usage.contains(".zip"))
+        XCTAssertFalse(ManagerCLI.usage.contains(".crx"))
+        XCTAssertFalse(ManagerCLI.usage.contains(".xpi"))
     }
 
     func testAddExtensionUpgradesInPlacePreservingScopeAndRejectsDowngradeOrDuplicate() throws {
@@ -557,6 +559,21 @@ final class ExtensionCLITests: XCTestCase {
         XCTAssertFalse(host.isScriptEnabled("beta.user.css", for: nil))
         XCTAssertEqual(ManagerCLI.run(["ext", "userscripts", "enable", "beta.user.css"]), 0)
         XCTAssertTrue(host.isScriptEnabled("beta.user.css", for: nil))
+
+        // 同步原生 Safari manifest.json 后，CLI 列表（全局与继承环境）必须反映原生禁用状态
+        try #"{"disabled":["alpha.user.js"]}"#.write(
+            to: scriptsDir.appendingPathComponent("manifest.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let nativeSyncedGlobalTable = try ManagerCLI.userscriptsListTable(workspace, profileID: nil)
+        let alphaGlobalRow = try XCTUnwrap(nativeSyncedGlobalTable.rows.first { $0[0] == "alpha.user.js" })
+        XCTAssertEqual(alphaGlobalRow[4], "disabled")
+        let nativeSyncedProfileTable = try ManagerCLI.userscriptsListTable(workspace, profileID: profileA.id)
+        let alphaProfileRow = try XCTUnwrap(nativeSyncedProfileTable.rows.first { $0[0] == "alpha.user.js" })
+        XCTAssertEqual(alphaProfileRow[4], "disabled")
+        XCTAssertEqual(alphaProfileRow[5], "global")
+        try? FileManager.default.removeItem(at: scriptsDir.appendingPathComponent("manifest.json"))
 
         // 参数校验错误返回 64
         XCTAssertEqual(ManagerCLI.run(["ext", "userscripts"]), 64)

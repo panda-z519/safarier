@@ -8,7 +8,7 @@ struct ExtensionsWorkspaceView: View {
         case global
         case partialProfiles
         case unused
-        case attention
+        case upgradable
 
         var title: String {
             switch self {
@@ -16,7 +16,7 @@ struct ExtensionsWorkspaceView: View {
             case .global: return L10n.text("全局启用")
             case .partialProfiles: return L10n.text("部分环境")
             case .unused: return L10n.text("未启用")
-            case .attention: return L10n.text("受限或有更新")
+            case .upgradable: return L10n.text("有更新")
             }
         }
 
@@ -26,7 +26,7 @@ struct ExtensionsWorkspaceView: View {
             case .global: return "globe"
             case .partialProfiles: return "person.2"
             case .unused: return "moon"
-            case .attention: return "exclamationmark.triangle"
+            case .upgradable: return "arrow.up.circle"
             }
         }
     }
@@ -96,8 +96,8 @@ struct ExtensionsWorkspaceView: View {
                 )
                 .tag(ExtensionsWorkspaceTab.installed)
                 Text(model.hasCompletedExtensionDiscovery
-                     ? L10n.text("发现本机扩展（%lld）", model.discoveredExtensions.count)
-                     : L10n.text("发现本机扩展"))
+                     ? L10n.text("发现本机 Safari 扩展（%lld）", model.discoveredExtensions.count)
+                     : L10n.text("发现本机 Safari 扩展"))
                     .tag(ExtensionsWorkspaceTab.discover)
             }
             .pickerStyle(.segmented)
@@ -242,15 +242,15 @@ struct ExtensionsWorkspaceView: View {
     private func installedContent(upgradableByRecordID: [UUID: DiscoveredLocalExtension]) -> some View {
         if model.extensions.isEmpty {
             ContentUnavailableView {
-                Label("还没有已安装扩展", systemImage: "puzzlepiece.extension")
+                Label("还没有已安装 Safari 扩展", systemImage: "puzzlepiece.extension")
             } description: {
-                Text("可从本机 Safari、Chrome、Edge、Arc、Brave、Vivaldi、Opera 自动发现并一键导入，或手动选择 .app、.appex、.zip、.xpi、.crx 或解包扩展目录。")
+                Text("可自动发现本机已安装的 Safari 扩展并一键导入，或手动选择 .app、.appex、.zip 或解包扩展目录。")
             } actions: {
                 HStack(spacing: 10) {
                     Button {
                         model.extensionsWorkspaceTab = .discover
                     } label: {
-                        Label("发现本机扩展", systemImage: "magnifyingglass")
+                        Label("发现本机 Safari 扩展", systemImage: "magnifyingglass")
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
@@ -378,7 +378,7 @@ struct ExtensionsWorkspaceView: View {
             ContentUnavailableView {
                 Label("选择扩展查看详情", systemImage: "puzzlepiece.extension")
             } description: {
-                Text("在左侧列表点选任意扩展，即可查看兼容性体检、权限摘要与按分组环境配置。")
+                Text("在左侧列表点选任意 Safari 扩展，即可查看权限摘要与按分组环境配置。")
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(palette.cardSecondaryBackground.opacity(0.45))
@@ -427,10 +427,6 @@ struct ExtensionsWorkspaceView: View {
             if record.name.lowercased().contains(trimmed) { return true }
             if record.version.lowercased().contains(trimmed) { return true }
             if let desc = record.descriptionText?.lowercased(), desc.contains(trimmed) { return true }
-            if let features = record.compatibility?.unsupportedFeatures,
-               features.contains(where: { $0.lowercased().contains(trimmed) }) {
-                return true
-            }
             return false
         }
     }
@@ -450,9 +446,8 @@ struct ExtensionsWorkspaceView: View {
                 || (record.isEnabledGlobally && !record.disabledProfileIDs.isEmpty)
         case .unused:
             return !record.isEnabledGlobally && record.enabledProfileIDs.isEmpty
-        case .attention:
-            let hasCompatibilityIssue = record.compatibility.map { $0.level != .full } ?? false
-            return hasCompatibilityIssue || upgradableByRecordID[record.id] != nil
+        case .upgradable:
+            return upgradableByRecordID[record.id] != nil
         }
     }
 
@@ -462,17 +457,6 @@ struct ExtensionsWorkspaceView: View {
         upgradable: DiscoveredLocalExtension?
     ) -> some View {
         let enabledCount = model.profiles.filter { record.isEnabled(for: $0.id) }.count
-        let compatIndicator: (color: Color, help: String)? = {
-            guard let level = record.compatibility?.level else { return nil }
-            switch level {
-            case .partial:
-                return (palette.warningBadgeText, L10n.text("部分受限：含少量暂不支持的 Chrome 专属能力"))
-            case .unsupported:
-                return (palette.dangerBadgeText, L10n.text("核心受限：依赖当前内核未实现的专属能力"))
-            case .full:
-                return (palette.runningDotColor, L10n.text("完全兼容当前内核"))
-            }
-        }()
 
         return HStack(alignment: .center, spacing: 12) {
             ZStack(alignment: .topTrailing) {
@@ -506,12 +490,6 @@ struct ExtensionsWorkspaceView: View {
                         .foregroundStyle(palette.tertiaryText)
                         .lineLimit(1)
                         .fixedSize()
-                    if let compatIndicator {
-                        Circle()
-                            .fill(compatIndicator.color)
-                            .frame(width: 7, height: 7)
-                            .help(compatIndicator.help)
-                    }
                 }
 
                 HStack(spacing: 6) {

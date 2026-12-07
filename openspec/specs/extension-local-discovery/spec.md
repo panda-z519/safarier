@@ -3,7 +3,18 @@
 ## Purpose
 定义 Safarier 对本机已安装的 Safari Web 扩展及 Chromium 系浏览器扩展进行按需后台浅层发现、`.app` 应用包直接导入、宿主依赖风险标注及只读隐私边界的行为契约。
 
-## ADDED Requirements
+## Requirements
+
+### Requirement: Safari-Only Local Web Extension Discovery and Import
+系统 SHALL 将本机扩展发现与手动导入收敛为仅支持 Safari 原生 Web 扩展（`/Applications/*.app`、`~/Applications/*.app`、系统插件登记的 Safari `.appex` 以及 Safari 扩展包目录/归档），不再扫描、提示或导入 Chrome、Edge、Arc、Brave、Vivaldi、Opera 等 Chromium 系浏览器扩展或 `.crx`/`.xpi` 归档。
+
+#### Scenario: 发现页仅扫描本机 Safari 扩展且无外部浏览器筛选噪音（S4）
+- **WHEN** 用户打开扩展中心「发现本机 Safari 扩展」分页或点击「重新扫描」
+- **THEN** 系统 MUST 仅在后台异步扫描应用程序目录与系统插件登记的 Safari Web 扩展并完成版本去重；界面 MUST 不展示 Chrome / Edge / Arc / Brave / Vivaldi / Opera 来源筛选按钮、不弹出「一键扫描 Chrome / Edge」或完全磁盘访问权限引导
+
+#### Scenario: 手动导入入口与历史非 Safari 扩展兼容处置（S4、S7）
+- **WHEN** 用户点击「导入 Safari 扩展…」，或本地已有升级前遗留的非 Safari 扩展记录
+- **THEN** 导入选择器与说明文案 MUST 仅面向 `.app`、`.appex`、`.zip` 及解包 Safari Web 扩展目录，不再受理 `.crx`/`.xpi` 跨浏览器扩展导入；对于升级前磁盘上可能遗留的旧扩展记录，系统 MUST 保持安全加载与卸载能力而不崩溃
 
 ### Requirement: Direct .app Bundle Extension Import
 系统 SHALL 支持用户在导入扩展时直接选择 `.app` 应用包，自动定位其中包含有效 `manifest.json` 的 Safari Web 扩展资源并完成安全导入。
@@ -26,17 +37,6 @@
 #### Scenario: 识别并标注原生宿主通信依赖（D2）
 - **WHEN** 已发现的 Safari Web 扩展在其 `manifest.json` 中声明了 `nativeMessaging` 权限
 - **THEN** 系统 MUST 将该扩展标注为“含原生宿主依赖（部分功能受限）”，以区别于完整兼容的纯 Web 扩展
-
-### Requirement: On-Demand Shallow Chromium Extension Discovery
-系统 SHALL 支持按需在后台浅层扫描本机常见 Chromium 系浏览器（Google Chrome、Microsoft Edge、Arc、Brave）的标准扩展目录，且只读取扩展清单与图标，严禁访问外部浏览器的 Cookie、登录态或用户数据。
-
-#### Scenario: 多版本扩展自动选取最高版本并解析国际化名称（D3）
-- **WHEN** 本机 Chrome / Edge / Arc / Brave 的某个扩展目录下存在多个版本号子目录且 `manifest.json` 使用 `__MSG_*__` 名称占位符
-- **THEN** 系统 MUST 仅选取最高语义版本号对应的目录，按扩展自身 `_locales` 安全解析本地化名称，并过滤缺失有效清单或系统内置扩展
-
-#### Scenario: 外部浏览器未安装或目录无访问权限时优雅降级（D7）
-- **WHEN** 本机未安装某款外部浏览器，或对应扩展目录不可读
-- **THEN** 系统 MUST 安全跳过该来源而不抛错阻断其它来源的发现；当所有来源均无可导入扩展时展示清晰空态引导
 
 ### Requirement: Zero Main-Thread Blocking and Discovery Caching
 系统 MUST 将本机扩展发现严格限制为按需后台执行，不得拖慢管理器启动或环境切换性能。

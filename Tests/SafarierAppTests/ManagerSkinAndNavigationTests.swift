@@ -26,21 +26,24 @@ final class ManagerSkinAndNavigationTests: XCTestCase {
         XCTAssertEqual(ManagerSidebarStyle.compact.avatarStyle, .monochromeBadge)
         XCTAssertLessThan(ManagerSidebarStyle.compact.rowVerticalPadding, ManagerSidebarStyle.upstream.rowVerticalPadding)
 
-        // 配色主题默认回退、AppKit 窗口外观映射与色板契约
+        // 外观模式经典三档、旧主题键平滑迁移、AppKit 窗口外观映射与系统色板契约
+        XCTAssertEqual(ManagerColorTheme.allCases, [.system, .light, .dark])
         XCTAssertEqual(ManagerColorTheme.defaultTheme, .system)
         XCTAssertEqual(ManagerColorTheme.resolve(nil), .system)
         XCTAssertEqual(ManagerColorTheme.resolve("unknown-theme"), .system)
+        XCTAssertEqual(ManagerColorTheme.resolve("appleBlue"), .light)
+        XCTAssertEqual(ManagerColorTheme.resolve("warmPaper"), .light)
+        XCTAssertEqual(ManagerColorTheme.resolve("darkConsole"), .dark)
         XCTAssertNil(ManagerColorTheme.system.appearanceName)
         XCTAssertNil(ManagerColorTheme.system.nsAppearance)
         XCTAssertNil(ManagerColorTheme.system.accentColor)
-        XCTAssertEqual(ManagerColorTheme.darkConsole.appearanceName, .darkAqua)
-        XCTAssertEqual(ManagerColorTheme.darkConsole.nsAppearance?.name, .darkAqua)
-        XCTAssertEqual(ManagerColorTheme.appleBlue.appearanceName, .aqua)
-        XCTAssertEqual(ManagerColorTheme.warmPaper.appearanceName, .aqua)
+        XCTAssertEqual(ManagerColorTheme.light.appearanceName, .aqua)
+        XCTAssertEqual(ManagerColorTheme.light.nsAppearance?.name, .aqua)
+        XCTAssertEqual(ManagerColorTheme.dark.appearanceName, .darkAqua)
+        XCTAssertEqual(ManagerColorTheme.dark.nsAppearance?.name, .darkAqua)
         XCTAssertTrue(ManagerColorTheme.system.palette(for: .light, active: true).usesSystemChrome)
-        XCTAssertFalse(ManagerColorTheme.appleBlue.palette(for: .light, active: true).usesSystemChrome)
-        XCTAssertFalse(ManagerColorTheme.darkConsole.palette(for: .dark, active: true).usesSystemChrome)
-        XCTAssertFalse(ManagerColorTheme.warmPaper.palette(for: .light, active: true).usesSystemChrome)
+        XCTAssertTrue(ManagerColorTheme.light.palette(for: .light, active: true).usesSystemChrome)
+        XCTAssertTrue(ManagerColorTheme.dark.palette(for: .dark, active: true).usesSystemChrome)
 
         // 两个偏好键独立读写、互不覆盖
         XCTAssertNotEqual(ManagerSidebarStyle.defaultsKey, ManagerColorTheme.defaultsKey)
@@ -58,14 +61,14 @@ final class ManagerSkinAndNavigationTests: XCTestCase {
         XCTAssertEqual(ManagerSidebarStyle.load(from: defaults), .drawer)
         XCTAssertEqual(ManagerColorTheme.load(from: defaults), .system)
 
-        ManagerColorTheme.save(.darkConsole, to: defaults)
+        ManagerColorTheme.save(.dark, to: defaults)
         XCTAssertEqual(ManagerSidebarStyle.load(from: defaults), .drawer)
-        XCTAssertEqual(ManagerColorTheme.load(from: defaults), .darkConsole)
+        XCTAssertEqual(ManagerColorTheme.load(from: defaults), .dark)
 
         ManagerSidebarStyle.save(.compact, to: defaults)
-        ManagerColorTheme.save(.warmPaper, to: defaults)
+        ManagerColorTheme.save(.light, to: defaults)
         XCTAssertEqual(ManagerSidebarStyle.load(from: defaults), .compact)
-        XCTAssertEqual(ManagerColorTheme.load(from: defaults), .warmPaper)
+        XCTAssertEqual(ManagerColorTheme.load(from: defaults), .light)
     }
 
     func testToggleNetworkResourcesSwitchesAndRestoresLastProfile() throws {

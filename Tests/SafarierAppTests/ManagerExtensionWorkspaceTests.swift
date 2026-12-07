@@ -121,7 +121,7 @@ final class ManagerExtensionWorkspaceTests: XCTestCase {
             version: "1.0.0",
             manifestVersion: 3,
             description: "慢旧任务结果",
-            source: .chrome,
+            source: .safari,
             sourceDetail: "Google Chrome · Default",
             resourceURL: staleURL,
             displayPath: "~/Stale",
@@ -134,7 +134,7 @@ final class ManagerExtensionWorkspaceTests: XCTestCase {
             version: "2.0.0",
             manifestVersion: 3,
             description: "新任务结果",
-            source: .arc,
+            source: .safari,
             sourceDetail: "Arc · Default",
             resourceURL: freshURL,
             displayPath: "~/Fresh",
@@ -226,11 +226,7 @@ final class ManagerExtensionWorkspaceTests: XCTestCase {
         XCTAssertFalse(model.isViewingExtensions)
         XCTAssertEqual(model.selection, .profile(p2.id))
 
-        // 从详情页「扩展」分区快捷直达「发现本机扩展」分页，再切到「已安装」，返回仍恢复 p2 且保留「扩展」分区
-        XCTAssertEqual(model.detailTab(for: p2.id), .general)
-        model.setDetailTab(.extensions, for: p2.id)
-        XCTAssertEqual(model.detailTab(for: p2.id), .extensions)
-
+        // 从详情页快捷直达「发现本机 Safari 扩展」分页，再切到「已安装」，返回仍恢复 p2
         model.openExtensionsWorkspace(tab: .discover)
         XCTAssertEqual(model.selection, .extensions)
         XCTAssertEqual(model.extensionsWorkspaceTab, .discover)
@@ -241,16 +237,13 @@ final class ManagerExtensionWorkspaceTests: XCTestCase {
 
         model.toggleExtensionsWorkspace()
         XCTAssertEqual(model.selection, .profile(p2.id))
-        XCTAssertEqual(model.detailTab(for: p2.id), .extensions, "从扩展工作台返回后应保留离开前的详情分区，不能重置为常规与网络")
 
-        // 若上次选中的环境被删除，返回时回退到剩余首个环境并清理已删除环境的分区缓存
+        // 若上次选中的环境被删除，返回时回退到剩余首个环境
         model.openExtensionsWorkspace(tab: .discover)
         try workspace.profiles.delete(id: p2.id)
         model.reload()
-        XCTAssertNil(model.profileDetailTabs[p2.id], "删除环境后应清理其详情分区缓存")
         model.toggleExtensionsWorkspace()
         XCTAssertEqual(model.selection, .profile(p1.id))
-        XCTAssertEqual(model.detailTab(for: p1.id), .general)
     }
 
     // MARK: - 全局启用、单环境覆盖禁用与一键导入去重
@@ -272,7 +265,7 @@ final class ManagerExtensionWorkspaceTests: XCTestCase {
             version: "1.2.0",
             manifestVersion: 3,
             description: "纯 Web 扩展",
-            source: .chrome,
+            source: .safari,
             sourceDetail: "Google Chrome · Default",
             resourceURL: alphaURL,
             displayPath: "~/Alpha",
@@ -367,7 +360,7 @@ final class ManagerExtensionWorkspaceTests: XCTestCase {
         XCTAssertTrue(allowedTypes.contains(.application), "扩展导入弹窗必须支持直接选择 .app 应用包")
         XCTAssertTrue(allowedTypes.contains(.folder))
         XCTAssertTrue(allowedTypes.contains(.zip))
-        XCTAssertEqual(ProfileDetailTab.allCases, [.general, .environment, .privacy, .extensions])
+        XCTAssertFalse(allowedTypes.contains(where: { $0.preferredFilenameExtension == "crx" || $0.preferredFilenameExtension == "xpi" }), "导入弹窗不再受理 .crx / .xpi")
 
         let workspace = try makeWorkspace()
         let profile = Profile(name: "多行备注环境", mode: .persistent)
@@ -414,19 +407,19 @@ final class ManagerExtensionWorkspaceTests: XCTestCase {
 
         let itemV1 = DiscoveredLocalExtension(
             id: v1Dir.path, name: "Shield Pro", version: "1.0.0", manifestVersion: 3,
-            description: "v1", source: .chrome, sourceDetail: "Google Chrome · Default",
+            description: "v1", source: .safari, sourceDetail: "Safari · AppV1.app",
             resourceURL: v1Dir, displayPath: "~/v1", iconURL: nil, requiresNativeHost: false,
             logicalID: logicalID
         )
         let itemV2 = DiscoveredLocalExtension(
             id: v2Dir.path, name: "Shield Pro", version: "1.2.0", manifestVersion: 3,
-            description: "v2", source: .edge, sourceDetail: "Microsoft Edge · Default",
+            description: "v2", source: .safari, sourceDetail: "Safari · AppV2.app",
             resourceURL: v2Dir, displayPath: "~/v2", iconURL: nil, requiresNativeHost: false,
             logicalID: logicalID, additionalSources: ["Google Chrome · Profile 1"]
         )
         let itemOlder = DiscoveredLocalExtension(
             id: oldDir.path, name: "shield pro", version: "0.9.0", manifestVersion: 3,
-            description: "old", source: .brave, sourceDetail: "Brave · Default",
+            description: "old", source: .safari, sourceDetail: "Safari · AppOld.app",
             resourceURL: oldDir, displayPath: "~/old", iconURL: nil, requiresNativeHost: false,
             logicalID: nil
         )
@@ -683,12 +676,12 @@ final class ManagerExtensionWorkspaceTests: XCTestCase {
 
         let discA2 = DiscoveredLocalExtension(
             id: aV2.path, name: "Ext A", version: "2.0.0", manifestVersion: 3,
-            description: "A", source: .vivaldi, sourceDetail: "Vivaldi · Default",
+            description: "A", source: .safari, sourceDetail: "Safari · AppA.app",
             resourceURL: aV2, displayPath: "~/a-v2", iconURL: nil, requiresNativeHost: false
         )
         let discB2 = DiscoveredLocalExtension(
             id: bV2.path, name: "Ext B", version: "1.5.0", manifestVersion: 3,
-            description: "B", source: .opera, sourceDetail: "Opera",
+            description: "B", source: .safari, sourceDetail: "Safari · AppB.app",
             resourceURL: bV2, displayPath: "~/b-v2", iconURL: nil, requiresNativeHost: false
         )
 
@@ -725,35 +718,24 @@ final class ManagerExtensionWorkspaceTests: XCTestCase {
         XCTAssertTrue(model.upgradableDiscoveredExtensions.isEmpty)
         XCTAssertEqual(model.extensions.first(where: { $0.id == extA.id })?.version, "2.0.0")
         XCTAssertEqual(model.extensions.first(where: { $0.id == extB.id })?.version, "1.5.0")
-
-        // 授权附加目录的添加与移除
-        let extraDir = fixtures.appendingPathComponent("custom-browser", isDirectory: true)
-        try FileManager.default.createDirectory(at: extraDir, withIntermediateDirectories: true)
-        model.authorizeExtensionScanDirectory(extraDir)
-        try await waitUntil { !model.isDiscoveringExtensions }
-        XCTAssertTrue(model.authorizedExtensionScanDirectories.contains(extraDir.standardizedFileURL))
-
-        model.removeAuthorizedExtensionScanDirectory(extraDir)
-        try await waitUntil { !model.isDiscoveringExtensions }
-        XCTAssertFalse(model.authorizedExtensionScanDirectories.contains(extraDir.standardizedFileURL))
     }
 
-    // MARK: - .xpi 导入类型、危险语义徽章对比度与 Userscripts 代数保护回归
+    // MARK: - Safari 导入类型、危险语义徽章对比度与 Userscripts 代数保护回归
 
-    func testImportPanelAllowsXpiContentTypeAndMentionsXpiInDefaultMessage() throws {
+    func testImportPanelAllowsSafariContentTypesAndExcludesCrxXpi() throws {
         let allowedTypes = ExtensionImportPanel.allowedContentTypes
-        let xpiType = try XCTUnwrap(UTType(filenameExtension: "xpi"), "系统应能解析 .xpi 对应的 UTType")
-        let crxType = try XCTUnwrap(UTType(filenameExtension: "crx"), "系统应能解析 .crx 对应的 UTType")
+        let xpiType = try XCTUnwrap(UTType(filenameExtension: "xpi"))
+        let crxType = try XCTUnwrap(UTType(filenameExtension: "crx"))
 
         XCTAssertTrue(allowedTypes.contains(.application))
         XCTAssertTrue(allowedTypes.contains(.folder))
         XCTAssertTrue(allowedTypes.contains(.zip))
-        XCTAssertTrue(allowedTypes.contains(xpiType), "ExtensionImportPanel.allowedContentTypes 必须包含 .xpi 对应的 UTType")
-        XCTAssertTrue(allowedTypes.contains(crxType), "ExtensionImportPanel.allowedContentTypes 必须包含 .crx 对应的 UTType")
+        XCTAssertFalse(allowedTypes.contains(xpiType), "ExtensionImportPanel 不应再允许导入 .xpi")
+        XCTAssertFalse(allowedTypes.contains(crxType), "ExtensionImportPanel 不应再允许导入 .crx")
 
         let panel = ExtensionImportPanel.makePanel()
-        XCTAssertTrue(panel.allowedContentTypes.contains(xpiType), "NSOpenPanel 实例必须允许选择 .xpi 文件")
-        XCTAssertTrue(panel.message.contains(".xpi"), "默认导入面板提示文案应明确包含 .xpi")
+        XCTAssertFalse(panel.allowedContentTypes.contains(crxType))
+        XCTAssertTrue(panel.message.contains(".appex"))
     }
 
     func testAppearancePalettesProvideAccessibleDangerBadgeTokens() throws {
@@ -794,9 +776,8 @@ final class ManagerExtensionWorkspaceTests: XCTestCase {
         let cases: [(theme: ManagerColorTheme, scheme: ColorScheme, appearance: NSAppearance.Name)] = [
             (.system, .light, .aqua),
             (.system, .dark, .darkAqua),
-            (.appleBlue, .light, .aqua),
-            (.darkConsole, .dark, .darkAqua),
-            (.warmPaper, .light, .aqua),
+            (.light, .light, .aqua),
+            (.dark, .dark, .darkAqua),
         ]
 
         for entry in cases {
@@ -820,15 +801,9 @@ final class ManagerExtensionWorkspaceTests: XCTestCase {
             )
         }
 
-        // 确认 SemanticStatusBadge.Tone.danger 与 ExtensionCompatibilityBadge(.unsupported) 可正常构造
-        let badge = SemanticStatusBadge(title: "核心受限", systemImage: "xmark.octagon.fill", tone: .danger)
-        XCTAssertEqual(badge.title, "核心受限")
-        let unsupportedReport = WebExtensionCompatibilityReport(
-            level: .unsupported,
-            warnings: ["依赖原生宿主"]
-        )
-        let compatibilityBadge = ExtensionCompatibilityBadge(report: unsupportedReport)
-        XCTAssertEqual(compatibilityBadge.report.level, .unsupported)
+        // 确认 SemanticStatusBadge.Tone.danger 可正常构造
+        let badge = SemanticStatusBadge(title: "卸载", systemImage: "xmark.octagon.fill", tone: .danger)
+        XCTAssertEqual(badge.title, "卸载")
     }
 
     func testUserscriptsStatusAndStateRefreshGenerationPreventsStaleOverwrite() async throws {
@@ -1067,18 +1042,8 @@ final class ManagerExtensionWorkspaceTests: XCTestCase {
         XCTAssertEqual(model.userscriptsDirectoryStatus?.scriptCount, 0)
     }
 
-    func testAuthorizedScanDirsDefaultsKeyNormalizesSymlinkAndUpgradableLookupMatchesCore() async throws {
+    func testUpgradableLookupMatchesCoreLogicalIDIsolation() async throws {
         let workspace = try makeWorkspace()
-        let symlinkRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("safarier-ext-symlink-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createSymbolicLink(at: symlinkRoot, withDestinationURL: workspace.root)
-        addTeardownBlock { try? FileManager.default.removeItem(at: symlinkRoot) }
-
-        let symlinkWorkspace = SafarierWorkspace(root: symlinkRoot)
-        let keyReal = ManagerModel.authorizedScanDirsDefaultsKey(for: workspace)
-        let keyLink = ManagerModel.authorizedScanDirsDefaultsKey(for: symlinkWorkspace)
-        XCTAssertEqual(keyReal, keyLink, "符号链接路径与真实路径必须映射到相同的 authorizedScanDirsDefaultsKey")
-        XCTAssertTrue(keyReal.hasSuffix(ProfilesSyncNotification.workspaceScope(for: workspace.root)))
 
         // 验证单次 O(E + D) 查找表与 Core logicalID 隔离语义一致
         let fixtures = workspace.root.appendingPathComponent("lookup-fixtures", isDirectory: true)
@@ -1088,19 +1053,19 @@ final class ManagerExtensionWorkspaceTests: XCTestCase {
 
         let discOtherID = DiscoveredLocalExtension(
             id: v3OtherID.path, name: "Shared Name", version: "3.0.0", manifestVersion: 3,
-            description: "不同 logicalID 同名扩展", source: .chrome, sourceDetail: "Chrome",
+            description: "不同 logicalID 同名扩展", source: .safari, sourceDetail: "Safari · Other.app",
             resourceURL: v3OtherID, displayPath: "~/other-v3", iconURL: nil, requiresNativeHost: false,
-            logicalID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            logicalID: "com.example.other"
         )
         let discSameID = DiscoveredLocalExtension(
             id: v2SameID.path, name: "Shared Name", version: "2.0.0", manifestVersion: 3,
-            description: "同 logicalID 新版本", source: .edge, sourceDetail: "Edge",
+            description: "同 logicalID 新版本", source: .safari, sourceDetail: "Safari · Same.app",
             resourceURL: v2SameID, displayPath: "~/same-v2", iconURL: nil, requiresNativeHost: false,
-            logicalID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            logicalID: "com.example.same"
         )
 
         let model = ManagerModel(workspace: workspace, extensionDiscovery: { [discOtherID, discSameID] })
-        let rawInstalled = await model.importExtension(from: v1Dir, logicalID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        let rawInstalled = await model.importExtension(from: v1Dir, logicalID: "com.example.same")
         let installed = try XCTUnwrap(rawInstalled).record
         model.discoverLocalExtensions(force: true)
         try await waitUntil { model.hasCompletedExtensionDiscovery && !model.isDiscoveringExtensions }
@@ -1201,7 +1166,7 @@ final class ManagerExtensionWorkspaceTests: XCTestCase {
         )
         let discChrome = DiscoveredLocalExtension(
             id: extAChrome.path, name: "Alpha Ext", version: "1.5.0", manifestVersion: 3,
-            description: "Chrome 更高版本", source: .chrome, sourceDetail: "Chrome",
+            description: "Safari 更高版本", source: .safari, sourceDetail: "Safari · Newer.app",
             resourceURL: extAChrome, displayPath: "~/ext-a-chrome", iconURL: nil, requiresNativeHost: false,
             logicalID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         )
@@ -1263,13 +1228,10 @@ final class ManagerExtensionWorkspaceTests: XCTestCase {
         let editor = model.editor(for: profile)
         editor.values.notes = "第一行说明\n第二行测试"
         XCTAssertTrue(editor.hasChanges)
-        model.setDetailTab(.extensions, for: profile.id)
-        XCTAssertEqual(model.detailTab(for: profile.id), .extensions)
-        model.setDetailTab(.general, for: profile.id)
         XCTAssertEqual(model.editor(for: profile).values.notes, "第一行说明\n第二行测试")
         XCTAssertTrue(model.editor(for: profile).hasChanges)
 
-        // 4. 校验 4 套主题新增的 canvasBackground / accentSoftBackground / floatingShadowColor 语义令牌均可正常构建，
+        // 4. 校验经典三档系统外观（跟随系统 / 浅色 / 深色）语义令牌均可正常构建，
         // 且浅色模式下画布底色与纯白卡片保持明度分离（防止白底叠白卡失去层次）。
         for theme in ManagerColorTheme.allCases {
             for scheme in [ColorScheme.light, ColorScheme.dark] {
@@ -1278,7 +1240,7 @@ final class ManagerExtensionWorkspaceTests: XCTestCase {
                 let card = try XCTUnwrap(NSColor(palette.cardBackground).usingColorSpace(.sRGB))
                 XCTAssertNotNil(NSColor(palette.accentSoftBackground).usingColorSpace(.sRGB))
                 XCTAssertNotNil(NSColor(palette.floatingShadowColor).usingColorSpace(.sRGB))
-                if scheme == .light && theme != .darkConsole {
+                if scheme == .light && theme != .dark {
                     XCTAssertNotEqual(
                         String(format: "%.3f-%.3f-%.3f", canvas.redComponent, canvas.greenComponent, canvas.blueComponent),
                         String(format: "%.3f-%.3f-%.3f", card.redComponent, card.greenComponent, card.blueComponent),
@@ -1287,5 +1249,25 @@ final class ManagerExtensionWorkspaceTests: XCTestCase {
                 }
             }
         }
+    }
+
+    func testSetUserscriptsNativeStateDirectoryUpdatesSettingsAndNativeStateAtomically() async throws {
+        let workspace = try makeWorkspace()
+        let model = ManagerModel(workspace: workspace)
+        let authDir = workspace.root.appendingPathComponent("authorized-native-\(UUID().uuidString)", isDirectory: true)
+        let docsDir = authDir.appendingPathComponent("Data/Documents", isDirectory: true)
+        try FileManager.default.createDirectory(at: docsDir, withIntermediateDirectories: true)
+        try #"{"disabled":["blocked.user.js"]}"#.write(
+            to: docsDir.appendingPathComponent("manifest.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        // 即使未挂载跨进程通知观察者，授权原生目录完成后也必须立即在内存同步配置路径与原生禁用状态
+        await model.setUserscriptsNativeStateDirectory(authDir).value
+        XCTAssertEqual(model.userscriptsSettings.nativeStateDirectoryPath, authDir.standardizedFileURL.path)
+        XCTAssertEqual(model.userscriptsNativeState.status, .synced)
+        XCTAssertEqual(model.userscriptsNativeState.disabledFilenames, ["blocked.user.js"])
+        XCTAssertFalse(model.isUserscriptEnabled("blocked.user.js", for: nil))
     }
 }

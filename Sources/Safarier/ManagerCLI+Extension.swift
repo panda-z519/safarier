@@ -186,13 +186,14 @@ extension ManagerCLI {
     ) throws -> (mode: UserscriptsProfileMode?, header: [String], rows: [[String]]) {
         let host = UserscriptsNativeHost(workspaceRoot: workspace.root)
         let settings = host.loadSettings()
+        let nativeState = host.nativeSafariState()
         let scripts = try host.loadAllScripts()
         let mode = profileID.map { settings.profileConfigs[$0]?.mode ?? .inheritGlobal }
         let header = profileID != nil
             ? ["FILENAME", "NAME", "TYPE", "VERSION", "ENABLED", "STATE"]
             : ["FILENAME", "NAME", "TYPE", "VERSION", "ENABLED"]
         let rows = scripts.map { script -> [String] in
-            let enabled = settings.isScriptEnabled(script.filename, for: profileID)
+            let enabled = settings.isScriptEnabled(script.filename, for: profileID, nativeState: nativeState)
             var row = [
                 script.filename,
                 script.name,
@@ -206,7 +207,7 @@ extension ManagerCLI {
                 case .allowlistOnly:
                     state = enabled ? "allowlist" : "excluded"
                 case .inheritGlobal:
-                    let globalEnabled = settings.isScriptEnabled(script.filename, for: nil)
+                    let globalEnabled = settings.isScriptEnabled(script.filename, for: nil, nativeState: nativeState)
                     if enabled && !globalEnabled {
                         state = "profile-on"
                     } else if !enabled && globalEnabled {

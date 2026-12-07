@@ -183,7 +183,7 @@ final class BrowserExtensionsSheetController: NSObject, NSSearchFieldDelegate {
         if filteredRecords.isEmpty {
             if cachedRecords.isEmpty {
                 emptyTitleLabel.stringValue = L10n.text("当前没有已安装扩展。")
-                emptyDescLabel.stringValue = L10n.text("支持导入解包扩展目录、.app、.appex、.zip、.xpi 或 .crx 扩展包，加载后立即在当前环境生效。")
+                emptyDescLabel.stringValue = L10n.text("支持导入 Safari 原生扩展目录、.app、.appex 或 .zip 扩展包，加载后立即在当前环境生效。")
                 emptyLoadButton.isHidden = false
             } else {
                 emptyTitleLabel.stringValue = L10n.text("没有找到与「%@」相符的扩展", query)
@@ -575,7 +575,7 @@ final class BrowserExtensionsSheetController: NSObject, NSSearchFieldDelegate {
         emptyTitleLabel.font = .systemFont(ofSize: 13, weight: .medium)
         emptyTitleLabel.textColor = .labelColor
 
-        emptyDescLabel.stringValue = L10n.text("支持导入解包扩展目录、.app、.appex、.zip、.xpi 或 .crx 扩展包，加载后立即在当前环境生效。")
+        emptyDescLabel.stringValue = L10n.text("支持导入 Safari 原生扩展目录、.app、.appex 或 .zip 扩展包，加载后立即在当前环境生效。")
         emptyDescLabel.font = .systemFont(ofSize: 11)
         emptyDescLabel.textColor = .secondaryLabelColor
         emptyDescLabel.alignment = .center

@@ -30,20 +30,15 @@ extension ManagerModel {
 
     static func makeExtensionDiscoveryReport(
         extensionDiscovery: (@Sendable () -> [DiscoveredLocalExtension])?,
-        extensionDiscoveryReport: (@Sendable ([URL]) -> LocalExtensionDiscoveryReport)?
-    ) -> @Sendable ([URL]) -> LocalExtensionDiscoveryReport {
+        extensionDiscoveryReport: (@Sendable () -> LocalExtensionDiscoveryReport)?
+    ) -> @Sendable () -> LocalExtensionDiscoveryReport {
         if let extensionDiscoveryReport { return extensionDiscoveryReport }
         if let extensionDiscovery {
-            return { _ in LocalExtensionDiscoveryReport(extensions: extensionDiscovery(), restrictedSources: []) }
+            return { LocalExtensionDiscoveryReport(extensions: extensionDiscovery()) }
         }
-        return { additionalDirs in
-            LocalExtensionDiscovery.default.discoverAllWithReport(additionalDirectories: additionalDirs)
+        return {
+            LocalExtensionDiscovery.default.discoverAllWithReport()
         }
-    }
-
-    static func loadAuthorizedExtensionScanDirectories(for workspace: SafarierWorkspace) -> [URL] {
-        let savedPaths = UserDefaults.standard.stringArray(forKey: authorizedScanDirsDefaultsKey(for: workspace)) ?? []
-        return savedPaths.map { URL(fileURLWithPath: $0, isDirectory: true) }
     }
 
     var isViewingExtensions: Bool { selection == .extensions }
@@ -110,7 +105,7 @@ extension ManagerModel {
         }
     }
 
-    /// 异步导入或原地升级扩展（支持解包目录、`.app`、`.appex`、`.zip`、`.xpi`、`.crx`）。
+    /// 异步导入或原地升级 Safari 扩展（支持解包目录、`.app`、`.appex`、`.zip`）。
     /// 解压、校验与文件拷贝全部在后台 `Task.detached` 执行，彻底消除 `@MainActor` 主线程冻结，并带防重入保护。
     @discardableResult
     func importExtension(
@@ -449,55 +444,26 @@ extension ManagerModel {
         return outcomes.upgraded.count
     }
 
-    // MARK: - 授权目录与按需后台发现
+    // MARK: - 按需后台发现本机 Safari 扩展
 
-    static func authorizedScanDirsDefaultsKey(for workspace: SafarierWorkspace) -> String {
-        "SafarierAuthorizedExtensionScanDirs.\(ProfilesSyncNotification.workspaceScope(for: workspace.root))"
-    }
-
-    /// 记录用户通过系统文件选择框授权的浏览器扩展目录，并立即重新扫描。
-    func authorizeExtensionScanDirectory(_ directoryURL: URL) {
-        let standardized = directoryURL.standardizedFileURL
-        if !authorizedExtensionScanDirectories.contains(standardized) {
-            authorizedExtensionScanDirectories.append(standardized)
-            persistAuthorizedExtensionScanDirectories()
-        }
-        discoverLocalExtensions(force: true)
-    }
-
-    /// 移除一条已记住的附加扩展扫描目录并重新扫描。
-    func removeAuthorizedExtensionScanDirectory(_ directoryURL: URL) {
-        let standardized = directoryURL.standardizedFileURL
-        let beforeCount = authorizedExtensionScanDirectories.count
-        authorizedExtensionScanDirectories.removeAll { $0.standardizedFileURL == standardized }
-        guard authorizedExtensionScanDirectories.count != beforeCount else { return }
-        persistAuthorizedExtensionScanDirectories()
-        if hasCompletedExtensionDiscovery { discoverLocalExtensions(force: true) }
-    }
-
-    private func persistAuthorizedExtensionScanDirectories() {
-        UserDefaults.standard.set(authorizedExtensionScanDirectories.map(\.path), forKey: Self.authorizedScanDirsDefaultsKey(for: workspace))
-    }
-
-    /// 按需触发一次本机扩展后台浅层扫描；已缓存或正在扫描时不重复执行。
+    /// 按需触发一次本机 Safari 扩展后台浅层扫描；已缓存或正在扫描时不重复执行。
     func discoverLocalExtensionsIfNeeded() {
         guard !hasCompletedExtensionDiscovery && !isDiscoveringExtensions else { return }
         discoverLocalExtensions(force: false)
     }
 
-    /// 在后台线程执行本机扩展发现并测量耗时；连续触发时取消旧任务并以代数校验防止旧结果覆盖新结果。
+    /// 在后台线程执行本机 Safari 扩展发现并测量耗时；连续触发时取消旧任务并以代数校验防止旧结果覆盖新结果。
     func discoverLocalExtensions(force: Bool = false) {
         if !force, hasCompletedExtensionDiscovery || isDiscoveringExtensions { return }
         discoveryTask?.cancel()
         discoveryGeneration &+= 1
         let generation = discoveryGeneration
         let discover = extensionDiscoveryReport
-        let extraDirs = authorizedExtensionScanDirectories
         isDiscoveringExtensions = true
 
         discoveryTask = Task.detached(priority: .userInitiated) { [weak self] in
             let startedAt = ContinuousClock.now
-            let report = discover(extraDirs)
+            let report = discover()
             let elapsed = startedAt.duration(to: .now)
             let durationMs = max(0, Int((Double(elapsed.components.seconds) * 1000.0) + (Double(elapsed.components.attoseconds) / 1_000_000_000_000_000.0)))
             guard !Task.isCancelled else { return }
@@ -508,7 +474,6 @@ extension ManagerModel {
     private func finishExtensionDiscovery(report: LocalExtensionDiscoveryReport, durationMs: Int, generation: UInt64) {
         guard generation == discoveryGeneration else { return }
         discoveredExtensions = report.extensions
-        restrictedExtensionSources = report.restrictedSources
         lastExtensionDiscoveryDurationMs = durationMs
         hasCompletedExtensionDiscovery = true
         isDiscoveringExtensions = false

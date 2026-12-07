@@ -10,7 +10,7 @@ struct UserscriptsExtensionAccessoryView: View {
 
     @Environment(\.managerAppearancePalette) private var palette
     @State private var isDropTargeted = false
-    @State private var isGlobalScriptsExpanded = false
+    @State private var isGlobalScriptsExpanded = true
     @State private var searchQuery = ""
 
     private var displayPath: String {
@@ -179,10 +179,91 @@ struct UserscriptsExtensionAccessoryView: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted, perform: handleDirectoryDrop)
+        .onAppear {
+            model.loadUserscriptsStateIfNeeded()
+        }
+    }
+
+    private var nativeSafariSyncBanner: some View {
+        let nativeState = model.userscriptsNativeState
+        return HStack(spacing: 8) {
+            switch nativeState.status {
+            case .synced:
+                let enabledInNative = model.userscriptsList.filter { !nativeState.disabledFilenames.contains($0.filename) }.count
+                let disabledInNative = max(0, model.userscriptsList.count - enabledInNative)
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.positiveBadgeText)
+                Text(L10n.text("已同步原生 Safari 状态（原生启用 %lld · 禁用 %lld）", enabledInNative, disabledInNative))
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(palette.positiveBadgeText)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+            case .permissionRequired:
+                Image(systemName: "lock.shield")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.warningBadgeText)
+                Text("受系统沙盒保护，未授权读取原生 Safari 脚本启停状态；暂按默认启用降级。")
+                    .font(.caption2)
+                    .foregroundStyle(palette.warningBadgeText)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                authorizeNativeDirectoryButton(nativeState: nativeState, status: status)
+            case .notAvailable:
+                Image(systemName: "safari")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.secondaryText)
+                Text("未检测到原生 Safari Userscripts 配置，可手动授权目录或直接指定全局策略。")
+                    .font(.caption2)
+                    .foregroundStyle(palette.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                authorizeNativeDirectoryButton(nativeState: nativeState, status: status)
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 7).fill(
+                nativeState.status == .synced
+                    ? palette.positiveBadgeBackground
+                    : (nativeState.status == .permissionRequired ? palette.warningBadgeBackground : palette.cardBackground)
+            )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7).strokeBorder(
+                nativeState.status == .synced
+                    ? palette.positiveBadgeBorder
+                    : (nativeState.status == .permissionRequired ? palette.warningBadgeBorder : palette.borderColor),
+                lineWidth: 0.75
+            )
+        )
+    }
+
+    private func authorizeNativeDirectoryButton(
+        nativeState: NativeSafariUserscriptsState,
+        status: UserscriptsDirectoryStatus
+    ) -> some View {
+        Button("授权读取…") {
+            ExtensionImportPanel.presentDirectoryPicker(
+                title: L10n.text("授权读取原生 Userscripts 状态目录"),
+                message: L10n.text("选择包含原版 Userscripts 配置（manifest.json）的目录后，即可自动跟随原生 Safari 判断脚本启停。"),
+                prompt: L10n.text("授权读取"),
+                initialDirectory: nativeState.suggestedAuthorizationDirectory ?? status.directoryURL,
+                canCreateDirectories: false
+            ) { chosen in
+                model.setUserscriptsNativeStateDirectory(chosen)
+            }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.mini)
+        .fixedSize()
     }
 
     private var globalScriptsPanel: some View {
         VStack(alignment: .leading, spacing: 8) {
+            nativeSafariSyncBanner
+
             HStack(spacing: 8) {
                 InlineSearchField(
                     placeholder: L10n.text("搜索脚本名称、文件名或匹配规则…"),
@@ -197,7 +278,7 @@ struct UserscriptsExtensionAccessoryView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(model.isLoadingUserscripts)
-                .help("刷新脚本列表")
+                .help("刷新脚本列表与原生 Safari 状态")
             }
 
             if model.isLoadingUserscripts && model.userscriptsList.isEmpty {
@@ -221,24 +302,119 @@ struct UserscriptsExtensionAccessoryView: View {
                                 .fill(palette.borderColor)
                                 .frame(height: 0.75)
                         }
-                        UserscriptToggleRow(
-                            script: script,
-                            statusBadge: nil,
-                            isEnabled: Binding(
-                                get: { model.isUserscriptEnabled(script.filename, for: nil) },
-                                set: { model.setGlobalUserscriptsScriptEnabled($0, filename: script.filename) }
-                            )
-                        )
+                        globalScriptPolicyRow(script)
                     }
                 }
                 .background(RoundedRectangle(cornerRadius: 8).fill(palette.cardBackground))
                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.borderColor, lineWidth: 0.75))
             }
 
-            Text("此处开关决定各脚本的全局默认状态；「继承全局」的环境会自动同步，也可在各环境详情页中单独覆写或切为「精选白名单」。")
+            Text("每条脚本可设为「跟随 Safari」「全局启用」或「全局禁用」；各环境详情页中还可单独覆写或切为「精选白名单」。")
                 .font(.caption2)
                 .foregroundStyle(palette.tertiaryText)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func globalScriptPolicyRow(_ script: ParsedUserscriptFile) -> some View {
+        let policy = model.userscriptsGlobalPolicy(for: script.filename)
+        let effective = model.userscriptsGlobalEffectiveSource(for: script.filename)
+        let nativeEnabled = model.userscriptsNativeState.isEnabledInNativeSafari(script.filename)
+        let isCSS = script.type.lowercased() == "css"
+
+        let infoBlock = VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text(script.name)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(effective.isEnabled ? palette.primaryText : palette.secondaryText)
+                    .lineLimit(1)
+                Text(verbatim: isCSS ? "CSS" : "JS")
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .foregroundStyle(isCSS ? palette.ephemeralPillText : palette.persistentPillText)
+                    .background(Capsule().fill(isCSS ? palette.ephemeralPillBackground : palette.persistentPillBackground))
+                if let nativeEnabled {
+                    Text(nativeEnabled ? L10n.text("原生: 已启用") : L10n.text("原生: 已禁用"))
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .foregroundStyle(nativeEnabled ? palette.positiveBadgeText : palette.secondaryText)
+                        .background(Capsule().fill(nativeEnabled ? palette.positiveBadgeBackground : palette.cardSecondaryBackground))
+                        .fixedSize()
+                }
+            }
+            Text(globalEffectiveSummary(effective))
+                .font(.caption2)
+                .foregroundStyle(effective.isEnabled ? palette.positiveBadgeText : palette.tertiaryText)
+                .lineLimit(1)
+        }
+
+        let policyControl = HStack(spacing: 2) {
+            policyPill(title: L10n.text("跟随 Safari"), target: .followNativeSafari, current: policy, filename: script.filename)
+            policyPill(title: L10n.text("全局启用"), target: .forceEnabled, current: policy, filename: script.filename)
+            policyPill(title: L10n.text("全局禁用"), target: .forceDisabled, current: policy, filename: script.filename)
+        }
+        .padding(2)
+        .background(RoundedRectangle(cornerRadius: 7).fill(palette.cardSecondaryBackground))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(palette.borderColor, lineWidth: 0.75))
+        .fixedSize()
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 10) {
+                infoBlock
+                Spacer(minLength: 6)
+                policyControl
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                infoBlock
+                policyControl
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+    }
+
+    private func policyPill(
+        title: String,
+        target: UserscriptsGlobalScriptPolicy,
+        current: UserscriptsGlobalScriptPolicy,
+        filename: String
+    ) -> some View {
+        let isSelected = current == target
+        return Button {
+            model.setGlobalUserscriptsScriptPolicy(target, filename: filename)
+        } label: {
+            Text(title)
+                .font(.caption2.weight(isSelected ? .semibold : .medium))
+                .lineLimit(1)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .foregroundStyle(
+                    isSelected
+                        ? (target == .forceEnabled ? palette.accentForeground : (target == .forceDisabled ? palette.dangerBadgeText : palette.primaryText))
+                        : palette.secondaryText
+                )
+                .background(
+                    RoundedRectangle(cornerRadius: 5).fill(
+                        isSelected
+                            ? (target == .forceEnabled ? palette.accentColor : (target == .forceDisabled ? palette.dangerBadgeFill : palette.cardBackground))
+                            : Color.clear
+                    )
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 5))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func globalEffectiveSummary(_ source: UserscriptsScriptEffectiveSource) -> String {
+        switch source {
+        case .globalForcedEnabled: return L10n.text("全局结果：启用（全局默认启用）")
+        case .globalForcedDisabled: return L10n.text("全局结果：禁用（全局默认禁用）")
+        case .nativeSafariEnabled: return L10n.text("全局结果：启用（跟随原生 Safari）")
+        case .nativeSafariDisabled: return L10n.text("全局结果：禁用（跟随原生 Safari）")
+        case .nativeSafariFallbackEnabled: return L10n.text("全局结果：启用（未同步原生状态，默认启用）")
+        default: return ""
         }
     }
 

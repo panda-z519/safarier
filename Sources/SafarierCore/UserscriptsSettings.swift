@@ -1,8 +1,92 @@
 import Foundation
 
+/// 原生 Safari `Userscripts` 单脚本启停状态的只读探测结果。
+public enum NativeSafariUserscriptsAuthStatus: String, Codable, Equatable, Sendable {
+    /// 已成功读取原生 Safari Userscripts 配置（脚本目录同级清单或原生容器配置）
+    case synced
+    /// 检测到原版容器但受 macOS 沙盒保护，需要用户通过标准目录选择器授权
+    case permissionRequired
+    /// 本机未检测到原版 Userscripts 状态配置
+    case notAvailable
+}
+
+/// 原生 Safari `Userscripts` 的只读状态快照（纯 Foundation 值类型）。
+public struct NativeSafariUserscriptsState: Equatable, Sendable {
+    public let status: NativeSafariUserscriptsAuthStatus
+    public let disabledFilenames: Set<String>
+    public let sourceDescription: String?
+    public let suggestedAuthorizationDirectory: URL?
+
+    public static let notAvailable = NativeSafariUserscriptsState(
+        status: .notAvailable,
+        disabledFilenames: [],
+        sourceDescription: nil,
+        suggestedAuthorizationDirectory: nil
+    )
+
+    public init(
+        status: NativeSafariUserscriptsAuthStatus,
+        disabledFilenames: Set<String> = [],
+        sourceDescription: String? = nil,
+        suggestedAuthorizationDirectory: URL? = nil
+    ) {
+        self.status = status
+        self.disabledFilenames = disabledFilenames
+        self.sourceDescription = sourceDescription
+        self.suggestedAuthorizationDirectory = suggestedAuthorizationDirectory
+    }
+
+    /// 当原生状态已同步时，返回指定脚本在原生 Safari 中的启用态；未同步时返回 `nil`。
+    public func isEnabledInNativeSafari(_ filename: String) -> Bool? {
+        guard status == .synced else { return nil }
+        return !disabledFilenames.contains(filename)
+    }
+}
+
+/// 单条 Userscripts 脚本在 Safarier 内的全局默认策略。
+public enum UserscriptsGlobalScriptPolicy: String, Codable, Equatable, CaseIterable, Sendable {
+    /// 跟随原生 Safari Userscripts 的当前启停状态（默认）
+    case followNativeSafari
+    /// 全局默认启用（覆盖原生 Safari 状态）
+    case forceEnabled
+    /// 全局默认禁用（覆盖原生 Safari 状态）
+    case forceDisabled
+}
+
+/// 单条脚本在指定环境下的实际生效来源（供 UI 精准展示来源微标与「恢复继承」按钮）。
+public enum UserscriptsScriptEffectiveSource: Equatable, Sendable {
+    case allowlistEnabled
+    case allowlistDisabled
+    case profileOverrideEnabled
+    case profileOverrideDisabled
+    case globalForcedEnabled
+    case globalForcedDisabled
+    case nativeSafariEnabled
+    case nativeSafariDisabled
+    case nativeSafariFallbackEnabled
+
+    public var isEnabled: Bool {
+        switch self {
+        case .allowlistEnabled, .profileOverrideEnabled, .globalForcedEnabled, .nativeSafariEnabled, .nativeSafariFallbackEnabled:
+            return true
+        case .allowlistDisabled, .profileOverrideDisabled, .globalForcedDisabled, .nativeSafariDisabled:
+            return false
+        }
+    }
+
+    public var isProfileOverride: Bool {
+        switch self {
+        case .profileOverrideEnabled, .profileOverrideDisabled:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
 /// 单个浏览器环境的 Userscripts 脚本启用策略模式。
 public enum UserscriptsProfileMode: String, Codable, Equatable, Sendable {
-    /// 继承全局脚本启用状态，允许按单脚本进行启用/禁用覆盖。
+    /// 继承全局/原生脚本启用状态，允许按单脚本进行启用/禁用覆盖。
     case inheritGlobal
     /// 仅白名单模式：仅启用该环境明确勾选的脚本，新安装的脚本不会自动启用。
     case allowlistOnly
@@ -48,32 +132,45 @@ public struct UserscriptsProfileScriptConfig: Codable, Equatable, Sendable {
     }
 }
 
-/// Userscripts 兼容原生消息宿主的持久化配置（共享脚本目录，同时支持按环境精准覆盖开关、模式、脚本列表与黑名单）。
+/// Userscripts 兼容原生消息宿主的持久化配置（支持原生 Safari 基准 → 全局三态默认 → 单环境继承覆写/白名单三层启停）。
 public struct UserscriptsHostSettings: Codable, Equatable, Sendable {
     public var saveLocationPath: String?
+    public var nativeStateDirectoryPath: String?
     public var isActive: Bool
     public var disabledFilenames: [String]
+    public var globalScriptPolicies: [String: UserscriptsGlobalScriptPolicy]
     public var blacklist: [String]
     public var profileConfigs: [UUID: UserscriptsProfileScriptConfig]
 
     private enum CodingKeys: String, CodingKey {
         case saveLocationPath
+        case nativeStateDirectoryPath
         case isActive
         case disabledFilenames
+        case globalScriptPolicies
         case blacklist
         case profileConfigs
     }
 
     public init(
         saveLocationPath: String? = nil,
+        nativeStateDirectoryPath: String? = nil,
         isActive: Bool = true,
         disabledFilenames: [String] = [],
+        globalScriptPolicies: [String: UserscriptsGlobalScriptPolicy] = [:],
         blacklist: [String] = [],
         profileConfigs: [UUID: UserscriptsProfileScriptConfig] = [:]
     ) {
         self.saveLocationPath = saveLocationPath
+        self.nativeStateDirectoryPath = nativeStateDirectoryPath
         self.isActive = isActive
-        self.disabledFilenames = disabledFilenames
+        var mergedPolicies = globalScriptPolicies
+        for filename in disabledFilenames where mergedPolicies[filename] == nil {
+            mergedPolicies[filename] = .forceDisabled
+        }
+        let normalizedPolicies = mergedPolicies.filter { $0.value != .followNativeSafari }
+        self.globalScriptPolicies = normalizedPolicies
+        self.disabledFilenames = Self.derivedDisabledFilenames(from: normalizedPolicies)
         self.blacklist = blacklist
         self.profileConfigs = profileConfigs
     }
@@ -81,8 +178,16 @@ public struct UserscriptsHostSettings: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.saveLocationPath = try container.decodeIfPresent(String.self, forKey: .saveLocationPath)
+        self.nativeStateDirectoryPath = try container.decodeIfPresent(String.self, forKey: .nativeStateDirectoryPath)
         self.isActive = try container.decodeIfPresent(Bool.self, forKey: .isActive) ?? true
-        self.disabledFilenames = try container.decodeIfPresent([String].self, forKey: .disabledFilenames) ?? []
+        let legacyDisabled = try container.decodeIfPresent([String].self, forKey: .disabledFilenames) ?? []
+        var rawPolicies = try container.decodeIfPresent([String: UserscriptsGlobalScriptPolicy].self, forKey: .globalScriptPolicies) ?? [:]
+        for filename in legacyDisabled where rawPolicies[filename] == nil {
+            rawPolicies[filename] = .forceDisabled
+        }
+        let policies = rawPolicies.filter { $0.value != .followNativeSafari }
+        self.globalScriptPolicies = policies
+        self.disabledFilenames = Self.derivedDisabledFilenames(from: policies)
         self.blacklist = try container.decodeIfPresent([String].self, forKey: .blacklist) ?? []
 
         if let rawMap = try container.decodeIfPresent([String: UserscriptsProfileScriptConfig].self, forKey: .profileConfigs) {
@@ -102,13 +207,29 @@ public struct UserscriptsHostSettings: Codable, Equatable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encodeIfPresent(saveLocationPath, forKey: .saveLocationPath)
+        try container.encodeIfPresent(nativeStateDirectoryPath, forKey: .nativeStateDirectoryPath)
         try container.encode(isActive, forKey: .isActive)
         try container.encode(disabledFilenames, forKey: .disabledFilenames)
+        if !globalScriptPolicies.isEmpty {
+            try container.encode(globalScriptPolicies, forKey: .globalScriptPolicies)
+        }
         try container.encode(blacklist, forKey: .blacklist)
         if !profileConfigs.isEmpty {
             let stringKeyed = Dictionary(uniqueKeysWithValues: profileConfigs.map { ($0.key.uuidString, $0.value) })
             try container.encode(stringKeyed, forKey: .profileConfigs)
         }
+    }
+
+    private static func derivedDisabledFilenames(from policies: [String: UserscriptsGlobalScriptPolicy]) -> [String] {
+        policies.compactMap { $0.value == .forceDisabled ? $0.key : nil }.sorted()
+    }
+
+    /// 返回指定脚本的全局默认策略（未显式配置时默认为 `.followNativeSafari`）。
+    public func globalPolicy(for filename: String) -> UserscriptsGlobalScriptPolicy {
+        if let explicit = globalScriptPolicies[filename] {
+            return explicit
+        }
+        return disabledFilenames.contains(filename) ? .forceDisabled : .followNativeSafari
     }
 
     /// 返回指定环境下实际生效的 Userscripts 总开关状态。
@@ -127,33 +248,60 @@ public struct UserscriptsHostSettings: Codable, Equatable, Sendable {
         return blacklist
     }
 
-    /// 判断指定脚本在给定环境下是否启用：
-    /// - `inheritGlobal`：优先读取该环境的 `disabledFilenames` / `enabledFilenames` 覆盖，否则继承全局 `!disabledFilenames.contains(filename)`；
-    /// - `allowlistOnly`：仅检查该环境的 `enabledFilenames`，新装脚本绝不自动启用。
-    public func isScriptEnabled(_ filename: String, for profileID: UUID?) -> Bool {
-        if let profileID, let config = profileConfigs[profileID] {
+    /// 计算单条脚本在第 1 层（原生 Safari 基准）+ 第 2 层（全局默认策略）合并后的全局生效来源。
+    public func globalEffectiveSource(
+        _ filename: String,
+        nativeState: NativeSafariUserscriptsState? = nil
+    ) -> UserscriptsScriptEffectiveSource {
+        switch globalPolicy(for: filename) {
+        case .forceEnabled:
+            return .globalForcedEnabled
+        case .forceDisabled:
+            return .globalForcedDisabled
+        case .followNativeSafari:
+            if let nativeEnabled = nativeState?.isEnabledInNativeSafari(filename) {
+                return nativeEnabled ? .nativeSafariEnabled : .nativeSafariDisabled
+            }
+            return .nativeSafariFallbackEnabled
+        }
+    }
+
+    /// 计算单条脚本在指定环境下的三层最终生效来源。
+    public func scriptEffectiveSource(
+        _ filename: String,
+        for profileID: UUID,
+        nativeState: NativeSafariUserscriptsState? = nil
+    ) -> UserscriptsScriptEffectiveSource {
+        if let config = profileConfigs[profileID] {
             switch config.mode {
-            case .inheritGlobal:
-                if config.disabledFilenames.contains(filename) { return false }
-                if config.enabledFilenames.contains(filename) { return true }
-                return !disabledFilenames.contains(filename)
             case .allowlistOnly:
-                return config.enabledFilenames.contains(filename)
+                return config.enabledFilenames.contains(filename) ? .allowlistEnabled : .allowlistDisabled
+            case .inheritGlobal:
+                if config.disabledFilenames.contains(filename) { return .profileOverrideDisabled }
+                if config.enabledFilenames.contains(filename) { return .profileOverrideEnabled }
             }
         }
-        return !disabledFilenames.contains(filename)
+        return globalEffectiveSource(filename, nativeState: nativeState)
+    }
+
+    /// 判断指定脚本在给定环境下是否启用（支持三层合并：原生 Safari 基准 → 全局默认策略 → 单环境策略）。
+    public func isScriptEnabled(
+        _ filename: String,
+        for profileID: UUID?,
+        nativeState: NativeSafariUserscriptsState? = nil
+    ) -> Bool {
+        if let profileID {
+            return scriptEffectiveSource(filename, for: profileID, nativeState: nativeState).isEnabled
+        }
+        return globalEffectiveSource(filename, nativeState: nativeState).isEnabled
     }
 
     /// 切换指定环境的脚本启用模式，并同步清理无意义的覆盖项，杜绝幽灵态残留。
-    /// - Parameters:
-    ///   - mode: 目标策略模式（`.inheritGlobal` 或 `.allowlistOnly`）。
-    ///   - profileID: 目标浏览器环境 ID。
-    ///   - initialEnabledFilenames: 切换到 `.allowlistOnly` 时可选指定的初始白名单；为 `nil` 时清空为 `[]`，
-    ///     绝不将原先 `inheritGlobal` 下对全局禁用脚本的反向覆写残留误当作白名单。
     public mutating func setProfileMode(
         _ mode: UserscriptsProfileMode,
         for profileID: UUID,
-        initialEnabledFilenames: [String]? = nil
+        initialEnabledFilenames: [String]? = nil,
+        nativeState: NativeSafariUserscriptsState? = nil
     ) {
         var config = profileConfigs[profileID] ?? UserscriptsProfileScriptConfig()
         let previousMode = config.mode
@@ -170,16 +318,22 @@ public struct UserscriptsHostSettings: Codable, Equatable, Sendable {
             }
         case .inheritGlobal:
             config.disabledFilenames = []
-            let globalDisabled = Set(disabledFilenames)
-            config.enabledFilenames = Set(config.enabledFilenames).intersection(globalDisabled).sorted()
+            config.enabledFilenames = Set(config.enabledFilenames)
+                .filter { !globalEffectiveSource($0, nativeState: nativeState).isEnabled }
+                .sorted()
         }
         profileConfigs[profileID] = config
     }
 
     /// 设置单个脚本在指定环境（或 `profileID == nil` 时的全局）下的启用状态，自动消除幽灵覆盖态。
-    public mutating func setScriptEnabled(_ enabled: Bool, filename: String, for profileID: UUID?) {
+    public mutating func setScriptEnabled(
+        _ enabled: Bool,
+        filename: String,
+        for profileID: UUID?,
+        nativeState: NativeSafariUserscriptsState? = nil
+    ) {
         guard let profileID else {
-            setGlobalScriptEnabled(enabled, filename: filename)
+            setGlobalScriptEnabled(enabled, filename: filename, nativeState: nativeState)
             return
         }
         var config = profileConfigs[profileID] ?? UserscriptsProfileScriptConfig()
@@ -195,17 +349,17 @@ public struct UserscriptsHostSettings: Codable, Equatable, Sendable {
                 enabledSet.remove(filename)
             }
         case .inheritGlobal:
-            let globallyDisabled = disabledFilenames.contains(filename)
+            let baseEnabled = globalEffectiveSource(filename, nativeState: nativeState).isEnabled
             if enabled {
                 disabledSet.remove(filename)
-                if globallyDisabled {
+                if !baseEnabled {
                     enabledSet.insert(filename)
                 } else {
                     enabledSet.remove(filename)
                 }
             } else {
                 enabledSet.remove(filename)
-                if globallyDisabled {
+                if !baseEnabled {
                     disabledSet.remove(filename)
                 } else {
                     disabledSet.insert(filename)
@@ -218,19 +372,31 @@ public struct UserscriptsHostSettings: Codable, Equatable, Sendable {
         profileConfigs[profileID] = config
     }
 
-    /// 设置单个脚本的全局启用状态，并清理继承模式下与新全局态重合的冗余覆盖项，避免幽灵状态。
-    public mutating func setGlobalScriptEnabled(_ enabled: Bool, filename: String) {
-        var globalDisabled = Set(disabledFilenames)
-        if enabled {
-            globalDisabled.remove(filename)
-        } else {
-            globalDisabled.insert(filename)
-        }
-        disabledFilenames = globalDisabled.sorted()
+    /// 移除单环境对指定脚本的独立覆写，恢复继承全局/原生 Safari 基准态。
+    public mutating func restoreProfileScriptInherit(filename: String, for profileID: UUID) {
+        guard var config = profileConfigs[profileID], config.mode == .inheritGlobal else { return }
+        config.enabledFilenames.removeAll { $0 == filename }
+        config.disabledFilenames.removeAll { $0 == filename }
+        profileConfigs[profileID] = config
+    }
 
+    /// 设置单个脚本的全局三态默认策略（跟随原生 Safari / 全局默认启用 / 全局默认禁用），并清理与新全局态重合的冗余单环境覆写。
+    public mutating func setGlobalScriptPolicy(
+        _ policy: UserscriptsGlobalScriptPolicy,
+        filename: String,
+        nativeState: NativeSafariUserscriptsState? = nil
+    ) {
+        if policy == .followNativeSafari {
+            globalScriptPolicies.removeValue(forKey: filename)
+        } else {
+            globalScriptPolicies[filename] = policy
+        }
+        disabledFilenames = Self.derivedDisabledFilenames(from: globalScriptPolicies)
+
+        let effectiveNow = globalEffectiveSource(filename, nativeState: nativeState).isEnabled
         for (pid, var config) in profileConfigs where config.mode == .inheritGlobal {
             var changed = false
-            if enabled {
+            if effectiveNow {
                 var enabledSet = Set(config.enabledFilenames)
                 if enabledSet.remove(filename) != nil {
                     config.enabledFilenames = enabledSet.sorted()
@@ -249,9 +415,22 @@ public struct UserscriptsHostSettings: Codable, Equatable, Sendable {
         }
     }
 
-    /// 批量设置指定环境下给定脚本列表的启用或禁用状态（单次 `Set` 运算与排序，时间复杂度 O(N log N)）；
-    /// 当输入为空操作且不产生实际状态变化时，绝不凭空创建默认单环境配置对象。
-    public mutating func setAllScriptsEnabled(_ enabled: Bool, filenames: [String], for profileID: UUID) {
+    /// 兼容旧接口：设置单个脚本的全局启用/禁用状态。
+    public mutating func setGlobalScriptEnabled(
+        _ enabled: Bool,
+        filename: String,
+        nativeState: NativeSafariUserscriptsState? = nil
+    ) {
+        setGlobalScriptPolicy(enabled ? .forceEnabled : .forceDisabled, filename: filename, nativeState: nativeState)
+    }
+
+    /// 批量设置指定环境下给定脚本列表的启用或禁用状态（单次 `Set` 运算与排序，时间复杂度 O(N log N)）。
+    public mutating func setAllScriptsEnabled(
+        _ enabled: Bool,
+        filenames: [String],
+        for profileID: UUID,
+        nativeState: NativeSafariUserscriptsState? = nil
+    ) {
         if filenames.isEmpty {
             if !enabled, var existing = profileConfigs[profileID], existing.mode == .allowlistOnly {
                 guard !existing.enabledFilenames.isEmpty || !existing.disabledFilenames.isEmpty else {
@@ -279,24 +458,22 @@ public struct UserscriptsHostSettings: Codable, Equatable, Sendable {
                 enabledSet.subtract(targets)
             }
         case .inheritGlobal:
-            let globalDisabled = Set(disabledFilenames)
-            let targetsGloballyDisabled = targets.intersection(globalDisabled)
-            let targetsGloballyEnabled = targets.subtracting(globalDisabled)
+            let targetsBaseDisabled = Set(targets.filter { !globalEffectiveSource($0, nativeState: nativeState).isEnabled })
+            let targetsBaseEnabled = targets.subtracting(targetsBaseDisabled)
             if enabled {
                 disabledSet.subtract(targets)
-                enabledSet.formUnion(targetsGloballyDisabled)
-                enabledSet.subtract(targetsGloballyEnabled)
+                enabledSet.formUnion(targetsBaseDisabled)
+                enabledSet.subtract(targetsBaseEnabled)
             } else {
                 enabledSet.subtract(targets)
-                disabledSet.formUnion(targetsGloballyEnabled)
-                disabledSet.subtract(targetsGloballyDisabled)
+                disabledSet.formUnion(targetsBaseEnabled)
+                disabledSet.subtract(targetsBaseDisabled)
             }
         }
 
         config.enabledFilenames = enabledSet.sorted()
         config.disabledFilenames = disabledSet.sorted()
 
-        // 若该环境原本无独立配置且运算结果与默认配置等价，则不凭空写入冗余默认对象。
         if !hadExistingConfig && config == UserscriptsProfileScriptConfig() {
             return
         }

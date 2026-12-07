@@ -86,54 +86,30 @@ enum ManagerAvatarStyle: Equatable, Sendable {
     case monochromeBadge
 }
 
-/// 窗口配色主题（与侧边栏风格完全独立，不改动主内容区结构）。
+/// 窗口外观模式（经典三档：跟随系统 / 浅色 / 深色，完全使用 macOS 原生系统语义色与材质）。
 enum ManagerColorTheme: String, CaseIterable, Identifiable, Sendable {
     case system
-    case appleBlue
-    case darkConsole
-    case warmPaper
+    case light
+    case dark
 
     static let defaultsKey = "manager.ui.colorTheme"
     static let defaultTheme: ManagerColorTheme = .system
 
     var id: String { rawValue }
 
-    private struct Swatch {
-        let surface: Color
-        let accent: Color
-    }
-
-    private var swatch: Swatch {
-        switch self {
-        case .system:
-            return Swatch(
-                surface: Color(red: 0.925, green: 0.933, blue: 0.945),
-                accent: Color.accentColor
-            )
-        case .appleBlue:
-            return Swatch(
-                surface: Color(red: 0.953, green: 0.961, blue: 0.976),
-                accent: Color(red: 0.145, green: 0.388, blue: 0.922) // #2563EB
-            )
-        case .darkConsole:
-            return Swatch(
-                surface: Color(red: 0.059, green: 0.090, blue: 0.165),
-                accent: Color(red: 0.133, green: 0.773, blue: 0.369) // #22C55E
-            )
-        case .warmPaper:
-            return Swatch(
-                surface: Color(red: 0.949, green: 0.933, blue: 0.902),
-                accent: Color(red: 0.706, green: 0.325, blue: 0.035) // #B45309
-            )
-        }
-    }
-
     var title: String {
         switch self {
         case .system: return L10n.text("跟随系统")
-        case .appleBlue: return L10n.text("苹果蓝")
-        case .darkConsole: return L10n.text("极客暗黑")
-        case .warmPaper: return L10n.text("暖纸工坊")
+        case .light: return L10n.text("浅色")
+        case .dark: return L10n.text("深色")
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .system: return "circle.lefthalf.filled"
+        case .light: return "sun.max"
+        case .dark: return "moon"
         }
     }
 
@@ -141,8 +117,8 @@ enum ManagerColorTheme: String, CaseIterable, Identifiable, Sendable {
     var appearanceName: NSAppearance.Name? {
         switch self {
         case .system: return nil
-        case .appleBlue, .warmPaper: return .aqua
-        case .darkConsole: return .darkAqua
+        case .light: return .aqua
+        case .dark: return .darkAqua
         }
     }
 
@@ -150,216 +126,83 @@ enum ManagerColorTheme: String, CaseIterable, Identifiable, Sendable {
         appearanceName.flatMap(NSAppearance.init(named:))
     }
 
-    var accentColor: Color? {
-        self == .system ? nil : swatch.accent
-    }
-
-    var previewColors: (surface: Color, accent: Color) {
-        (swatch.surface, swatch.accent)
-    }
+    /// 保持系统原生态，不覆写系统强调色。
+    var accentColor: Color? { nil }
 
     func palette(for colorScheme: ColorScheme, active: Bool) -> ManagerAppearancePalette {
-        let base = swatch
-        switch self {
-        case .system:
-            let isDark = colorScheme == .dark
-            let selectedBg: Color = active
-                ? Color.accentColor
-                : Color(nsColor: .unemphasizedSelectedContentBackgroundColor)
-            return ManagerAppearancePalette(
-                usesSystemChrome: true,
-                windowBackground: Color(nsColor: .windowBackgroundColor),
-                canvasBackground: isDark ? Color.black.opacity(0.16) : Color(red: 0.961, green: 0.965, blue: 0.973),
-                sidebarBackground: .clear,
-                sidebarBottomBarBackground: Color(nsColor: .windowBackgroundColor),
-                cardBackground: Color(nsColor: .controlBackgroundColor),
-                drawerBackground: Color(nsColor: .controlBackgroundColor).opacity(isDark ? 0.55 : 0.72),
-                cardSecondaryBackground: Color.primary.opacity(isDark ? 0.07 : 0.045),
-                borderColor: Color(nsColor: .separatorColor).opacity(0.6),
-                strongBorderColor: Color(nsColor: .separatorColor),
-                primaryText: .primary,
-                secondaryText: .secondary,
-                tertiaryText: Color.secondary.opacity(0.75),
-                hoverBackground: Color.primary.opacity(isDark ? 0.08 : 0.055),
-                accentColor: Color.accentColor,
-                accentForeground: .white,
-                accentSoftBackground: Color.accentColor.opacity(isDark ? 0.20 : 0.11),
-                floatingShadowColor: Color.black.opacity(isDark ? 0.45 : 0.14),
-                selectedRowBackground: selectedBg,
-                selectedRowBorder: .clear,
-                selectedRowShadow: .clear,
-                selectedRowText: active ? .white : .primary,
-                selectedRowSubtitle: active ? Color.white.opacity(0.86) : .secondary,
-                selectedPillBackground: active ? Color.white.opacity(0.24) : Color.accentColor.opacity(0.14),
-                selectedPillText: active ? .white : Color.accentColor,
-                selectedPillBorder: active ? Color.white.opacity(0.36) : .clear,
-                persistentPillBackground: Color.blue.opacity(isDark ? 0.22 : 0.12),
-                persistentPillText: isDark ? Color(red: 0.58, green: 0.78, blue: 1.0) : Color(red: 0.04, green: 0.33, blue: 0.72),
-                ephemeralPillBackground: Color.orange.opacity(isDark ? 0.24 : 0.15),
-                ephemeralPillText: isDark ? Color(red: 1.0, green: 0.80, blue: 0.42) : Color(red: 0.60, green: 0.29, blue: 0.0),
-                positiveBadgeText: isDark ? Color(red: 0.45, green: 0.91, blue: 0.61) : Color(red: 0.08, green: 0.46, blue: 0.22),
-                positiveBadgeBackground: Color(red: 0.133, green: 0.773, blue: 0.369).opacity(isDark ? 0.18 : 0.13),
-                positiveBadgeBorder: Color(red: 0.133, green: 0.773, blue: 0.369).opacity(isDark ? 0.34 : 0.28),
-                warningBadgeText: isDark ? Color(red: 0.99, green: 0.78, blue: 0.38) : Color(red: 0.62, green: 0.27, blue: 0.02),
-                warningBadgeBackground: Color(red: 0.92, green: 0.55, blue: 0.06).opacity(isDark ? 0.22 : 0.14),
-                warningBadgeBorder: Color(red: 0.92, green: 0.55, blue: 0.06).opacity(isDark ? 0.38 : 0.30),
-                dangerBadgeText: isDark ? Color(red: 1.0, green: 0.62, blue: 0.62) : Color(red: 0.68, green: 0.09, blue: 0.09),
-                dangerBadgeFill: isDark
-                    ? Color(red: 0.94, green: 0.27, blue: 0.27).opacity(0.20)
-                    : Color(red: 0.86, green: 0.15, blue: 0.15).opacity(0.12),
-                dangerBadgeStroke: isDark
-                    ? Color(red: 0.94, green: 0.27, blue: 0.27).opacity(0.38)
-                    : Color(red: 0.86, green: 0.15, blue: 0.15).opacity(0.28),
-                runningDotColor: Color(red: 0.133, green: 0.773, blue: 0.369),
-                startingDotColor: .orange
-            )
-
-        case .appleBlue:
-            let ink = Color(red: 0.059, green: 0.090, blue: 0.165)
-            let blue = base.accent
-            return ManagerAppearancePalette(
-                usesSystemChrome: false,
-                windowBackground: base.surface,
-                canvasBackground: base.surface,
-                sidebarBackground: Color(red: 0.980, green: 0.984, blue: 0.992),
-                sidebarBottomBarBackground: Color(red: 0.969, green: 0.976, blue: 0.988),
-                cardBackground: .white,
-                drawerBackground: .white,
-                cardSecondaryBackground: Color(red: 0.953, green: 0.961, blue: 0.976),
-                borderColor: ink.opacity(0.08),
-                strongBorderColor: ink.opacity(0.14),
-                primaryText: ink,
-                secondaryText: Color(red: 0.278, green: 0.333, blue: 0.412),
-                tertiaryText: Color(red: 0.431, green: 0.486, blue: 0.569),
-                hoverBackground: ink.opacity(0.045),
-                accentColor: blue,
-                accentForeground: .white,
-                accentSoftBackground: blue.opacity(0.11),
-                floatingShadowColor: ink.opacity(0.14),
-                selectedRowBackground: active ? ink : Color(red: 0.894, green: 0.914, blue: 0.945),
-                selectedRowBorder: .clear,
-                selectedRowShadow: .clear,
-                selectedRowText: active ? .white : ink,
-                selectedRowSubtitle: active ? Color(red: 0.796, green: 0.835, blue: 0.882) : Color(red: 0.278, green: 0.333, blue: 0.412),
-                selectedPillBackground: active ? Color.white.opacity(0.18) : .white,
-                selectedPillText: active ? .white : ink,
-                selectedPillBorder: active ? Color.white.opacity(0.28) : Color(red: 0.820, green: 0.851, blue: 0.898),
-                persistentPillBackground: Color(red: 0.933, green: 0.949, blue: 0.973),
-                persistentPillText: Color(red: 0.200, green: 0.255, blue: 0.333),
-                ephemeralPillBackground: Color(red: 0.996, green: 0.953, blue: 0.780),
-                ephemeralPillText: Color(red: 0.573, green: 0.251, blue: 0.055),
-                positiveBadgeText: Color(red: 0.075, green: 0.447, blue: 0.216),
-                positiveBadgeBackground: Color(red: 0.863, green: 0.988, blue: 0.906),
-                positiveBadgeBorder: Color(red: 0.525, green: 0.937, blue: 0.675),
-                warningBadgeText: Color(red: 0.608, green: 0.263, blue: 0.031),
-                warningBadgeBackground: Color(red: 0.996, green: 0.941, blue: 0.835),
-                warningBadgeBorder: Color(red: 0.969, green: 0.780, blue: 0.451),
-                dangerBadgeText: Color(red: 0.651, green: 0.094, blue: 0.125),
-                dangerBadgeFill: Color(red: 0.996, green: 0.886, blue: 0.886),
-                dangerBadgeStroke: Color(red: 0.969, green: 0.631, blue: 0.631),
-                runningDotColor: Color(red: 0.133, green: 0.773, blue: 0.369),
-                startingDotColor: .orange
-            )
-
-        case .darkConsole:
-            let emerald = base.accent
-            return ManagerAppearancePalette(
-                usesSystemChrome: false,
-                windowBackground: base.surface,
-                canvasBackground: base.surface,
-                sidebarBackground: Color(red: 0.075, green: 0.110, blue: 0.192),
-                sidebarBottomBarBackground: Color(red: 0.090, green: 0.133, blue: 0.231),
-                cardBackground: Color(red: 0.106, green: 0.141, blue: 0.220),
-                drawerBackground: Color.white.opacity(0.035),
-                cardSecondaryBackground: Color(red: 0.141, green: 0.188, blue: 0.286),
-                borderColor: Color(red: 0.580, green: 0.639, blue: 0.722).opacity(0.18),
-                strongBorderColor: Color(red: 0.580, green: 0.639, blue: 0.722).opacity(0.30),
-                primaryText: Color(red: 0.973, green: 0.980, blue: 0.988),
-                secondaryText: Color(red: 0.580, green: 0.639, blue: 0.722),
-                tertiaryText: Color(red: 0.478, green: 0.545, blue: 0.639),
-                hoverBackground: Color.white.opacity(0.06),
-                accentColor: emerald,
-                accentForeground: Color(red: 0.024, green: 0.157, blue: 0.078), // #062814，与 #22C55E 对比度 > 7.8:1
-                accentSoftBackground: emerald.opacity(0.16),
-                floatingShadowColor: Color.black.opacity(0.55),
-                selectedRowBackground: Color(red: 0.145, green: 0.200, blue: 0.310),
-                selectedRowBorder: emerald.opacity(active ? 0.45 : 0.22),
-                selectedRowShadow: .clear,
-                selectedRowText: Color(red: 0.973, green: 0.980, blue: 0.988),
-                selectedRowSubtitle: Color(red: 0.796, green: 0.835, blue: 0.882),
-                selectedPillBackground: emerald.opacity(0.18),
-                selectedPillText: Color(red: 0.525, green: 0.937, blue: 0.675),
-                selectedPillBorder: emerald.opacity(0.35),
-                persistentPillBackground: Color(red: 0.580, green: 0.639, blue: 0.722).opacity(0.16),
-                persistentPillText: Color(red: 0.796, green: 0.835, blue: 0.882),
-                ephemeralPillBackground: Color(red: 0.961, green: 0.620, blue: 0.043).opacity(0.20),
-                ephemeralPillText: Color(red: 0.988, green: 0.827, blue: 0.302),
-                positiveBadgeText: Color(red: 0.525, green: 0.937, blue: 0.675),
-                positiveBadgeBackground: emerald.opacity(0.18),
-                positiveBadgeBorder: emerald.opacity(0.35),
-                warningBadgeText: Color(red: 0.992, green: 0.812, blue: 0.349),
-                warningBadgeBackground: Color(red: 0.961, green: 0.580, blue: 0.043).opacity(0.20),
-                warningBadgeBorder: Color(red: 0.961, green: 0.580, blue: 0.043).opacity(0.38),
-                dangerBadgeText: Color(red: 0.988, green: 0.647, blue: 0.647),
-                dangerBadgeFill: Color(red: 0.937, green: 0.267, blue: 0.267).opacity(0.20),
-                dangerBadgeStroke: Color(red: 0.937, green: 0.267, blue: 0.267).opacity(0.40),
-                runningDotColor: emerald,
-                startingDotColor: Color(red: 0.984, green: 0.749, blue: 0.141)
-            )
-
-        case .warmPaper:
-            let terracotta = base.accent
-            return ManagerAppearancePalette(
-                usesSystemChrome: false,
-                windowBackground: Color(red: 0.980, green: 0.973, blue: 0.953),
-                canvasBackground: Color(red: 0.961, green: 0.949, blue: 0.922),
-                sidebarBackground: base.surface,
-                sidebarBottomBarBackground: Color(red: 0.918, green: 0.894, blue: 0.847),
-                cardBackground: Color(red: 1.0, green: 0.992, blue: 0.976),
-                drawerBackground: Color(red: 1.0, green: 0.992, blue: 0.976).opacity(0.82),
-                cardSecondaryBackground: Color(red: 0.957, green: 0.937, blue: 0.902),
-                borderColor: Color(red: 0.886, green: 0.859, blue: 0.816),
-                strongBorderColor: Color(red: 0.812, green: 0.773, blue: 0.710),
-                primaryText: Color(red: 0.153, green: 0.133, blue: 0.106),
-                secondaryText: Color(red: 0.373, green: 0.333, blue: 0.286),
-                tertiaryText: Color(red: 0.478, green: 0.439, blue: 0.388),
-                hoverBackground: Color(red: 0.153, green: 0.133, blue: 0.106).opacity(0.05),
-                accentColor: terracotta,
-                accentForeground: .white,
-                accentSoftBackground: terracotta.opacity(0.12),
-                floatingShadowColor: Color(red: 0.267, green: 0.204, blue: 0.133).opacity(0.16),
-                selectedRowBackground: .white,
-                selectedRowBorder: Color(red: 0.851, green: 0.725, blue: 0.608),
-                selectedRowShadow: Color(red: 0.267, green: 0.204, blue: 0.133).opacity(0.10),
-                selectedRowText: Color(red: 0.133, green: 0.106, blue: 0.075),
-                selectedRowSubtitle: Color(red: 0.396, green: 0.341, blue: 0.282),
-                selectedPillBackground: Color(red: 0.996, green: 0.953, blue: 0.780),
-                selectedPillText: Color(red: 0.573, green: 0.251, blue: 0.055),
-                selectedPillBorder: Color(red: 0.992, green: 0.902, blue: 0.541),
-                persistentPillBackground: Color(red: 0.925, green: 0.906, blue: 0.871),
-                persistentPillText: Color(red: 0.298, green: 0.267, blue: 0.231),
-                ephemeralPillBackground: Color(red: 0.992, green: 0.922, blue: 0.816),
-                ephemeralPillText: Color(red: 0.604, green: 0.204, blue: 0.071),
-                positiveBadgeText: Color(red: 0.118, green: 0.412, blue: 0.247),
-                positiveBadgeBackground: Color(red: 0.886, green: 0.953, blue: 0.906),
-                positiveBadgeBorder: Color(red: 0.620, green: 0.824, blue: 0.690),
-                warningBadgeText: Color(red: 0.592, green: 0.247, blue: 0.047),
-                warningBadgeBackground: Color(red: 0.988, green: 0.929, blue: 0.831),
-                warningBadgeBorder: Color(red: 0.906, green: 0.729, blue: 0.467),
-                dangerBadgeText: Color(red: 0.631, green: 0.133, blue: 0.118),
-                dangerBadgeFill: Color(red: 0.988, green: 0.894, blue: 0.875),
-                dangerBadgeStroke: Color(red: 0.894, green: 0.612, blue: 0.576),
-                runningDotColor: Color(red: 0.231, green: 0.510, blue: 0.345),
-                startingDotColor: Color(red: 0.851, green: 0.467, blue: 0.024)
-            )
-        }
+        let isDark: Bool = {
+            switch self {
+            case .system: return colorScheme == .dark
+            case .light: return false
+            case .dark: return true
+            }
+        }()
+        let selectedBg: Color = active
+            ? Color.accentColor
+            : Color(nsColor: .unemphasizedSelectedContentBackgroundColor)
+        return ManagerAppearancePalette(
+            usesSystemChrome: true,
+            windowBackground: Color(nsColor: .windowBackgroundColor),
+            canvasBackground: isDark ? Color.black.opacity(0.16) : Color(red: 0.961, green: 0.965, blue: 0.973),
+            sidebarBackground: .clear,
+            sidebarBottomBarBackground: Color(nsColor: .windowBackgroundColor),
+            cardBackground: Color(nsColor: .controlBackgroundColor),
+            drawerBackground: Color(nsColor: .controlBackgroundColor).opacity(isDark ? 0.55 : 0.72),
+            cardSecondaryBackground: Color.primary.opacity(isDark ? 0.07 : 0.045),
+            borderColor: Color(nsColor: .separatorColor).opacity(0.6),
+            strongBorderColor: Color(nsColor: .separatorColor),
+            primaryText: .primary,
+            secondaryText: .secondary,
+            tertiaryText: Color.secondary.opacity(0.75),
+            hoverBackground: Color.primary.opacity(isDark ? 0.08 : 0.055),
+            accentColor: Color.accentColor,
+            accentForeground: .white,
+            accentSoftBackground: Color.accentColor.opacity(isDark ? 0.20 : 0.11),
+            floatingShadowColor: Color.black.opacity(isDark ? 0.45 : 0.14),
+            selectedRowBackground: selectedBg,
+            selectedRowBorder: .clear,
+            selectedRowShadow: .clear,
+            selectedRowText: active ? .white : .primary,
+            selectedRowSubtitle: active ? Color.white.opacity(0.86) : .secondary,
+            selectedPillBackground: active ? Color.white.opacity(0.24) : Color.accentColor.opacity(0.14),
+            selectedPillText: active ? .white : Color.accentColor,
+            selectedPillBorder: active ? Color.white.opacity(0.36) : .clear,
+            persistentPillBackground: Color.blue.opacity(isDark ? 0.22 : 0.12),
+            persistentPillText: isDark ? Color(red: 0.58, green: 0.78, blue: 1.0) : Color(red: 0.04, green: 0.33, blue: 0.72),
+            ephemeralPillBackground: Color.orange.opacity(isDark ? 0.24 : 0.15),
+            ephemeralPillText: isDark ? Color(red: 1.0, green: 0.80, blue: 0.42) : Color(red: 0.60, green: 0.29, blue: 0.0),
+            positiveBadgeText: isDark ? Color(red: 0.45, green: 0.91, blue: 0.61) : Color(red: 0.08, green: 0.46, blue: 0.22),
+            positiveBadgeBackground: Color(red: 0.133, green: 0.773, blue: 0.369).opacity(isDark ? 0.18 : 0.13),
+            positiveBadgeBorder: Color(red: 0.133, green: 0.773, blue: 0.369).opacity(isDark ? 0.34 : 0.28),
+            warningBadgeText: isDark ? Color(red: 0.99, green: 0.78, blue: 0.38) : Color(red: 0.62, green: 0.27, blue: 0.02),
+            warningBadgeBackground: Color(red: 0.92, green: 0.55, blue: 0.06).opacity(isDark ? 0.22 : 0.14),
+            warningBadgeBorder: Color(red: 0.92, green: 0.55, blue: 0.06).opacity(isDark ? 0.38 : 0.30),
+            dangerBadgeText: isDark ? Color(red: 1.0, green: 0.62, blue: 0.62) : Color(red: 0.68, green: 0.09, blue: 0.09),
+            dangerBadgeFill: isDark
+                ? Color(red: 0.94, green: 0.27, blue: 0.27).opacity(0.20)
+                : Color(red: 0.86, green: 0.15, blue: 0.15).opacity(0.12),
+            dangerBadgeStroke: isDark
+                ? Color(red: 0.94, green: 0.27, blue: 0.27).opacity(0.38)
+                : Color(red: 0.86, green: 0.15, blue: 0.15).opacity(0.28),
+            runningDotColor: Color(red: 0.133, green: 0.773, blue: 0.369),
+            startingDotColor: .orange
+        )
     }
 
     static func resolve(_ rawValue: String?) -> ManagerColorTheme {
-        guard let rawValue, let theme = ManagerColorTheme(rawValue: rawValue) else {
+        guard let rawValue else { return defaultTheme }
+        if let theme = ManagerColorTheme(rawValue: rawValue) {
+            return theme
+        }
+        // 平滑迁移旧版自定义皮肤键值。
+        switch rawValue {
+        case "appleBlue", "warmPaper":
+            return .light
+        case "darkConsole":
+            return .dark
+        default:
             return defaultTheme
         }
-        return theme
     }
 
     static func load(from defaults: UserDefaults = .standard) -> ManagerColorTheme {
@@ -466,8 +309,8 @@ struct ManagerAppearanceProvider<Content: View>: View {
     private var effectiveColorScheme: ColorScheme {
         switch colorTheme {
         case .system: return colorScheme
-        case .appleBlue, .warmPaper: return .light
-        case .darkConsole: return .dark
+        case .light: return .light
+        case .dark: return .dark
         }
     }
 

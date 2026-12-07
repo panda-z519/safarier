@@ -113,7 +113,7 @@ extension ManagerModel {
         refreshUserscriptsState()
     }
 
-    /// 后台刷新 Userscripts 全部脚本清单与宿主配置。
+    /// 后台刷新 Userscripts 全部脚本清单、宿主配置与原生 Safari 状态。
     func refreshUserscriptsState(
         stateLoader: (@Sendable (URL) -> (UserscriptsHostSettings, [ParsedUserscriptFile]))? = nil
     ) {
@@ -128,19 +128,23 @@ extension ManagerModel {
         let startedWithoutPendingMutations = pendingUserscriptsMutationCount == 0
         let root = workspace.root
         let host = userscriptsHost
-        let loadState: @Sendable () -> (UserscriptsHostSettings, [ParsedUserscriptFile])
+        let loadState: @Sendable () -> (UserscriptsHostSettings, NativeSafariUserscriptsState, [ParsedUserscriptFile])
         if let stateLoader {
-            loadState = { stateLoader(root) }
+            loadState = {
+                let (s, scripts) = stateLoader(root)
+                return (s, .notAvailable, scripts)
+            }
         } else {
-            loadState = { (host.loadSettings(), (try? host.loadAllScripts()) ?? []) }
+            loadState = { (host.loadSettings(), host.nativeSafariState(), (try? host.loadAllScripts()) ?? []) }
         }
         isLoadingUserscripts = true
 
         userscriptsListTask = Task.detached(priority: .utility) { [weak self] in
-            let (settings, scripts) = loadState()
+            let (settings, nativeState, scripts) = loadState()
             guard !Task.isCancelled else { return }
             await self?.finishUserscriptsStateRefresh(
                 settings: settings,
+                nativeState: nativeState,
                 scripts: scripts,
                 generation: generation,
                 mutationGeneration: capturedMutationGeneration,
@@ -149,21 +153,22 @@ extension ManagerModel {
         }
     }
 
-    /// 在主线程校验代数匹配与扩展安装态后写回脚本清单与宿主配置，防止卸载、连点刷新或并发写盘后被旧快照倒退覆写。
+    /// 在主线程校验代数匹配与扩展安装态后写回脚本清单、原生状态与宿主配置，防止卸载、连点刷新或并发写盘后被旧快照倒退覆写。
     func finishUserscriptsStateRefresh(
         settings: UserscriptsHostSettings,
+        nativeState: NativeSafariUserscriptsState = .notAvailable,
         scripts: [ParsedUserscriptFile],
         generation: UInt64,
         mutationGeneration: UInt64? = nil,
         allowSettingsUpdate: Bool = true
     ) {
         guard generation == userscriptsStateGeneration, hasInstalledUserscriptsExtension else { return }
-        // 仅在刷新启动与完成瞬间均无排队中写盘、且期间无更新写盘提交时，才允许覆写 userscriptsSettings，杜绝旧快照回弹开关。
         if allowSettingsUpdate,
            pendingUserscriptsMutationCount == 0,
            mutationGeneration == nil || mutationGeneration == userscriptsMutationGeneration {
             userscriptsSettings = settings
         }
+        userscriptsNativeState = nativeState
         userscriptsList = scripts
         hasLoadedUserscriptsState = true
         isLoadingUserscripts = false
@@ -181,6 +186,7 @@ extension ManagerModel {
         if userscriptsSettings != UserscriptsHostSettings() {
             userscriptsSettings = UserscriptsHostSettings()
         }
+        userscriptsNativeState = .notAvailable
         hasLoadedUserscriptsState = false
         isLoadingUserscripts = false
     }
@@ -191,25 +197,37 @@ extension ManagerModel {
         userscriptsSettings.profileConfigs[profileID]?.mode ?? .inheritGlobal
     }
 
+    func userscriptsGlobalPolicy(for filename: String) -> UserscriptsGlobalScriptPolicy {
+        userscriptsSettings.globalPolicy(for: filename)
+    }
+
+    func userscriptsGlobalEffectiveSource(for filename: String) -> UserscriptsScriptEffectiveSource {
+        userscriptsSettings.globalEffectiveSource(filename, nativeState: userscriptsNativeState)
+    }
+
+    func userscriptsEffectiveSource(_ filename: String, for profileID: UUID) -> UserscriptsScriptEffectiveSource {
+        userscriptsSettings.scriptEffectiveSource(filename, for: profileID, nativeState: userscriptsNativeState)
+    }
+
     func isUserscriptEnabled(_ filename: String, for profileID: UUID?) -> Bool {
-        userscriptsSettings.isScriptEnabled(filename, for: profileID)
+        userscriptsSettings.isScriptEnabled(filename, for: profileID, nativeState: userscriptsNativeState)
     }
 
     func effectiveUserscriptsCount(for profileID: UUID) -> Int {
-        userscriptsList.filter { userscriptsSettings.isScriptEnabled($0.filename, for: profileID) }.count
+        userscriptsList.filter { userscriptsSettings.isScriptEnabled($0.filename, for: profileID, nativeState: userscriptsNativeState) }.count
     }
 
     func globalEnabledUserscriptsCount() -> Int {
-        userscriptsList.filter { userscriptsSettings.isScriptEnabled($0.filename, for: nil) }.count
+        userscriptsList.filter { userscriptsSettings.isScriptEnabled($0.filename, for: nil, nativeState: userscriptsNativeState) }.count
     }
 
     // MARK: - 后台串行写盘与目录操作
 
-    /// 切换指定环境的 Userscripts 策略模式（继承全局 vs 仅运行勾选脚本），后台写盘并直接消费宿主返回的最新配置更新 UI。
+    /// 切换指定环境的 Userscripts 策略模式（继承全局/原生 vs 精选白名单），后台写盘并直接消费宿主返回的最新配置更新 UI。
     @discardableResult
     func setUserscriptsProfileMode(_ mode: UserscriptsProfileMode, for profileID: UUID) -> Task<Void, Never> {
         var optimistic = userscriptsSettings
-        optimistic.setProfileMode(mode, for: profileID)
+        optimistic.setProfileMode(mode, for: profileID, nativeState: userscriptsNativeState)
         userscriptsSettings = optimistic
         return enqueueUserscriptsSettingsMutation(errorTitle: L10n.text("切换脚本运行模式失败")) { host in
             try host.setProfileMode(mode, for: profileID)
@@ -220,10 +238,21 @@ extension ManagerModel {
     @discardableResult
     func setUserscriptsScriptEnabled(_ enabled: Bool, filename: String, for profileID: UUID) -> Task<Void, Never> {
         var optimistic = userscriptsSettings
-        optimistic.setScriptEnabled(enabled, filename: filename, for: profileID)
+        optimistic.setScriptEnabled(enabled, filename: filename, for: profileID, nativeState: userscriptsNativeState)
         userscriptsSettings = optimistic
         return enqueueUserscriptsSettingsMutation(errorTitle: L10n.text("更新脚本开关状态失败")) { host in
             try host.setScriptEnabled(enabled, filename: filename, for: profileID)
+        }
+    }
+
+    /// 清除指定环境对单个脚本的独立覆写，恢复继承全局/原生 Safari 基准态。
+    @discardableResult
+    func restoreUserscriptsProfileInherit(filename: String, for profileID: UUID) -> Task<Void, Never> {
+        var optimistic = userscriptsSettings
+        optimistic.restoreProfileScriptInherit(filename: filename, for: profileID)
+        userscriptsSettings = optimistic
+        return enqueueUserscriptsSettingsMutation(errorTitle: L10n.text("恢复脚本继承失败")) { host in
+            try host.restoreProfileScriptInherit(filename: filename, for: profileID)
         }
     }
 
@@ -236,10 +265,21 @@ extension ManagerModel {
     ) -> Task<Void, Never> {
         let targets = filenames ?? userscriptsList.map(\.filename)
         var optimistic = userscriptsSettings
-        optimistic.setAllScriptsEnabled(enabled, filenames: targets, for: profileID)
+        optimistic.setAllScriptsEnabled(enabled, filenames: targets, for: profileID, nativeState: userscriptsNativeState)
         userscriptsSettings = optimistic
         return enqueueUserscriptsSettingsMutation(errorTitle: L10n.text("批量更新脚本开关状态失败")) { host in
             try host.setAllScriptsEnabled(enabled, filenames: targets, for: profileID)
+        }
+    }
+
+    /// 设置单个脚本的全局三态默认策略（跟随原生 Safari / 全局默认启用 / 全局默认禁用）。
+    @discardableResult
+    func setGlobalUserscriptsScriptPolicy(_ policy: UserscriptsGlobalScriptPolicy, filename: String) -> Task<Void, Never> {
+        var optimistic = userscriptsSettings
+        optimistic.setGlobalScriptPolicy(policy, filename: filename, nativeState: userscriptsNativeState)
+        userscriptsSettings = optimistic
+        return enqueueUserscriptsSettingsMutation(errorTitle: L10n.text("更新全局脚本策略失败")) { host in
+            try host.setGlobalScriptPolicy(policy, filename: filename)
         }
     }
 
@@ -247,11 +287,57 @@ extension ManagerModel {
     @discardableResult
     func setGlobalUserscriptsScriptEnabled(_ enabled: Bool, filename: String) -> Task<Void, Never> {
         var optimistic = userscriptsSettings
-        optimistic.setGlobalScriptEnabled(enabled, filename: filename)
+        optimistic.setGlobalScriptEnabled(enabled, filename: filename, nativeState: userscriptsNativeState)
         userscriptsSettings = optimistic
         return enqueueUserscriptsSettingsMutation(errorTitle: L10n.text("更新全局脚本开关失败")) { host in
             try host.setGlobalScriptEnabled(enabled, filename: filename)
         }
+    }
+
+    /// 记录用户授权的原生 Safari Userscripts 配置目录并串行写盘直接同步最新配置与原生状态，消除跨进程通知时序竞态。
+    @discardableResult
+    func setUserscriptsNativeStateDirectory(_ directoryURL: URL) -> Task<Void, Never> {
+        userscriptsMutationGeneration &+= 1
+        pendingUserscriptsMutationCount += 1
+        let generation = userscriptsMutationGeneration
+        let previousTask = userscriptsMutationTask
+        let host = userscriptsHost
+        let task = Task { @MainActor [weak self] in
+            var decremented = false
+            let decrementIfNeeded: () -> Void = {
+                guard !decremented else { return }
+                decremented = true
+                if let self {
+                    self.pendingUserscriptsMutationCount = max(0, self.pendingUserscriptsMutationCount - 1)
+                }
+            }
+            defer { decrementIfNeeded() }
+
+            if let previousTask {
+                await previousTask.value
+            }
+            guard !Task.isCancelled else { return }
+            do {
+                let (updatedSettings, updatedNativeState) = try await Task.detached(priority: .userInitiated) {
+                    try host.setNativeStateDirectory(directoryURL)
+                }.value
+                guard let self else { return }
+                if self.userscriptsMutationGeneration == generation {
+                    self.userscriptsSettings = updatedSettings
+                    self.userscriptsNativeState = updatedNativeState
+                }
+                decrementIfNeeded()
+                // 仅在已安装 Userscripts、未挂载配置变更观察者且尚未加载脚本列表时，补一次完整刷新。
+                if self.hasInstalledUserscriptsExtension && self.userscriptsConfigObserver == nil && !self.hasLoadedUserscriptsState {
+                    self.refreshUserscriptsState()
+                }
+            } catch {
+                decrementIfNeeded()
+                self?.report(L10n.text("授权原生 Userscripts 状态目录失败"), error)
+            }
+        }
+        userscriptsMutationTask = task
+        return task
     }
 
     /// 关联或更换全局 Userscripts 脚本目录；在后台线程写盘，并避免与跨进程通知叠加触发两轮重复扫盘。

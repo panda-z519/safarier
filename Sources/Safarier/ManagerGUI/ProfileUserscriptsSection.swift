@@ -89,7 +89,7 @@ struct ProfileUserscriptsSection: View {
 
             // 紧凑双模式切换药丸
             HStack(spacing: 2) {
-                modePill(title: L10n.text("继承全局"), target: .inheritGlobal)
+                modePill(title: L10n.text("继承全局/原生"), target: .inheritGlobal)
                 modePill(title: L10n.text("精选白名单"), target: .allowlistOnly)
             }
             .padding(2)
@@ -266,13 +266,14 @@ struct ProfileUserscriptsSection: View {
     }
 
     private func scriptGridCard(_ script: ParsedUserscriptFile) -> some View {
-        let isEnabled = model.isUserscriptEnabled(script.filename, for: profileID)
+        let source = model.userscriptsEffectiveSource(script.filename, for: profileID)
+        let isEnabled = source.isEnabled
         let isCSS = script.type.lowercased() == "css"
         let matchSummary = script.matches.first ?? script.includes.first ?? script.filename
         let trimmedVersion = script.version.trimmingCharacters(in: .whitespacesAndNewlines)
 
         return HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3.5) {
                 HStack(spacing: 6) {
                     Text(verbatim: isCSS ? "CSS" : "JS")
                         .font(.system(size: 9.5, weight: .bold, design: .monospaced))
@@ -290,6 +291,13 @@ struct ProfileUserscriptsSection: View {
                 }
 
                 HStack(spacing: 5) {
+                    Text(sourceLabel(for: source))
+                        .font(.caption2.weight(source.isProfileOverride ? .medium : .regular))
+                        .foregroundStyle(source.isProfileOverride ? palette.warningBadgeText : palette.secondaryText)
+                        .lineLimit(1)
+                    Text(verbatim: "·")
+                        .font(.caption2)
+                        .foregroundStyle(palette.tertiaryText)
                     Text(verbatim: matchSummary)
                         .font(.caption2)
                         .monospaced()
@@ -307,6 +315,16 @@ struct ProfileUserscriptsSection: View {
             }
 
             Spacer(minLength: 6)
+
+            if source.isProfileOverride {
+                Button("恢复继承") {
+                    model.restoreUserscriptsProfileInherit(filename: script.filename, for: profileID)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .fixedSize()
+                .help("移除当前环境的独立覆写，恢复跟随全局/原生 Safari 状态")
+            }
 
             Toggle(
                 script.name,
@@ -328,5 +346,28 @@ struct ProfileUserscriptsSection: View {
                 .strokeBorder(isEnabled ? palette.positiveBadgeBorder : palette.borderColor, lineWidth: 0.75)
         )
         .help(script.filename)
+    }
+
+    private func sourceLabel(for source: UserscriptsScriptEffectiveSource) -> String {
+        switch source {
+        case .allowlistEnabled:
+            return L10n.text("白名单已勾选")
+        case .allowlistDisabled:
+            return L10n.text("白名单未勾选")
+        case .profileOverrideEnabled:
+            return L10n.text("本环境单独启用")
+        case .profileOverrideDisabled:
+            return L10n.text("本环境单独禁用")
+        case .globalForcedEnabled:
+            return L10n.text("继承：全局默认启用")
+        case .globalForcedDisabled:
+            return L10n.text("继承：全局默认禁用")
+        case .nativeSafariEnabled:
+            return L10n.text("继承：跟随原生 Safari（已启用）")
+        case .nativeSafariDisabled:
+            return L10n.text("继承：跟随原生 Safari（已禁用）")
+        case .nativeSafariFallbackEnabled:
+            return L10n.text("继承：默认启用")
+        }
     }
 }

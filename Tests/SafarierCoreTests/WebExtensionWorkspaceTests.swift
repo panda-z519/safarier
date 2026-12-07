@@ -123,58 +123,54 @@ final class WebExtensionWorkspaceTests: XCTestCase {
         }
     }
 
-    func testImportSynthesizedCRX2AndCRX3AndRejectInvalidHeaders() throws {
-        let root = try makeTempDirectory("extension-crx")
+    func testRejectCRXAndXPIArchivesAndKeepLegacyNonSafariRecordsRemovable() throws {
+        let root = try makeTempDirectory("extension-safari-only-import")
         defer { try? FileManager.default.removeItem(at: root) }
         let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
 
-        // 合成 CRX2：Cr24 + version(2) + pubkeyLen + sigLen + pubkey + sig + ZIP 负载。
-        let crx2ZIP = makeStoredZIP([
-            .file("manifest.json", Data(#"{"manifest_version":2,"name":"CRX2 Extension","version":"2.0.0"}"#.utf8)),
-            .file("popup.html", Data("<html></html>".utf8)),
+        // 1. 即使内部包含合法 ZIP 负载，.crx 与 .xpi 跨浏览器归档也应被拒绝导入。
+        let payloadZIP = makeStoredZIP([
+            .file("manifest.json", Data(#"{"manifest_version":3,"name":"Chromium Ext","version":"1.0.0"}"#.utf8)),
         ])
-        let crx2URL = root.appendingPathComponent("sample-v2.crx")
-        try makeCRX2(publicKey: Data(repeating: 0xAA, count: 32), signature: Data(repeating: 0xBB, count: 64), zipPayload: crx2ZIP)
-            .write(to: crx2URL)
-
-        let crx2Record = try workspace.importExtension(from: crx2URL)
-        XCTAssertEqual(crx2Record.name, "CRX2 Extension")
-        XCTAssertEqual(crx2Record.version, "2.0.0")
-        XCTAssertEqual(crx2Record.manifestVersion, 2)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: workspace.extensionResourceDirectory(for: crx2Record).appendingPathComponent("popup.html").path))
-
-        // 合成 CRX3：Cr24 + version(3) + headerSize + headerBytes + ZIP 负载。
-        let crx3ZIP = makeStoredZIP([
-            .file("wrapper/manifest.json", Data(#"{"manifest_version":3,"name":"CRX3 Extension","version":"3.0.1"}"#.utf8)),
-            .file("wrapper/worker.js", Data("self.addEventListener('install', () => {});".utf8)),
-        ])
-        let crx3URL = root.appendingPathComponent("sample-v3.crx")
-        try makeCRX3(header: Data(repeating: 0xCC, count: 48), zipPayload: crx3ZIP)
-            .write(to: crx3URL)
-
-        let crx3Record = try workspace.importExtension(from: crx3URL)
-        XCTAssertEqual(crx3Record.name, "CRX3 Extension")
-        XCTAssertEqual(crx3Record.version, "3.0.1")
-        XCTAssertEqual(crx3Record.manifestVersion, 3)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: workspace.extensionResourceDirectory(for: crx3Record).appendingPathComponent("worker.js").path))
-
-        // 非法 CRX 头：错误魔数、未知版本、头部越界、非 ZIP 负载。
-        let badPayloads: [Data] = [
-            Data("BAD!".utf8) + Data(repeating: 0, count: 32),
-            Data("Cr24".utf8) + uint32LE(4) + uint32LE(0) + crx2ZIP,
-            Data("Cr24".utf8) + uint32LE(3) + uint32LE(9999) + crx2ZIP,
-            Data("Cr24".utf8) + uint32LE(2) + uint32LE(100) + uint32LE(100) + Data(repeating: 0x01, count: 10),
-            Data("Cr24".utf8) + uint32LE(3) + uint32LE(4) + Data([1, 2, 3, 4]) + Data("not-a-zip".utf8),
-        ]
-        for (index, payload) in badPayloads.enumerated() {
-            let badURL = root.appendingPathComponent("bad-\(index).crx")
-            try payload.write(to: badURL)
-            XCTAssertThrowsError(try workspace.importExtension(from: badURL)) { error in
-                XCTAssertEqual(error as? WorkspaceError, .invalidExtensionManifest)
-            }
+        let crxURL = root.appendingPathComponent("sample.crx")
+        try makeCRX3(header: Data(repeating: 0xCC, count: 16), zipPayload: payloadZIP).write(to: crxURL)
+        XCTAssertThrowsError(try workspace.importExtension(from: crxURL)) { error in
+            XCTAssertEqual(error as? WorkspaceError, .invalidExtensionManifest)
         }
-        // 确保失败的 CRX 导入没有多写入任何记录。
-        XCTAssertEqual(try workspace.extensionRecords().count, 2)
+
+        let xpiURL = root.appendingPathComponent("sample.xpi")
+        try payloadZIP.write(to: xpiURL)
+        XCTAssertThrowsError(try workspace.importExtension(from: xpiURL)) { error in
+            XCTAssertEqual(error as? WorkspaceError, .invalidExtensionManifest)
+        }
+        XCTAssertTrue(try workspace.extensionRecords().isEmpty)
+
+        // 2. 历史遗留的非 Safari 扩展记录（例如 sourceKind = "crx"）仍应可安全解码与卸载。
+        let legacyID = UUID()
+        let legacyJSON = """
+        {
+          "version": 1,
+          "records": [
+            {
+              "id": "\(legacyID.uuidString)",
+              "name": "Legacy CRX Extension",
+              "version": "1.0.0",
+              "manifestVersion": 3,
+              "enabledProfileIDs": [],
+              "isEnabledGlobally": false,
+              "disabledProfileIDs": [],
+              "sourceKind": "crx"
+            }
+          ]
+        }
+        """
+        try FileManager.default.createDirectory(at: workspace.root, withIntermediateDirectories: true)
+        try Data(legacyJSON.utf8).write(to: workspace.extensionsStoreURL)
+
+        let decoded = try workspace.extensionRecords()
+        XCTAssertEqual(decoded.map(\.id), [legacyID])
+        try workspace.removeExtension(id: legacyID)
+        XCTAssertTrue(try workspace.extensionRecords().isEmpty)
     }
 
     func testRejectZipSlipAndSymlinkEscapeWithoutResiduals() throws {
@@ -1035,27 +1031,27 @@ final class WebExtensionWorkspaceTests: XCTestCase {
         XCTAssertEqual(try workspace.extensionRecords().count, 2)
     }
 
-    func testXPIArchiveTopLevelDocsDarwinSymlinkZipBombAndSubprocessTimeout() throws {
+    func testZIPArchiveTopLevelDocsDarwinSymlinkZipBombAndSubprocessTimeout() throws {
         let root = try makeTempDirectory("extension-archive-hardening")
         defer { try? FileManager.default.removeItem(at: root) }
         let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
 
-        // 1. 支持 .xpi 归档（本质为 ZIP），并允许顶层常见说明文件（README/LICENSE/CHANGELOG）与唯一扩展目录共存
-        let xpiData = makeStoredZIP([
+        // 1. 支持 Safari .zip 归档，并允许顶层常见说明文件（README/LICENSE/CHANGELOG）与唯一扩展目录共存
+        let zipData = makeStoredZIP([
             .file("README.md", Data("# Extension Readme".utf8)),
             .file("LICENSE", Data("MIT".utf8)),
             .file("CHANGELOG.md", Data("## 1.0.0".utf8)),
-            .file("firefox-ext/manifest.json", Data(#"{"manifest_version":3,"name":"Firefox XPI Ext","version":"1.2.0","description":"XPI desc"}"#.utf8)),
-            .file("firefox-ext/bg.js", Data("console.log('xpi');".utf8)),
+            .file("safari-ext/manifest.json", Data(#"{"manifest_version":3,"name":"Safari ZIP Ext","version":"1.2.0","description":"ZIP desc"}"#.utf8)),
+            .file("safari-ext/bg.js", Data("console.log('zip');".utf8)),
         ])
-        let xpiURL = root.appendingPathComponent("sample.xpi")
-        try xpiData.write(to: xpiURL)
+        let zipURL = root.appendingPathComponent("sample.zip")
+        try zipData.write(to: zipURL)
 
-        let xpiRecord = try workspace.importExtension(from: xpiURL)
-        XCTAssertEqual(xpiRecord.name, "Firefox XPI Ext")
-        XCTAssertEqual(xpiRecord.sourceKind, "xpi")
-        XCTAssertEqual(xpiRecord.descriptionText, "XPI desc")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: workspace.extensionResourceDirectory(for: xpiRecord).appendingPathComponent("bg.js").path))
+        let zipRecord = try workspace.importExtension(from: zipURL)
+        XCTAssertEqual(zipRecord.name, "Safari ZIP Ext")
+        XCTAssertEqual(zipRecord.sourceKind, "zip")
+        XCTAssertEqual(zipRecord.descriptionText, "ZIP desc")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: workspace.extensionResourceDirectory(for: zipRecord).appendingPathComponent("bg.js").path))
 
         // 2. macOS / Darwin (hostOS == 19) 的逃逸符号链接同样必须被拦截
         let darwinSymlinkZIP = makeStoredZIPWithHostOS([

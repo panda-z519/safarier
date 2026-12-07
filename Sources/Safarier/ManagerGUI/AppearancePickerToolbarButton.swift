@@ -47,14 +47,14 @@ struct AppearancePickerToolbarButton: View {
 
                 Divider()
 
-                // 区块 2：配色主题（独立设置）
+                // 区块 2：经典三档外观模式（跟随系统 / 浅色 / 深色）
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("配色主题")
+                    Text("外观模式")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 6)
 
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                    HStack(spacing: 6) {
                         ForEach(ManagerColorTheme.allCases) { theme in
                             ThemeOptionTile(theme: theme, isSelected: theme == currentTheme) {
                                 themeRawValue = theme.rawValue
@@ -137,30 +137,17 @@ private struct ThemeOptionTile: View {
     @State private var isHovered = false
 
     var body: some View {
-        let swatch = theme.previewColors
         Button(action: action) {
-            HStack(spacing: 7) {
-                ZStack {
-                    Circle()
-                        .fill(swatch.surface)
-                        .frame(width: 18, height: 18)
-                        .overlay(Circle().strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.8))
-                    Circle()
-                        .fill(swatch.accent)
-                        .frame(width: 8, height: 8)
-                }
+            VStack(spacing: 4) {
+                Image(systemName: theme.systemImage)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
                 Text(theme.title)
-                    .font(.caption.weight(.medium))
+                    .font(.caption2.weight(isSelected ? .semibold : .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
-                Spacer(minLength: 2)
-                if isSelected {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(Color.accentColor)
-                }
             }
-            .padding(.horizontal, 9)
+            .padding(.horizontal, 6)
             .padding(.vertical, 7)
             .frame(maxWidth: .infinity)
             .contentShape(RoundedRectangle(cornerRadius: 8))

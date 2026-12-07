@@ -11,10 +11,6 @@ struct InstalledExtensionDetailDrawer: View {
     @Environment(\.managerAppearancePalette) private var palette
     @State private var loadedManifest: WebExtensionManifest?
 
-    private var effectiveCompatibility: WebExtensionCompatibilityReport? {
-        record.compatibility ?? loadedManifest?.compatibility
-    }
-
     private var effectiveDescription: String? {
         if let desc = record.descriptionText, !desc.isEmpty { return desc }
         if let desc = loadedManifest?.description, !desc.isEmpty { return desc }
@@ -199,77 +195,35 @@ struct InstalledExtensionDetailDrawer: View {
     private var compatibilityAndPermissionsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Image(systemName: "stethoscope")
+                Image(systemName: "lock.shield")
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(palette.accentColor)
-                Text("兼容性体检与权限摘要")
+                Text("权限与宿主能力摘要")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(palette.primaryText)
                 Spacer(minLength: 0)
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                if let report = effectiveCompatibility {
-                    if effectiveRequiresNativeHost {
-                        let builtIn = UserscriptsNativeHost.isUserscriptsExtensionName(record.name)
-                        let nativeBadge = SemanticStatusBadge(
-                            title: builtIn
-                                ? L10n.text("已内置 Userscripts 原生宿主")
-                                : L10n.text("声明需外部原生宿主（nativeMessaging）"),
-                            systemImage: builtIn ? "checkmark.shield.fill" : "exclamationmark.shield.fill",
-                            tone: builtIn ? .positive : .warning
-                        )
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 8) {
-                                ExtensionCompatibilityBadge(report: report, compact: false)
-                                nativeBadge
-                            }
-                            VStack(alignment: .leading, spacing: 6) {
-                                ExtensionCompatibilityBadge(report: report, compact: false)
-                                nativeBadge
-                            }
-                        }
-                    } else {
-                        ExtensionCompatibilityBadge(report: report, compact: false)
-                    }
-
-                    if !report.unsupportedFeatures.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("暂不支持的 Chrome 专属能力")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(palette.secondaryText)
-                            chipWrap(report.unsupportedFeatures, isWarning: true)
-                        }
-                    }
-
-                    if !report.warnings.isEmpty {
-                        VStack(alignment: .leading, spacing: 3) {
-                            ForEach(report.warnings, id: \.self) { warning in
-                                HStack(alignment: .top, spacing: 5) {
-                                    Image(systemName: "exclamationmark.circle.fill")
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(palette.warningBadgeText)
-                                        .padding(.top, 2)
-                                    Text(warning)
-                                        .font(.caption2)
-                                        .foregroundStyle(palette.secondaryText)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                        }
-                    } else if report.level == .full {
-                        Text("未发现不兼容的 Chrome 专属接口，当前浏览器内核可完整支持该扩展。")
-                            .font(.caption2)
-                            .foregroundStyle(palette.secondaryText)
-                    }
+                if effectiveRequiresNativeHost {
+                    let builtIn = UserscriptsNativeHost.isUserscriptsExtensionName(record.name)
+                    SemanticStatusBadge(
+                        title: builtIn
+                            ? L10n.text("已内置 Userscripts 原生宿主")
+                            : L10n.text("声明需外部原生宿主（nativeMessaging）"),
+                        systemImage: builtIn ? "checkmark.shield.fill" : "exclamationmark.shield.fill",
+                        tone: builtIn ? .positive : .warning
+                    )
                 }
 
                 if let manifest = loadedManifest {
                     let allPermissions = manifest.permissions + manifest.optionalPermissions
                     if !allPermissions.isEmpty || !manifest.hostPermissions.isEmpty {
-                        Rectangle()
-                            .fill(palette.borderColor)
-                            .frame(height: 0.75)
+                        if effectiveRequiresNativeHost {
+                            Rectangle()
+                                .fill(palette.borderColor)
+                                .frame(height: 0.75)
+                        }
 
                         if !allPermissions.isEmpty {
                             VStack(alignment: .leading, spacing: 4) {
@@ -287,7 +241,7 @@ struct InstalledExtensionDetailDrawer: View {
                                 chipWrap(manifest.hostPermissions, isWarning: false)
                             }
                         }
-                    } else {
+                    } else if !effectiveRequiresNativeHost {
                         Text("未声明额外扩展权限。")
                             .font(.caption2)
                             .foregroundStyle(palette.tertiaryText)

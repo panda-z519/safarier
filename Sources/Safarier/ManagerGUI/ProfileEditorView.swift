@@ -2,14 +2,6 @@ import SwiftUI
 import SafarierCore
 import SafarierNetwork
 
-/// 环境详情页的 4 分区原生分段标签。
-enum ProfileDetailTab: Hashable, CaseIterable {
-    case general
-    case environment
-    case privacy
-    case extensions
-}
-
 /// 新建 / 编辑环境并选择出站；模式创建后不能改（数据目录跟着 id 走）。
 struct ProfileEditorView: View {
     enum OutboundKind: Hashable {
@@ -67,56 +59,31 @@ struct ProfileEditorView: View {
                         ProfileDetailHeader(model: model, profile: original, editor: editor)
                     }
 
-                    let currentTab = model.detailTab(for: original.id)
-                    Section {
-                        Picker("配置分区", selection: Binding(
-                            get: { model.detailTab(for: original.id) },
-                            set: { model.setDetailTab($0, for: original.id) }
-                        )) {
-                            Text("常规与网络").tag(ProfileDetailTab.general)
-                            Text("环境与伪装").tag(ProfileDetailTab.environment)
-                            Text("隐私与沙盒").tag(ProfileDetailTab.privacy)
-                            Text(L10n.text("扩展 (%lld)", model.effectiveExtensionCount(for: original.id)))
-                                .tag(ProfileDetailTab.extensions)
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .frame(maxWidth: .infinity)
-                    }
-
-                    switch currentTab {
-                    case .general:
-                        if !model.profileGroups.isEmpty {
-                            Section {
-                                Picker("所属分组", selection: Binding(
-                                    get: { model.effectiveGroupID(for: original) },
-                                    set: { newGroupID in
-                                        guard newGroupID != model.effectiveGroupID(for: original) else { return }
-                                        model.moveProfile(original.id, toGroup: newGroupID)
-                                    }
-                                )) {
-                                    Text("未分组").tag(UUID?.none)
-                                    ForEach(model.profileGroups) { group in
-                                        Text(group.name).tag(UUID?.some(group.id))
-                                    }
+                    if !model.profileGroups.isEmpty {
+                        Section {
+                            Picker("所属分组", selection: Binding(
+                                get: { model.effectiveGroupID(for: original) },
+                                set: { newGroupID in
+                                    guard newGroupID != model.effectiveGroupID(for: original) else { return }
+                                    model.moveProfile(original.id, toGroup: newGroupID)
+                                }
+                            )) {
+                                Text("未分组").tag(UUID?.none)
+                                ForEach(model.profileGroups) { group in
+                                    Text(group.name).tag(UUID?.some(group.id))
                                 }
                             }
                         }
-                        networkSection
-                        StartupTabsSection(tabs: $editor.values.startupTabs, showsAllValidationErrors: editor.errorText != nil)
-                        otherSection(original: original)
-
-                    case .environment:
-                        regionSection
-                        deviceModelSection
-
-                    case .privacy:
-                        privacySection
-                        ProfileMetadataSections(model: model, profile: original)
-
-                    case .extensions:
-                        ProfileExtensionsSection(model: model, profile: original)
                     }
+
+                    networkSection
+                    regionSection
+                    deviceModelSection
+                    privacySection
+                    ProfileMetadataSections(model: model, profile: original)
+                    StartupTabsSection(tabs: $editor.values.startupTabs, showsAllValidationErrors: editor.errorText != nil)
+                    ProfileExtensionsSection(model: model, profile: original)
+                    otherSection(original: original)
                 } else {
                     Section {
                         TextField("名称", text: $editor.values.name, prompt: Text("例如：美国-工作"))
@@ -151,43 +118,28 @@ struct ProfileEditorView: View {
             .formStyle(.grouped)
 
             Divider()
-            let isCleanExtensionsTab = inline
-                && original.map { model.detailTab(for: $0.id) == .extensions } == true
-                && !editor.hasChanges
-                && editor.errorText == nil
             HStack(spacing: 10) {
                 if let errorText = editor.errorText {
                     Label(errorText, systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
                         .lineLimit(2)
-                } else if isCleanExtensionsTab {
-                    Label("扩展开关与卸载立即生效", systemImage: "checkmark.circle")
-                        .foregroundStyle(.secondary)
                 } else if let original, model.runState(original.id) != .stopped {
                     Label("这个环境正在运行，修改在下次启动时生效", systemImage: "info.circle")
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
                 if editor.isSaving { ProgressView().controlSize(.small) }
-                if !isCleanExtensionsTab {
-                    if inline, let original {
-                        if editor.hasChanges { Text("未保存的修改").foregroundStyle(.secondary) }
-                        Button("还原") { editor.reset(to: model.profile(original.id) ?? original) }
-                            .disabled(!editor.hasChanges && editor.errorText == nil)
-                    } else {
-                        Button("取消", role: .cancel) { dismiss() }
-                            .keyboardShortcut(.cancelAction)
-                    }
-                    Button(original == nil ? L10n.text("创建") : L10n.text("保存")) { save() }
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(editor.values.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (inline && !editor.hasChanges))
+                if inline, let original {
+                    if editor.hasChanges { Text("未保存的修改").foregroundStyle(.secondary) }
+                    Button("还原") { editor.reset(to: model.profile(original.id) ?? original) }
+                        .disabled(!editor.hasChanges && editor.errorText == nil)
                 } else {
-                    // 占位以保持与常规/环境/隐私标签及左侧底栏完全一致的 0pt 底栏高度
-                    Button("保存") {}
-                        .hidden()
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
+                    Button("取消", role: .cancel) { dismiss() }
+                        .keyboardShortcut(.cancelAction)
                 }
+                Button(original == nil ? L10n.text("创建") : L10n.text("保存")) { save() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(editor.values.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (inline && !editor.hasChanges))
             }
             .padding(16)
         }

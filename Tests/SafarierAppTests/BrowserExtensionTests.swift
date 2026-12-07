@@ -455,7 +455,7 @@ final class BrowserExtensionTests: XCTestCase {
         let bridge = try XCTUnwrap(session.extensionBridge)
         let runtime = try XCTUnwrap(session.extensionRuntime as? WebExtensionRuntime)
 
-        // 1. 校验共享扩展导入面板支持目录以及 .app/.appex/.zip/.crx
+        // 1. 校验共享扩展导入面板仅支持 Safari 目录以及 .app/.appex/.zip，不再受理 .crx/.xpi
         let allowedTypes = ExtensionImportPanel.allowedContentTypes
         XCTAssertTrue(allowedTypes.contains(.folder))
         XCTAssertTrue(allowedTypes.contains(.application))
@@ -463,7 +463,8 @@ final class BrowserExtensionTests: XCTestCase {
         let allowedExtensions = Set(allowedTypes.compactMap(\.preferredFilenameExtension))
         XCTAssertTrue(allowedExtensions.contains("zip"))
         XCTAssertTrue(allowedExtensions.contains("appex"))
-        XCTAssertTrue(allowedExtensions.contains("crx"))
+        XCTAssertFalse(allowedExtensions.contains("crx"))
+        XCTAssertFalse(allowedExtensions.contains("xpi"))
 
         // 2. 空态管理面板（S8）
         host.manageExtensions(nil)
