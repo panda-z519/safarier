@@ -45,7 +45,7 @@ extension ManagerModel {
 
     private func handleUserscriptsSaveLocationChanged() {
         refreshUserscriptsDirectoryStatus()
-        if hasLoadedUserscriptsState {
+        if hasLoadedUserscriptsState || isLoadingUserscripts {
             refreshUserscriptsState()
         }
     }
@@ -128,24 +128,33 @@ extension ManagerModel {
         let startedWithoutPendingMutations = pendingUserscriptsMutationCount == 0
         let root = workspace.root
         let host = userscriptsHost
-        let loadState: @Sendable () -> (UserscriptsHostSettings, NativeSafariUserscriptsState, [ParsedUserscriptFile])
+        let loadState: @Sendable () -> (UserscriptsHostSettings, NativeSafariUserscriptsState, [ParsedUserscriptFile], Bool)
         if let stateLoader {
             loadState = {
                 let (s, scripts) = stateLoader(root)
-                return (s, .notAvailable, scripts)
+                return (s, .notAvailable, scripts, false)
             }
         } else {
-            loadState = { (host.loadSettings(), host.nativeSafariState(), (try? host.loadAllScripts()) ?? []) }
+            loadState = {
+                let settings = host.loadSettings()
+                let nativeState = host.nativeSafariState()
+                do {
+                    return (settings, nativeState, try host.loadAllScripts(), false)
+                } catch {
+                    return (settings, nativeState, [], FileSystemSecurity.isPermissionDeniedError(error))
+                }
+            }
         }
         isLoadingUserscripts = true
 
         userscriptsListTask = Task.detached(priority: .utility) { [weak self] in
-            let (settings, nativeState, scripts) = loadState()
+            let (settings, nativeState, scripts, accessDenied) = loadState()
             guard !Task.isCancelled else { return }
             await self?.finishUserscriptsStateRefresh(
                 settings: settings,
                 nativeState: nativeState,
                 scripts: scripts,
+                isAccessDenied: accessDenied,
                 generation: generation,
                 mutationGeneration: capturedMutationGeneration,
                 allowSettingsUpdate: startedWithoutPendingMutations
@@ -158,6 +167,7 @@ extension ManagerModel {
         settings: UserscriptsHostSettings,
         nativeState: NativeSafariUserscriptsState = .notAvailable,
         scripts: [ParsedUserscriptFile],
+        isAccessDenied: Bool = false,
         generation: UInt64,
         mutationGeneration: UInt64? = nil,
         allowSettingsUpdate: Bool = true
@@ -170,10 +180,12 @@ extension ManagerModel {
         }
         userscriptsNativeState = nativeState
         userscriptsList = scripts
+        isUserscriptsDirectoryAccessDenied = isAccessDenied
         hasLoadedUserscriptsState = true
         isLoadingUserscripts = false
         userscriptsListTask = nil
-        if let currentStatus = userscriptsDirectoryStatus, currentStatus.scriptCount != scripts.count {
+        if let currentStatus = userscriptsDirectoryStatus,
+           currentStatus.scriptCount != scripts.count || currentStatus.isDirectoryAccessDenied != isAccessDenied {
             refreshUserscriptsDirectoryStatus()
         }
     }
@@ -187,6 +199,7 @@ extension ManagerModel {
             userscriptsSettings = UserscriptsHostSettings()
         }
         userscriptsNativeState = .notAvailable
+        isUserscriptsDirectoryAccessDenied = false
         hasLoadedUserscriptsState = false
         isLoadingUserscripts = false
     }

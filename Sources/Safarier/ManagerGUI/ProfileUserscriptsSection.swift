@@ -6,11 +6,17 @@ import SafarierCore
 struct ProfileUserscriptsSection: View {
     @ObservedObject var model: ManagerModel
     let profileID: UUID
+    var onConfigureGlobal: (() -> Void)? = nil
 
     @Environment(\.managerAppearancePalette) private var palette
     @State private var isExpanded = true
     @State private var searchQuery = ""
     @State private var onlyEnabled = false
+
+    private var needsDirectoryAuthorization: Bool {
+        model.isUserscriptsDirectoryAccessDenied
+            || model.userscriptsDirectoryStatus?.needsDirectoryAuthorization == true
+    }
 
     private var mode: UserscriptsProfileMode {
         model.userscriptsProfileMode(for: profileID)
@@ -32,8 +38,11 @@ struct ProfileUserscriptsSection: View {
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 10) {
-                    toolbarRow
+                    if !needsDirectoryAuthorization {
+                        toolbarRow
+                    }
                     scriptGridBody
+                    footerBar
                 }
                 .padding(12)
                 .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardSecondaryBackground.opacity(0.75)))
@@ -49,7 +58,7 @@ struct ProfileUserscriptsSection: View {
     // MARK: - 策略胶囊摘要条
 
     private var strategyHeaderRow: some View {
-        HStack(spacing: 10) {
+        let titleAndCount = HStack(spacing: 8) {
             Button {
                 withAnimation(.easeInOut(duration: 0.16)) {
                     isExpanded.toggle()
@@ -60,7 +69,7 @@ struct ProfileUserscriptsSection: View {
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(palette.accentColor)
                         .frame(width: 12)
-                    Text("单环境脚本隔离")
+                    Text("脚本启停（跟随原生 Safari · 全局 · 本环境）")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(palette.primaryText)
                         .lineLimit(1)
@@ -68,7 +77,6 @@ struct ProfileUserscriptsSection: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .fixedSize()
 
             Text(L10n.text("生效 %lld / %lld", effectiveCount, model.userscriptsList.count))
                 .font(.caption2.weight(.semibold))
@@ -84,17 +92,27 @@ struct ProfileUserscriptsSection: View {
                 .overlay(
                     Capsule().strokeBorder(effectiveCount > 0 ? palette.positiveBadgeBorder : palette.borderColor, lineWidth: 0.75)
                 )
+        }
 
-            Spacer(minLength: 6)
+        let modeToggle = HStack(spacing: 2) {
+            modePill(title: L10n.text("继承全局/原生"), target: .inheritGlobal)
+            modePill(title: L10n.text("精选白名单"), target: .allowlistOnly)
+        }
+        .padding(2)
+        .background(RoundedRectangle(cornerRadius: 8).fill(palette.cardSecondaryBackground))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.borderColor, lineWidth: 0.75))
+        .fixedSize()
 
-            // 紧凑双模式切换药丸
-            HStack(spacing: 2) {
-                modePill(title: L10n.text("继承全局/原生"), target: .inheritGlobal)
-                modePill(title: L10n.text("精选白名单"), target: .allowlistOnly)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                titleAndCount
+                Spacer(minLength: 6)
+                modeToggle
             }
-            .padding(2)
-            .background(RoundedRectangle(cornerRadius: 8).fill(palette.cardSecondaryBackground))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.borderColor, lineWidth: 0.75))
+            VStack(alignment: .leading, spacing: 6) {
+                titleAndCount
+                modeToggle
+            }
         }
     }
 
@@ -224,6 +242,60 @@ struct ProfileUserscriptsSection: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.vertical, 8)
+        } else if needsDirectoryAuthorization {
+            let displayURL = model.userscriptsDirectoryStatus?.suggestedNativeContainerURL
+                ?? model.userscriptsDirectoryStatus?.directoryURL
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(palette.warningBadgeText)
+                        .padding(.top, 1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("脚本目录受 macOS 隐私保护，未授权读取")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(palette.warningBadgeText)
+                        if let dirPath = displayURL?.path {
+                            Text(verbatim: (dirPath as NSString).abbreviatingWithTildeInPath)
+                                .font(.caption2)
+                                .monospaced()
+                                .foregroundStyle(palette.secondaryText)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Text("点击下方按钮在系统弹窗中确认该脚本目录，授权后立即展示全部脚本开关。")
+                            .font(.caption2)
+                            .foregroundStyle(palette.secondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 4)
+                }
+                HStack(spacing: 8) {
+                    Button("授权读取脚本目录…") {
+                        ExtensionImportPanel.presentDirectoryPicker(
+                            title: L10n.text("授权读取 Userscripts 脚本目录"),
+                            message: L10n.text("已自动定位到你的脚本目录，点击右下角「授权并读取」后即可显示并管理全部脚本开关。"),
+                            prompt: L10n.text("授权并读取"),
+                            initialDirectory: displayURL,
+                            canCreateDirectories: false
+                        ) { chosen in
+                            model.setUserscriptsSaveLocation(chosen)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Button("刷新") {
+                        model.refreshUserscriptsDirectoryStatus()
+                        model.refreshUserscriptsState()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 8).fill(palette.warningBadgeBackground))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.warningBadgeBorder, lineWidth: 0.75))
         } else if model.userscriptsList.isEmpty {
             HStack(spacing: 8) {
                 Image(systemName: "doc.text.magnifyingglass")
@@ -263,6 +335,32 @@ struct ProfileUserscriptsSection: View {
                 }
             }
         }
+    }
+
+    private var footerBar: some View {
+        HStack(spacing: 8) {
+            Text(
+                mode == .allowlistOnly
+                    ? L10n.text("白名单模式：仅运行勾选脚本，不受原生 Safari 或全局新增影响")
+                    : L10n.text("继承模式下可按单脚本覆写本环境启停；去扩展中心可改全局默认策略")
+            )
+            .font(.caption2)
+            .foregroundStyle(palette.tertiaryText)
+            .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: 8)
+
+            if let onConfigureGlobal {
+                Button("配置全局脚本 →") {
+                    onConfigureGlobal()
+                }
+                .buttonStyle(.plain)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(palette.accentColor)
+                .fixedSize()
+            }
+        }
+        .padding(.top, 2)
     }
 
     private func scriptGridCard(_ script: ParsedUserscriptFile) -> some View {

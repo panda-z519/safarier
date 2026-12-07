@@ -156,8 +156,10 @@ final class UserscriptsNativeMessagingAdapter: ExtensionNativeMessagingHandler {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
+                // 普通脚本启停/策略变更仅刷新扩展记录内存缓存；
+                // 切勿向长连接广播 SAVE_LOCATION_CHANGED，否则原版 Userscripts 后台会强行打开并切换到 Userscripts page 设置页，
+                // 导致弹窗重载后变成 "Popup inactive on extension page"。
                 self?.invalidateExtensionRecordCache()
-                self?.scheduleCoalescedSaveLocationBroadcast()
             }
         }
         observerRegistry.add(configObserver)
@@ -294,7 +296,7 @@ final class UserscriptsNativeMessagingAdapter: ExtensionNativeMessagingHandler {
         completionHandler(nil)
     }
 
-    /// 合并短窗口内由单次换目录同时触发的 `saveLocationChanged` 与 `configChanged` 跨进程通知，避免向端口重复广播。
+    /// 合并短窗口内重复的 `saveLocationChanged` 跨进程通知，避免向端口重复广播。
     private func scheduleCoalescedSaveLocationBroadcast() {
         guard pendingBroadcastTask == nil else { return }
         pendingBroadcastTask = Task { @MainActor [weak self] in

@@ -170,12 +170,13 @@ internal final class UserscriptsStore: @unchecked Sendable {
         try resolveScriptsDirectoryUnlocked(allowSideEffects: true)
     }
 
-    /// 纯只读查询目录状态：严禁创建目录或改写 `userscripts-host.json`。
+    /// 纯只读查询目录状态：严禁创建目录或改写 `userscripts-host.json`，并明确区分「目录为空」与「受系统隐私保护拒绝读取」。
     func directoryStatus() -> UserscriptsDirectoryStatus {
         let fallback = UserscriptsDirectoryStatus(
             directoryURL: defaultScriptsDirectory,
             scriptCount: 0,
             isCustomDirectory: false,
+            isDirectoryAccessDenied: false,
             detectedRestrictedNativeContainer: false,
             suggestedNativeContainerURL: nil,
             nativeAppURL: detectInstalledNativeUserscriptsApp()
@@ -184,11 +185,23 @@ internal final class UserscriptsStore: @unchecked Sendable {
             let currentDir = (try? resolveScriptsDirectoryUnlocked(allowSideEffects: false)) ?? defaultScriptsDirectory
             let isCustom = currentDir.resolvingSymlinksInPath().standardizedFileURL.path
                 != defaultScriptsDirectory.resolvingSymlinksInPath().standardizedFileURL.path
-            let scriptCount = countScriptsLightly(in: currentDir)
-            let nativeProbe = (isCustom || scriptCount > 0) ? (false, nil as URL?) : probeNativeContainerAccess()
+            let (scriptCount, accessDenied) = inspectScriptsDirectoryLightly(in: currentDir)
+            let nativeProbe: (Bool, URL?) = {
+                if accessDenied {
+                    return (true, currentDir)
+                }
+                if isCustom || scriptCount > 0 {
+                    return (false, nil)
+                }
+                return probeNativeContainerAccess()
+            }()
             return UserscriptsDirectoryStatus(
-                directoryURL: currentDir, scriptCount: scriptCount, isCustomDirectory: isCustom,
-                detectedRestrictedNativeContainer: nativeProbe.0, suggestedNativeContainerURL: nativeProbe.1,
+                directoryURL: currentDir,
+                scriptCount: scriptCount,
+                isCustomDirectory: isCustom,
+                isDirectoryAccessDenied: accessDenied,
+                detectedRestrictedNativeContainer: nativeProbe.0,
+                suggestedNativeContainerURL: nativeProbe.1,
                 nativeAppURL: detectInstalledNativeUserscriptsApp()
             )
         }) ?? fallback
@@ -202,6 +215,11 @@ internal final class UserscriptsStore: @unchecked Sendable {
             let customURL = URL(fileURLWithPath: customPath, isDirectory: true)
             var isDir: ObjCBool = false
             if fileManager.fileExists(atPath: customURL.path, isDirectory: &isDir), isDir.boolValue { return customURL }
+            var st = stat()
+            if stat(customURL.path, &st) != 0 && (errno == EPERM || errno == EACCES) {
+                if allowSideEffects { throw CocoaError(.fileReadNoPermission) }
+                return customURL
+            }
             if allowSideEffects { throw CocoaError(.fileReadNoSuchFile) }
             return defaultScriptsDirectory
         }
@@ -216,9 +234,24 @@ internal final class UserscriptsStore: @unchecked Sendable {
 
     func setSaveLocation(_ directoryURL: URL) throws {
         var isDir: ObjCBool = false
-        let standardized = directoryURL.standardizedFileURL
+        var standardized = directoryURL.standardizedFileURL
         guard fileManager.fileExists(atPath: standardized.path, isDirectory: &isDir), isDir.boolValue else {
             throw CocoaError(.fileReadNoSuchFile)
+        }
+        // 原版 Userscripts 容器常把 manifest.json 放在 Data/Documents，而脚本文件放在其 scripts/ 子目录；
+        // 用户在弹窗中直接确认 Data/Documents 时，若顶层无脚本且 scripts/ 子目录存在，自动下钻对齐真实脚本目录。
+        if countScriptsLightly(in: standardized) == 0 {
+            let nestedScripts = standardized.appendingPathComponent("scripts", isDirectory: true)
+            var nestedIsDir: ObjCBool = false
+            if fileManager.fileExists(atPath: nestedScripts.path, isDirectory: &nestedIsDir), nestedIsDir.boolValue {
+                let hasNestedScripts = countScriptsLightly(in: nestedScripts) > 0
+                let hasManifestSibling = fileManager.fileExists(atPath: standardized.appendingPathComponent("manifest.json").path)
+                let looksLikeNativeDocs = standardized.path.hasSuffix("/Data/Documents")
+                    && Self.nativeContainerIdentifiers.contains { standardized.path.contains("/Containers/\($0)/") }
+                if hasNestedScripts || hasManifestSibling || looksLikeNativeDocs {
+                    standardized = nestedScripts.standardizedFileURL
+                }
+            }
         }
         try withLock {
             var settings = try loadSettingsStrictUnlocked()
@@ -258,7 +291,9 @@ internal final class UserscriptsStore: @unchecked Sendable {
         let settings = overrideSettings ?? ((try? loadSettingsStrictUnlocked()) ?? lastKnownGoodSettings ?? UserscriptsHostSettings())
         let scriptsDir = (try? resolveScriptsDirectoryUnlocked(allowSideEffects: false)) ?? defaultScriptsDirectory
         let lib = homeDirectory.appendingPathComponent("Library", isDirectory: true)
-        let defaultContainerDocs = lib.appendingPathComponent("Containers/com.userscripts.macos/Data/Documents", isDirectory: true)
+        let containerDocsDirs = Self.nativeContainerIdentifiers.map {
+            lib.appendingPathComponent("Containers/\($0)/Data/Documents", isDirectory: true)
+        }
         let defaultGroupPrefs = lib.appendingPathComponent(
             "Group Containers/J74Q8V8V8N.com.userscripts.macos/Library/Preferences/J74Q8V8V8N.com.userscripts.macos.plist",
             isDirectory: false
@@ -278,8 +313,10 @@ internal final class UserscriptsStore: @unchecked Sendable {
         }
         candidateFiles.append((scriptsDir.appendingPathComponent("manifest.json"), "脚本目录 manifest.json"))
         candidateFiles.append((scriptsDir.deletingLastPathComponent().appendingPathComponent("manifest.json"), "脚本上级 manifest.json"))
-        candidateFiles.append((defaultContainerDocs.appendingPathComponent("manifest.json"), "原生 Userscripts 容器"))
-        candidateFiles.append((defaultContainerDocs.appendingPathComponent("scripts/manifest.json"), "原生 Userscripts 容器"))
+        for docsDir in containerDocsDirs {
+            candidateFiles.append((docsDir.appendingPathComponent("manifest.json"), "原生 Userscripts 容器"))
+            candidateFiles.append((docsDir.appendingPathComponent("scripts/manifest.json"), "原生 Userscripts 容器"))
+        }
         candidateFiles.append((defaultGroupPrefs, "原生 Userscripts 偏好"))
 
         var sawPermissionDenied = false
@@ -303,9 +340,13 @@ internal final class UserscriptsStore: @unchecked Sendable {
         }
 
         if sawPermissionDenied {
-            let suggested = fileManager.fileExists(atPath: defaultContainerDocs.path)
-                ? defaultContainerDocs
-                : lib.appendingPathComponent("Containers/com.userscripts.macos", isDirectory: true)
+            let existingDocs = containerDocsDirs.first { fileManager.fileExists(atPath: $0.path) }
+            let existingRoot = Self.nativeContainerIdentifiers
+                .map { lib.appendingPathComponent("Containers/\($0)", isDirectory: true) }
+                .first { fileManager.fileExists(atPath: $0.path) }
+            let suggested = existingDocs
+                ?? existingRoot
+                ?? lib.appendingPathComponent("Containers/com.userscripts.macos.Userscripts-Extension", isDirectory: true)
             return NativeSafariUserscriptsState(
                 status: .permissionRequired,
                 disabledFilenames: [],
@@ -635,8 +676,26 @@ internal final class UserscriptsStore: @unchecked Sendable {
         return true
     }
 
+    /// 兼容 App Store 版（`com.userscripts.macos.Userscripts-Extension`）与直装版（`com.userscripts.macos`）容器路径。
+    private static let nativeContainerIdentifiers = [
+        "com.userscripts.macos.Userscripts-Extension",
+        "com.userscripts.macos",
+    ]
+
+    private func inspectScriptsDirectoryLightly(in directory: URL) -> (count: Int, permissionDenied: Bool) {
+        do {
+            let count = try scanScriptCandidatesUnlocked(
+                in: directory,
+                canonicalRoot: directory.resolvingSymlinksInPath().standardizedFileURL
+            ).count
+            return (count, false)
+        } catch {
+            return (0, FileSystemSecurity.isPermissionDeniedError(error))
+        }
+    }
+
     private func countScriptsLightly(in directory: URL) -> Int {
-        (try? scanScriptCandidatesUnlocked(in: directory, canonicalRoot: directory.resolvingSymlinksInPath().standardizedFileURL).count) ?? 0
+        inspectScriptsDirectoryLightly(in: directory).count
     }
 
     private func detectInstalledNativeUserscriptsApp() -> URL? {
@@ -657,14 +716,18 @@ internal final class UserscriptsStore: @unchecked Sendable {
             }
         }
         let lib = homeDirectory.appendingPathComponent("Library", isDirectory: true)
-        return [
-            lib.appendingPathComponent("Containers/com.userscripts.macos/Data/Documents/scripts", isDirectory: true),
-            lib.appendingPathComponent("Containers/com.userscripts.macos/Data/Documents", isDirectory: true),
+        var candidates: [URL] = []
+        for containerID in Self.nativeContainerIdentifiers {
+            candidates.append(lib.appendingPathComponent("Containers/\(containerID)/Data/Documents/scripts", isDirectory: true))
+            candidates.append(lib.appendingPathComponent("Containers/\(containerID)/Data/Documents", isDirectory: true))
+        }
+        candidates.append(contentsOf: [
             lib.appendingPathComponent("Mobile Documents/iCloud~com~userscripts~macos/Documents", isDirectory: true),
             lib.appendingPathComponent("Mobile Documents/com~apple~CloudDocs/Userscripts", isDirectory: true),
             homeDirectory.appendingPathComponent("Documents/Userscripts", isDirectory: true),
             homeDirectory.appendingPathComponent("Userscripts", isDirectory: true),
-        ].first { countScriptsLightly(in: $0) > 0 }?.standardizedFileURL
+        ])
+        return candidates.first { countScriptsLightly(in: $0) > 0 }?.standardizedFileURL
     }
 
     private func resolvedPlistDirectory(_ value: Any?) -> URL? {
@@ -680,15 +743,46 @@ internal final class UserscriptsStore: @unchecked Sendable {
 
     private func probeNativeContainerAccess() -> (Bool, URL?) {
         let lib = homeDirectory.appendingPathComponent("Library", isDirectory: true)
-        let docs = lib.appendingPathComponent("Containers/com.userscripts.macos/Data/Documents", isDirectory: true)
+        var scriptCandidates: [URL] = []
+        var docsCandidates: [URL] = []
+        var containerRoots: [URL] = []
+        for containerID in Self.nativeContainerIdentifiers {
+            let root = lib.appendingPathComponent("Containers/\(containerID)", isDirectory: true)
+            let docs = root.appendingPathComponent("Data/Documents", isDirectory: true)
+            let scripts = docs.appendingPathComponent("scripts", isDirectory: true)
+            scriptCandidates.append(scripts)
+            docsCandidates.append(docs)
+            containerRoots.append(root)
+        }
         let group = lib.appendingPathComponent("Group Containers/J74Q8V8V8N.com.userscripts.macos", isDirectory: true)
         var restricted = false
-        for probe in [docs, group] where fileManager.fileExists(atPath: probe.path) {
-            do { _ = try fileManager.contentsOfDirectory(at: probe, includingPropertiesForKeys: nil, options: []) } catch {
-                if FileSystemSecurity.isPermissionDeniedError(error) { restricted = true }
+        var suggested: URL?
+        for probe in scriptCandidates + docsCandidates + containerRoots + [group] {
+            var st = stat()
+            if stat(probe.path, &st) != 0 {
+                if errno == EPERM || errno == EACCES {
+                    restricted = true
+                    if suggested == nil && probe != group {
+                        suggested = probe
+                    }
+                }
+                continue
+            }
+            do {
+                _ = try fileManager.contentsOfDirectory(at: probe, includingPropertiesForKeys: nil, options: [])
+            } catch {
+                if FileSystemSecurity.isPermissionDeniedError(error) {
+                    restricted = true
+                    if suggested == nil && probe != group {
+                        suggested = probe
+                    }
+                }
             }
         }
-        return (restricted, fileManager.fileExists(atPath: docs.path) ? docs : homeDirectory.appendingPathComponent("Documents", isDirectory: true))
+        let fallbackDir = scriptCandidates.first { fileManager.fileExists(atPath: $0.path) }
+            ?? docsCandidates.first { fileManager.fileExists(atPath: $0.path) }
+            ?? homeDirectory.appendingPathComponent("Documents", isDirectory: true)
+        return (restricted, suggested ?? fallbackDir)
     }
 
     private func isReadableDirectory(_ url: URL) -> Bool {

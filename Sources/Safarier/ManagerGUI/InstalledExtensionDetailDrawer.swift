@@ -258,16 +258,15 @@ struct InstalledExtensionDetailDrawer: View {
     private func chipWrap(_ items: [String], isWarning: Bool) -> some View {
         var seen = Set<String>()
         let uniqueItems = items.filter { seen.insert($0).inserted }
-        let columns = [GridItem(.adaptive(minimum: 110), spacing: 6, alignment: .leading)]
-        return LazyVGrid(columns: columns, alignment: .leading, spacing: 5) {
+        return FlowChipLayout(horizontalSpacing: 6, verticalSpacing: 5) {
             ForEach(uniqueItems, id: \.self) { item in
                 Text(verbatim: item)
                     .font(.caption2)
                     .monospaced()
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
                     .foregroundStyle(isWarning ? palette.warningBadgeText : palette.secondaryText)
                     .background(
                         RoundedRectangle(cornerRadius: 5)
@@ -430,6 +429,59 @@ struct InstalledExtensionDetailDrawer: View {
                     .buttonStyle(.plain)
                 }
             }
+        }
+    }
+}
+
+/// 原生流式自动换行布局，避免长权限名称在固定等宽网格中被截断。
+private struct FlowChipLayout: Layout {
+    var horizontalSpacing: CGFloat = 6
+    var verticalSpacing: CGFloat = 5
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let finiteMaxWidth = proposal.width.flatMap { $0.isFinite ? $0 : nil }
+        let maxWidth = finiteMaxWidth ?? .infinity
+        let itemProposal = finiteMaxWidth.map { ProposedViewSize(width: $0, height: nil) } ?? .unspecified
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for subview in subviews {
+            let rawSize = subview.sizeThatFits(itemProposal)
+            let itemWidth = min(rawSize.width, maxWidth)
+            if x > 0 && x + itemWidth > maxWidth {
+                x = 0
+                y += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            usedWidth = max(usedWidth, x + itemWidth)
+            x += itemWidth + horizontalSpacing
+            rowHeight = max(rowHeight, rawSize.height)
+        }
+        return CGSize(width: finiteMaxWidth ?? usedWidth, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let itemProposal = ProposedViewSize(width: bounds.width, height: nil)
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let rawSize = subview.sizeThatFits(itemProposal)
+            let itemWidth = min(rawSize.width, bounds.width)
+            if x > bounds.minX && x + itemWidth > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            subview.place(
+                at: CGPoint(x: x, y: y),
+                proposal: ProposedViewSize(width: itemWidth, height: rawSize.height)
+            )
+            x += itemWidth + horizontalSpacing
+            rowHeight = max(rowHeight, rawSize.height)
         }
     }
 }

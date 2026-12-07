@@ -105,7 +105,8 @@ extension View {
     }
 }
 
-/// 环境详情页单页流内的「Safari 扩展」分区（原生 `Form` `Section` 风格）：顶部精炼摘要 + 全局/单环境分组 + 防误删「详情」直达 + 无嵌套滚动 Userscripts 三层脚本精控台。
+/// 环境详情页单页流内的「Safari 扩展」分区（原生 `Form` `Section` 单卡片风格，严格对齐原型）：
+/// 顶栏标题含生效计数与「发现本机 Safari 扩展 / 管理全部」入口；单卡片列出全部已安装扩展，Userscripts 启用时行内紧贴展开三层脚本启停面板。
 struct ProfileExtensionsSection: View {
     @ObservedObject var model: ManagerModel
     let profile: Profile
@@ -113,12 +114,10 @@ struct ProfileExtensionsSection: View {
     @Environment(\.managerAppearancePalette) private var palette
     @State private var pendingRemoval: SafarierExtensionRecord?
 
-    private var globalExtensions: [SafarierExtensionRecord] {
-        model.extensions.filter(\.isEnabledGlobally)
-    }
-
-    private var localExtensions: [SafarierExtensionRecord] {
-        model.extensions.filter { !$0.isEnabledGlobally }
+    private var orderedExtensions: [SafarierExtensionRecord] {
+        let globals = model.extensions.filter(\.isEnabledGlobally)
+        let locals = model.extensions.filter { !$0.isEnabledGlobally }
+        return globals + locals
     }
 
     private var effectiveCount: Int {
@@ -126,198 +125,64 @@ struct ProfileExtensionsSection: View {
     }
 
     var body: some View {
-        Group {
-            overviewSection
-
-            if model.extensions.isEmpty {
-                Section {
-                    emptyStateView
-                }
-            } else {
-                globalExtensionsSection
-                localExtensionsSection
-            }
-        }
-        .extensionRemovalConfirmation($pendingRemoval, model: model)
-    }
-
-    // MARK: - 顶部精炼摘要
-
-    private var overviewSection: some View {
         let isRunning = model.runState(profile.id) == .running
-        let isUserscriptsEnabledInProfile = model.extensions.contains {
-            UserscriptsNativeHost.isUserscriptsExtensionName($0.name)
-                && model.isExtensionEnabled($0, for: profile.id)
-        }
-        let showUserscriptsSummary = isUserscriptsEnabledInProfile && model.hasLoadedUserscriptsState
-        let usMode = model.userscriptsProfileMode(for: profile.id)
-        let usEffective = model.effectiveUserscriptsCount(for: profile.id)
-
-        let infoBlock = HStack(spacing: 12) {
-            Image(systemName: "puzzlepiece.extension.fill")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(palette.accentColor)
-                .frame(width: 32, height: 32)
-                .background(RoundedRectangle(cornerRadius: 8).fill(palette.accentSoftBackground))
-                .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(L10n.text("当前环境生效 %lld 个扩展", effectiveCount))
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(palette.primaryText)
-                    .lineLimit(1)
-                HStack(spacing: 6) {
-                    Text(L10n.text("共安装 %lld 个扩展（其中 %lld 个全局默认启用）", model.extensions.count, globalExtensions.count))
-                        .font(.caption)
-                        .foregroundStyle(palette.secondaryText)
-                        .lineLimit(1)
-                    if showUserscriptsSummary {
-                        Text(verbatim: "·")
-                            .font(.caption)
-                            .foregroundStyle(palette.tertiaryText)
-                        Text(usMode == .allowlistOnly ? L10n.text("精选白名单") : L10n.text("继承全局"))
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(palette.secondaryText)
-                            .lineLimit(1)
-                            .fixedSize()
-                        if !model.userscriptsList.isEmpty {
-                            Text(verbatim: "\(usEffective)/\(model.userscriptsList.count)")
-                                .font(.caption2.weight(.semibold))
-                                .monospacedDigit()
-                                .foregroundStyle(usEffective > 0 ? palette.positiveBadgeText : palette.secondaryText)
-                                .fixedSize()
-                        }
-                    }
-                }
-            }
-        }
-
-        let actionButtons = HStack(spacing: 8) {
-            Button {
-                model.openExtensionsWorkspace(tab: .discover)
-            } label: {
-                Label("发现本机 Safari 扩展", systemImage: "magnifyingglass")
-                    .lineLimit(1)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .fixedSize()
-
-            Button {
-                model.openExtensionsWorkspace(tab: .installed)
-            } label: {
-                Label("扩展中心", systemImage: "puzzlepiece.extension")
-                    .lineLimit(1)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .fixedSize()
-        }
-
         return Section {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 12) {
-                    infoBlock
-                    Spacer(minLength: 8)
-                    actionButtons
+            if orderedExtensions.isEmpty {
+                emptyStateView
+            } else {
+                ForEach(orderedExtensions) { record in
+                    profileExtensionEntry(record, isGlobalSection: record.isEnabledGlobally)
                 }
-
-                VStack(alignment: .leading, spacing: 10) {
-                    infoBlock
-                    actionButtons
-                }
+                importFooterRow
             }
-            .padding(.vertical, 2)
         } header: {
             HStack(spacing: 8) {
                 Text("Safari 扩展")
-                Text(verbatim: "\(effectiveCount)")
-                    .font(.caption2.weight(.semibold))
+                Text(L10n.text("已生效 %lld 个 · 立即生效", effectiveCount))
+                    .font(.caption2.weight(.medium))
                     .monospacedDigit()
                     .foregroundStyle(effectiveCount > 0 ? palette.positiveBadgeText : palette.secondaryText)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 1.5)
                     .background(
                         Capsule().fill(effectiveCount > 0 ? palette.positiveBadgeBackground : palette.cardSecondaryBackground)
                     )
                 Spacer(minLength: 8)
-                Text("立即生效")
-                    .font(.caption2)
-                    .foregroundStyle(palette.tertiaryText)
+                HStack(spacing: 6) {
+                    Button("发现本机 Safari 扩展") {
+                        model.openExtensionsWorkspace(tab: .discover)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(palette.accentColor)
+                    .lineLimit(1)
+
+                    Text(verbatim: "·")
+                        .font(.caption)
+                        .foregroundStyle(palette.tertiaryText)
+
+                    Button("管理全部") {
+                        model.openExtensionsWorkspace(tab: .installed)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(palette.accentColor)
+                    .lineLimit(1)
+                }
+                .fixedSize()
             }
         } footer: {
             if isRunning {
                 Label("环境运行中修改扩展或脚本开关后，运行中窗口将实时热生效。", systemImage: "bolt.circle")
                     .font(.caption)
                     .foregroundStyle(palette.secondaryText)
-            }
-        }
-    }
-
-    // MARK: - 分组 1：全局默认扩展
-
-    private var globalExtensionsSection: some View {
-        Section {
-            if globalExtensions.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: "globe")
-                        .foregroundStyle(palette.tertiaryText)
-                    Text("还没有设为全局启用的扩展，可在「扩展中心」中开启全局启用。")
-                        .font(.caption)
-                        .foregroundStyle(palette.secondaryText)
-                    Spacer(minLength: 0)
-                }
-                .padding(.vertical, 4)
             } else {
-                ForEach(globalExtensions) { record in
-                    profileExtensionEntry(record, isGlobalSection: true)
-                }
+                Text("仅支持 Safari 原生 Web 扩展（/Applications/*.app、.appex、.zip 或解包扩展目录）；开关立即生效，不影响下方草稿保存。")
+                    .font(.caption)
+                    .foregroundStyle(palette.secondaryText)
             }
-        } header: {
-            HStack(spacing: 6) {
-                Text("全局默认扩展")
-                Spacer()
-                countBadge(globalExtensions.count)
-            }
-        } footer: {
-            Text("在此关闭仅针对当前环境单独禁用，不影响其他环境")
-                .font(.caption)
-                .foregroundStyle(palette.secondaryText)
         }
-    }
-
-    // MARK: - 分组 2：按环境单独启用
-
-    private var localExtensionsSection: some View {
-        Section {
-            if localExtensions.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: "checkmark.circle")
-                        .foregroundStyle(palette.tertiaryText)
-                    Text("当前所有已安装扩展均已设为全局扩展。")
-                        .font(.caption)
-                        .foregroundStyle(palette.secondaryText)
-                    Spacer(minLength: 0)
-                }
-                .padding(.vertical, 4)
-            } else {
-                ForEach(localExtensions) { record in
-                    profileExtensionEntry(record, isGlobalSection: false)
-                }
-            }
-
-            importFooterRow
-        } header: {
-            HStack(spacing: 6) {
-                Text("按环境单独启用")
-                Spacer()
-                countBadge(localExtensions.count)
-            }
-        } footer: {
-            Text("仅支持 Safari 原生 Web 扩展（/Applications/*.app、.appex、.zip 或解包扩展目录）；开关立即生效，不影响下方草稿保存。")
-                .font(.caption)
-                .foregroundStyle(palette.secondaryText)
-        }
+        .extensionRemovalConfirmation($pendingRemoval, model: model)
     }
 
     @ViewBuilder
@@ -341,23 +206,14 @@ struct ProfileExtensionsSection: View {
             )
 
             if isUserscripts && isEnabledInProfile {
-                ProfileUserscriptsSection(model: model, profileID: profile.id)
+                ProfileUserscriptsSection(
+                    model: model,
+                    profileID: profile.id,
+                    onConfigureGlobal: { model.openExtensionsWorkspace(tab: .installed, selecting: record.id) }
+                )
             }
         }
         .padding(.vertical, 2)
-    }
-
-    // MARK: - 共用子视图
-
-    private func countBadge(_ count: Int) -> some View {
-        Text(verbatim: "\(count)")
-            .font(.caption2.weight(.semibold))
-            .monospacedDigit()
-            .padding(.horizontal, 7)
-            .padding(.vertical, 1.5)
-            .foregroundStyle(palette.secondaryText)
-            .background(Capsule().fill(palette.cardSecondaryBackground))
-            .overlay(Capsule().strokeBorder(palette.borderColor, lineWidth: 0.75))
     }
 
     private var emptyStateView: some View {

@@ -41,6 +41,7 @@ struct StartupTabsSection: View {
 
     @FocusState private var focusedTabID: UUID?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var editingTabID: UUID?
     @State private var touchedIDs: Set<UUID> = []
     @State private var pendingNewTabIDs: Set<UUID> = []
     @State private var deletedSnapshot: DeletedTabSnapshot?
@@ -78,8 +79,10 @@ struct StartupTabsSection: View {
                         enabledOrder: order,
                         isHome: isHome,
                         showsError: showError,
+                        isEditing: editingTabID == tab.id || focusedTabID == tab.id,
                         focusedTabID: $focusedTabID,
                         reduceMotion: reduceMotion,
+                        onBeginEditing: { beginEditing(tab.id) },
                         onSubmit: { handleSubmit(for: tab.id) },
                         onCancelEdit: { resignActiveTextField() },
                         onMove: { offset in animateChange { Self.move(&tabs, id: tab.id, by: offset) } },
@@ -105,6 +108,9 @@ struct StartupTabsSection: View {
         }
         .onChange(of: focusedTabID) { previous, current in
             updateOutsideClickMonitor(active: current != nil)
+            if let previous, editingTabID == previous, current != previous {
+                editingTabID = current
+            }
             guard let previous else { return }
             animateChange {
                 Self.handleBlur(&tabs, pendingIDs: &pendingNewTabIDs, touchedIDs: &touchedIDs, blurredID: previous)
@@ -223,6 +229,14 @@ struct StartupTabsSection: View {
 
     // MARK: - 交互操作
 
+    private func beginEditing(_ id: UUID) {
+        lastInternalActionAt = CFAbsoluteTimeGetCurrent()
+        editingTabID = id
+        Task { @MainActor in
+            focusedTabID = id
+        }
+    }
+
     private func addTab() {
         lastInternalActionAt = CFAbsoluteTimeGetCurrent()
         clearUndoSnapshot()
@@ -231,9 +245,7 @@ struct StartupTabsSection: View {
             targetID = Self.prepareAddTab(&tabs, pendingIDs: &pendingNewTabIDs)
         }
         if let targetID {
-            Task { @MainActor in
-                focusedTabID = targetID
-            }
+            beginEditing(targetID)
         }
     }
 
@@ -243,6 +255,9 @@ struct StartupTabsSection: View {
         let removed = tabs[index]
         let isEmptyPending = pendingNewTabIDs.remove(id) != nil
             && removed.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if editingTabID == id {
+            editingTabID = nil
+        }
         if focusedTabID == id {
             focusedTabID = nil
             if let window = NSApp.keyWindow, window.firstResponder is NSTextView {
@@ -264,6 +279,7 @@ struct StartupTabsSection: View {
     }
 
     private func resignActiveTextField() {
+        editingTabID = nil
         focusedTabID = nil
         if let window = NSApp.keyWindow, window.firstResponder is NSTextView {
             window.makeFirstResponder(nil)
@@ -292,6 +308,7 @@ struct StartupTabsSection: View {
                 guard CFAbsoluteTimeGetCurrent() - lastInternalActionAt > 0.15 else { return }
                 guard window.firstResponder === editorView else { return }
                 window.makeFirstResponder(nil)
+                editingTabID = nil
                 focusedTabID = nil
             }
             return event
@@ -311,7 +328,7 @@ struct StartupTabsSection: View {
         var restored = false
         animateChange { restored = Self.restoreDeleted(&tabs, from: snapshot) }
         if restored, snapshot.tab.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            focusedTabID = snapshot.tab.id
+            beginEditing(snapshot.tab.id)
         }
     }
 
@@ -334,16 +351,18 @@ struct StartupTabsSection: View {
         guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
         let trimmed = tabs[index].url.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty, pendingNewTabIDs.contains(id) {
+            editingTabID = nil
             focusedTabID = nil
             return
         }
         pendingNewTabIDs.remove(id)
         touchedIDs.insert(id)
         if index < tabs.count - 1 {
-            focusedTabID = tabs[index + 1].id
+            beginEditing(tabs[index + 1].id)
         } else if tabs[index].webURL != nil {
             addTab()
         } else {
+            editingTabID = nil
             focusedTabID = nil
         }
     }
@@ -467,6 +486,13 @@ struct StartupTabsSection: View {
         )
     }
 
+    /// 多行且非编辑聚焦态、已有网址内容时，允许按住左侧与网址主体任意区域直接拖拽排序。
+    static func canDragWholeRow(tab: StartupTabDraft, totalCount: Int, focusedID: UUID?) -> Bool {
+        totalCount > 1
+            && focusedID != tab.id
+            && !tab.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     /// 点击位置不在当前编辑框且不是另一个可编辑输入框时，主动结束编辑以触发失焦闭环。
     @MainActor
     static func shouldResignFocusOnClick(activeField: NSView, fieldEditor: NSView, hitView: NSView?) -> Bool {
@@ -507,8 +533,10 @@ private struct StartupTabRow: View {
     let enabledOrder: Int?
     let isHome: Bool
     let showsError: Bool
+    let isEditing: Bool
     var focusedTabID: FocusState<UUID?>.Binding
     let reduceMotion: Bool
+    let onBeginEditing: () -> Void
     let onSubmit: () -> Void
     let onCancelEdit: () -> Void
     let onMove: (Int) -> Void
@@ -526,14 +554,16 @@ private struct StartupTabRow: View {
     @State private var isDropTargeted = false
     @FocusState private var controlFocus: ControlFocus?
 
-    private var isFocused: Bool { focusedTabID.wrappedValue == tab.id }
+    private var isFocused: Bool { isEditing || focusedTabID.wrappedValue == tab.id }
     private var showsDelete: Bool { isHovered || isFocused || controlFocus != nil || isDropTargeted }
+    private var canDragWholeRow: Bool {
+        StartupTabsSection.canDragWholeRow(tab: tab, totalCount: totalCount, focusedID: isFocused ? tab.id : nil)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                leadingHandleAndBadge
-                urlInputField
+                draggableLeadingAndURL
                 Toggle("启动时打开", isOn: isEnabled)
                     .toggleStyle(.switch)
                     .controlSize(.mini)
@@ -597,6 +627,41 @@ private struct StartupTabRow: View {
         }
     }
 
+    /// 左侧抓手、序号与网址主体区域：非编辑态整块支持任意位置按住拖拽排序，同时让右侧开关与删除按钮保持稳定视图身份且不被拖拽劫持。
+    @ViewBuilder
+    private var draggableLeadingAndURL: some View {
+        let region = HStack(spacing: 8) {
+            leadingHandleAndBadge
+            urlInputField
+        }
+        .contentShape(Rectangle())
+
+        if canDragWholeRow {
+            region.draggable(tab.id.uuidString) {
+                dragPreview
+            }
+        } else {
+            region
+        }
+    }
+
+    private var dragPreview: some View {
+        HStack(spacing: 8) {
+            orderBadge
+            Image(systemName: "globe")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+            Text(verbatim: tab.url)
+                .font(.body)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 8).fill(.regularMaterial))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 1))
+    }
+
     @ViewBuilder
     private var leadingHandleAndBadge: some View {
         let content = HStack(spacing: 6) {
@@ -612,8 +677,10 @@ private struct StartupTabRow: View {
             orderBadge
         }
 
-        if totalCount > 1 {
-            content.draggable(tab.id.uuidString)
+        if totalCount > 1 && !canDragWholeRow {
+            content.draggable(tab.id.uuidString) {
+                dragPreview
+            }
         } else {
             content
         }
@@ -649,7 +716,37 @@ private struct StartupTabRow: View {
         }
     }
 
+    @ViewBuilder
     private var urlInputField: some View {
+        if canDragWholeRow {
+            // 非编辑态不使用 Button 包裹（macOS 下 Button 会截获 mouseDown 吞掉外层 .draggable），
+            // 改用 onTapGesture + focusable + 键盘/无障碍动作：按住整块网址区任意像素拖动直接排序，单击、键盘回车/空格或 VoiceOver 无缝切入编辑。
+            urlFieldContent(editable: false)
+                .onTapGesture {
+                    onBeginEditing()
+                }
+                .focusable()
+                .onKeyPress(.return) {
+                    onBeginEditing()
+                    return .handled
+                }
+                .onKeyPress(.space) {
+                    onBeginEditing()
+                    return .handled
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityLabel(Text(L10n.text("第 %lld 个启动页签的网址", index + 1)))
+                .accessibilityValue(Text(verbatim: tab.url))
+                .accessibilityAction {
+                    onBeginEditing()
+                }
+        } else {
+            urlFieldContent(editable: true)
+        }
+    }
+
+    private func urlFieldContent(editable: Bool) -> some View {
         HStack(spacing: 6) {
             Image(systemName: showsError ? "exclamationmark.circle.fill" : "globe")
                 .font(.system(size: 12))
@@ -657,16 +754,25 @@ private struct StartupTabRow: View {
                 .opacity(!tab.isEnabled && !showsError ? 0.5 : 1)
                 .accessibilityHidden(true)
 
-            TextField("网址", text: url, prompt: Text("https://example.com"))
-                .textFieldStyle(.plain)
-                .labelsHidden()
-                .autocorrectionDisabled()
-                .focused(focusedTabID, equals: tab.id)
-                .foregroundStyle(tab.isEnabled ? .primary : .secondary)
-                .opacity(tab.isEnabled ? 1 : 0.78)
-                .onSubmit(onSubmit)
-                .onExitCommand(perform: onCancelEdit)
-                .accessibilityLabel(Text(L10n.text("第 %lld 个启动页签的网址", index + 1)))
+            if editable {
+                TextField("网址", text: url, prompt: Text("https://example.com"))
+                    .textFieldStyle(.plain)
+                    .labelsHidden()
+                    .autocorrectionDisabled()
+                    .focused(focusedTabID, equals: tab.id)
+                    .foregroundStyle(tab.isEnabled ? .primary : .secondary)
+                    .opacity(tab.isEnabled ? 1 : 0.78)
+                    .onSubmit(onSubmit)
+                    .onExitCommand(perform: onCancelEdit)
+                    .accessibilityLabel(Text(L10n.text("第 %lld 个启动页签的网址", index + 1)))
+            } else {
+                Text(verbatim: tab.url)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .foregroundStyle(tab.isEnabled ? .primary : .secondary)
+                    .opacity(tab.isEnabled ? 1 : 0.78)
+            }
 
             if isHome {
                 Text("主页")
@@ -695,6 +801,7 @@ private struct StartupTabRow: View {
             RoundedRectangle(cornerRadius: 6)
                 .strokeBorder(urlFieldBorder, lineWidth: 1)
         )
+        .contentShape(Rectangle())
     }
 
     private var urlFieldBackground: Color {

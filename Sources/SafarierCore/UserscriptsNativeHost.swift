@@ -88,14 +88,22 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
     public init(
         workspaceRoot: URL,
         profileID: UUID? = nil,
-        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        homeDirectory: URL? = nil,
         fileManager: FileManager = .default,
         remoteFetcher: RemoteTextFetcher? = nil,
         openDirectoryHandler: OpenDirectoryHandler? = nil,
         chooseDirectoryHandler: ChooseDirectoryHandler? = nil
     ) {
+        let resolvedHome: URL
+        if let homeDirectory {
+            resolvedHome = homeDirectory
+        } else if NSClassFromString("XCTestCase") != nil {
+            resolvedHome = workspaceRoot.appendingPathComponent(".test-isolated-home", isDirectory: true)
+        } else {
+            resolvedHome = fileManager.homeDirectoryForCurrentUser
+        }
         self.profileID = profileID
-        self.store = UserscriptsStore(workspaceRoot: workspaceRoot, homeDirectory: homeDirectory, fileManager: fileManager)
+        self.store = UserscriptsStore(workspaceRoot: workspaceRoot, homeDirectory: resolvedHome, fileManager: fileManager)
         self.remoteFetcher = remoteFetcher
         self.openDirectoryHandler = openDirectoryHandler
         self.chooseDirectoryHandler = chooseDirectoryHandler

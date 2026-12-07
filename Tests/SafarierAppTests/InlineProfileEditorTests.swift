@@ -348,6 +348,25 @@ final class InlineProfileEditorTests: XCTestCase {
             StartupTabsSection.shouldResignFocusOnClick(activeField: activeField, fieldEditor: fieldEditor, hitView: staticLabel),
             "点击非可编辑静态文本标签也应主动结束编辑"
         )
+
+        let filledTab = StartupTabDraft(url: "https://example.com", isEnabled: true)
+        let emptyTab = StartupTabDraft(url: "", isEnabled: true)
+        XCTAssertTrue(
+            StartupTabsSection.canDragWholeRow(tab: filledTab, totalCount: 2, focusedID: nil),
+            "多行且非编辑聚焦态时应允许按住整行任意区域拖拽排序"
+        )
+        XCTAssertFalse(
+            StartupTabsSection.canDragWholeRow(tab: filledTab, totalCount: 2, focusedID: filledTab.id),
+            "正在编辑该行网址时应保留原生文本选字，不启用整行拖拽"
+        )
+        XCTAssertFalse(
+            StartupTabsSection.canDragWholeRow(tab: filledTab, totalCount: 1, focusedID: nil),
+            "仅有单行启动页签时不应启用整行拖拽"
+        )
+        XCTAssertFalse(
+            StartupTabsSection.canDragWholeRow(tab: emptyTab, totalCount: 2, focusedID: nil),
+            "空白待输入行应保持输入框直接可编辑"
+        )
     }
 
     func testInlineEditorSavesBypassSystemProxyAndClearsOnProxySwitch() async throws {

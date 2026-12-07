@@ -496,22 +496,34 @@ public struct UserscriptsHostSettings: Codable, Equatable, Sendable {
     }
 }
 
-/// Userscripts 脚本目录当前状态（供管理器展示已加载脚本数与一键关联原版目录）。
+/// Userscripts 脚本目录当前状态（供管理器展示已加载脚本数、沙盒权限拦截状态与一键授权/关联原版目录）。
 public struct UserscriptsDirectoryStatus: Equatable, Sendable {
     public let directoryURL: URL
     public let scriptCount: Int
     public let isCustomDirectory: Bool
+    public let isDirectoryAccessDenied: Bool
     public let detectedRestrictedNativeContainer: Bool
     public let suggestedNativeContainerURL: URL?
     public let nativeAppURL: URL?
 
+    /// 是否需要提示用户授权读取脚本目录（涵盖当前配置目录直接拒读，以及未配置自定义目录时检测到受限原版容器）。
+    public var needsDirectoryAuthorization: Bool {
+        isDirectoryAccessDenied || (!isCustomDirectory && scriptCount == 0 && detectedRestrictedNativeContainer)
+    }
+
     public init(
-        directoryURL: URL, scriptCount: Int, isCustomDirectory: Bool,
-        detectedRestrictedNativeContainer: Bool, suggestedNativeContainerURL: URL?, nativeAppURL: URL? = nil
+        directoryURL: URL,
+        scriptCount: Int,
+        isCustomDirectory: Bool,
+        isDirectoryAccessDenied: Bool = false,
+        detectedRestrictedNativeContainer: Bool,
+        suggestedNativeContainerURL: URL?,
+        nativeAppURL: URL? = nil
     ) {
         self.directoryURL = directoryURL
         self.scriptCount = scriptCount
         self.isCustomDirectory = isCustomDirectory
+        self.isDirectoryAccessDenied = isDirectoryAccessDenied
         self.detectedRestrictedNativeContainer = detectedRestrictedNativeContainer
         self.suggestedNativeContainerURL = suggestedNativeContainerURL
         self.nativeAppURL = nativeAppURL

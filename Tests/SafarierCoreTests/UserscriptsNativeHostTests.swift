@@ -1322,4 +1322,80 @@ final class UserscriptsNativeHostTests: XCTestCase {
         XCTAssertEqual(decoded.globalPolicy(for: "Gamma.user.js"), .followNativeSafari)
         XCTAssertEqual(decoded.globalPolicy(for: "LegacyOnly.user.js"), .forceDisabled)
     }
+
+    func testAppStoreExtensionContainerAndPermissionDeniedDirectoryStatus() throws {
+        let wsRoot = tempRoot.appendingPathComponent("ws-appstore-container", isDirectory: true)
+        let fakeHome = tempRoot.appendingPathComponent("home-appstore-container", isDirectory: true)
+        let extDocs = fakeHome.appendingPathComponent(
+            "Library/Containers/com.userscripts.macos.Userscripts-Extension/Data/Documents",
+            isDirectory: true
+        )
+        let extScripts = extDocs.appendingPathComponent("scripts", isDirectory: true)
+        try FileManager.default.createDirectory(at: wsRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: extScripts, withIntermediateDirectories: true)
+        try """
+        // ==UserScript==
+        // @name Demo Script
+        // @match https://example.com/*
+        // ==/UserScript==
+        console.log('demo');
+        """.write(to: extScripts.appendingPathComponent("demo.user.js"), atomically: true, encoding: .utf8)
+        try #"{"disabled":["demo.user.js"]}"#.write(
+            to: extDocs.appendingPathComponent("manifest.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let host = UserscriptsNativeHost(workspaceRoot: wsRoot, homeDirectory: fakeHome)
+        let status = host.directoryStatus()
+        XCTAssertEqual(status.directoryURL.standardizedFileURL, extScripts.standardizedFileURL)
+        XCTAssertEqual(status.scriptCount, 1)
+        XCTAssertFalse(status.isDirectoryAccessDenied)
+        let nativeState = host.nativeSafariState()
+        XCTAssertEqual(nativeState.status, .synced)
+        XCTAssertEqual(nativeState.disabledFilenames, ["demo.user.js"])
+
+        // 1. 首次未配置自定义目录时，若原版容器脚本目录被系统隐私保护拒读，needsDirectoryAuthorization 必须为 true 且指向真实 scripts 目录
+        if geteuid() != 0 {
+            try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: extScripts.path)
+            let unconfiguredDenied = host.directoryStatus()
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: extScripts.path)
+            XCTAssertTrue(unconfiguredDenied.detectedRestrictedNativeContainer)
+            XCTAssertTrue(unconfiguredDenied.needsDirectoryAuthorization)
+            XCTAssertEqual(unconfiguredDenied.suggestedNativeContainerURL?.standardizedFileURL, extScripts.standardizedFileURL)
+        }
+
+        // 2. 用户在授权弹窗直接选择 Data/Documents（上级目录）时，setSaveLocation 自动下钻到真实 scripts/ 子目录
+        try host.setSaveLocation(extDocs)
+        XCTAssertEqual(
+            URL(fileURLWithPath: host.loadSettings().saveLocationPath ?? "").standardizedFileURL,
+            extScripts.standardizedFileURL
+        )
+
+        // 3. 将已配置的自定义脚本目录改为不可读（0000），验证 directoryStatus 精确上报 isDirectoryAccessDenied 而非误报空目录
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: extScripts.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: extDocs.path)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: extScripts.path)
+        }
+        if geteuid() != 0 {
+            let deniedStatus = host.directoryStatus()
+            XCTAssertTrue(deniedStatus.isDirectoryAccessDenied)
+            XCTAssertTrue(deniedStatus.needsDirectoryAuthorization)
+            XCTAssertTrue(deniedStatus.detectedRestrictedNativeContainer)
+            XCTAssertEqual(deniedStatus.scriptCount, 0)
+            XCTAssertEqual(deniedStatus.suggestedNativeContainerURL?.standardizedFileURL, extScripts.standardizedFileURL)
+
+            // 4. 父目录 Data/Documents 受限时（stat 返回 EACCES 导致 fileExists 为 false），仍上报权限拒绝而非目录不存在
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: extScripts.path)
+            try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: extDocs.path)
+            let parentDeniedStatus = host.directoryStatus()
+            XCTAssertTrue(parentDeniedStatus.isDirectoryAccessDenied)
+            XCTAssertTrue(parentDeniedStatus.needsDirectoryAuthorization)
+            XCTAssertThrowsError(try host.loadAllScripts()) { error in
+                XCTAssertTrue(FileSystemSecurity.isPermissionDeniedError(error))
+            }
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: extDocs.path)
+        }
+    }
 }

@@ -87,6 +87,7 @@ final class ManagerModel: ObservableObject {
     @Published var userscriptsList: [ParsedUserscriptFile] = []
     @Published var userscriptsSettings: UserscriptsHostSettings = UserscriptsHostSettings()
     @Published var userscriptsNativeState: NativeSafariUserscriptsState = .notAvailable
+    @Published var isUserscriptsDirectoryAccessDenied = false
     @Published var isLoadingUserscripts = false
     @Published var isImportingExtension = false
     @Published var isBatchUpgradingExtensions = false

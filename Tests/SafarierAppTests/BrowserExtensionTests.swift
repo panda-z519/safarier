@@ -1904,6 +1904,39 @@ final class BrowserExtensionTests: XCTestCase {
         await settle(0.25)
         XCTAssertEqual(saveLocationNotificationCount, 1, "单次换目录只应发送 1 次 saveLocationChanged 跨进程通知")
         XCTAssertEqual(adapter.saveLocationBroadcastCount, 1, "单次换目录只应向端口广播 1 次 SAVE_LOCATION_CHANGED")
+
+        // 普通开关切换（TOGGLE_EXTENSION / TOGGLE_ITEM）绝不能误广播 SAVE_LOCATION_CHANGED，
+        // 避免触发原版 Userscripts 后台强行打开并跳转到 Userscripts page 设置页。
+        let toggleExtExp = expectation(description: "toggleExtensionReply")
+        adapter.sendMessage(
+            ["name": "TOGGLE_EXTENSION", "active": "false"],
+            toApplicationWithIdentifier: "app",
+            for: probeContext
+        ) { reply, error in
+            XCTAssertNil(error)
+            XCTAssertEqual((reply as? [String: Any])?["success"] as? Bool, true)
+            toggleExtExp.fulfill()
+        }
+        await fulfillment(of: [toggleExtExp], timeout: 3)
+
+        let toggleItemExp = expectation(description: "toggleItemReply")
+        adapter.sendMessage(
+            ["name": "TOGGLE_ITEM", "item": ["filename": "demo.user.js", "disabled": false]],
+            toApplicationWithIdentifier: "app",
+            for: probeContext
+        ) { reply, error in
+            XCTAssertNil(error)
+            XCTAssertEqual((reply as? [String: Any])?["success"] as? Bool, true)
+            toggleItemExp.fulfill()
+        }
+        await fulfillment(of: [toggleItemExp], timeout: 3)
+
+        await settle(0.25)
+        XCTAssertEqual(
+            adapter.saveLocationBroadcastCount,
+            1,
+            "切换总开关或单脚本开关不应误发 SAVE_LOCATION_CHANGED 端口广播"
+        )
     }
 
     func testWebViewSwapIgnoresNonDocumentSchemesAndResetsAudioState() async throws {

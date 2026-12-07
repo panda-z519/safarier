@@ -58,7 +58,7 @@ struct ExtensionsWorkspaceView: View {
             content(upgradableByRecordID: upgradableByRecordID)
         }
         .themedWindowBackground()
-        .navigationTitle("扩展工作台")
+        .navigationTitle("Safari 扩展中心")
         .navigationSubtitle(L10n.text("%lld 个已安装 · %lld 个全局启用", model.extensions.count, globalEnabledCount))
         .onAppear {
             model.refreshUserscriptsDirectoryStatus()
@@ -108,7 +108,7 @@ struct ExtensionsWorkspaceView: View {
 
             if model.extensionsWorkspaceTab == .installed {
                 topBarPrimaryButton(
-                    title: model.isImportingExtension ? L10n.text("正在导入…") : L10n.text("导入扩展…"),
+                    title: model.isImportingExtension ? L10n.text("正在导入…") : L10n.text("导入 Safari 扩展…"),
                     systemImage: "plus",
                     showsProgress: model.isImportingExtension,
                     disabled: model.isImportingExtension

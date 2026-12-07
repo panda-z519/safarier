@@ -13,8 +13,30 @@ struct UserscriptsExtensionAccessoryView: View {
     @State private var isGlobalScriptsExpanded = true
     @State private var searchQuery = ""
 
+    private var needsDirectoryAuthorization: Bool {
+        status.needsDirectoryAuthorization || model.isUserscriptsDirectoryAccessDenied
+    }
+
+    private var effectiveDisplayURL: URL {
+        needsDirectoryAuthorization
+            ? (status.suggestedNativeContainerURL ?? status.directoryURL)
+            : status.directoryURL
+    }
+
     private var displayPath: String {
-        (status.directoryURL.path as NSString).abbreviatingWithTildeInPath
+        (effectiveDisplayURL.path as NSString).abbreviatingWithTildeInPath
+    }
+
+    private func presentDirectoryAuthorizationPanel() {
+        ExtensionImportPanel.presentDirectoryPicker(
+            title: L10n.text("授权读取 Userscripts 脚本目录"),
+            message: L10n.text("已自动定位到你的脚本目录，点击右下角「授权并读取」后即可显示并管理全部脚本开关。"),
+            prompt: L10n.text("授权并读取"),
+            initialDirectory: status.suggestedNativeContainerURL ?? status.directoryURL,
+            canCreateDirectories: false
+        ) { chosen in
+            model.setUserscriptsSaveLocation(chosen)
+        }
     }
 
     private var filteredScripts: [ParsedUserscriptFile] {
@@ -31,16 +53,14 @@ struct UserscriptsExtensionAccessoryView: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
-                        Text(L10n.text("脚本目录 · 已加载 %lld 个脚本", status.scriptCount))
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(palette.primaryText)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if status.detectedRestrictedNativeContainer && status.scriptCount == 0 {
-                            Text("（支持直接把原版脚本文件夹拖到这里）")
-                                .font(.caption2)
-                                .foregroundStyle(palette.warningBadgeText)
-                                .lineLimit(1)
-                        }
+                        Text(
+                            needsDirectoryAuthorization
+                                ? L10n.text("脚本目录受系统隐私保护，未授权读取")
+                                : L10n.text("脚本目录 · 已加载 %lld 个脚本", status.scriptCount)
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(needsDirectoryAuthorization ? palette.warningBadgeText : palette.primaryText)
+                        .fixedSize(horizontal: false, vertical: true)
                     }
                     Text(verbatim: displayPath)
                         .font(.caption2)
@@ -48,7 +68,7 @@ struct UserscriptsExtensionAccessoryView: View {
                         .foregroundStyle(palette.tertiaryText)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .help(status.directoryURL.path)
+                        .help(effectiveDisplayURL.path)
                 }
 
                 Spacer(minLength: 0)
@@ -66,21 +86,27 @@ struct UserscriptsExtensionAccessoryView: View {
             .fixedSize()
 
             let chooseFolderButton = Button {
-                let startURL = status.detectedRestrictedNativeContainer
-                    ? (status.suggestedNativeContainerURL ?? status.directoryURL)
-                    : status.directoryURL
-                ExtensionImportPanel.presentDirectoryPicker(
-                    title: L10n.text("选择 Userscripts 脚本文件夹"),
-                    message: L10n.text("已自动定位到默认参考位置。若你在原版 Userscripts 改过路径，可先点「打开原版看目录」，或直接把 Finder 里的脚本文件夹拖进此弹窗后点「选择目录」。"),
-                    prompt: L10n.text("选择目录"),
-                    initialDirectory: startURL
-                ) { chosen in
-                    model.setUserscriptsSaveLocation(chosen)
+                if needsDirectoryAuthorization {
+                    presentDirectoryAuthorizationPanel()
+                } else {
+                    let startURL = status.detectedRestrictedNativeContainer
+                        ? (status.suggestedNativeContainerURL ?? status.directoryURL)
+                        : status.directoryURL
+                    ExtensionImportPanel.presentDirectoryPicker(
+                        title: L10n.text("选择 Userscripts 脚本文件夹"),
+                        message: L10n.text("已自动定位到默认参考位置。若你在原版 Userscripts 改过路径，可先点「打开原版看目录」，或直接把 Finder 里的脚本文件夹拖进此弹窗后点「选择目录」。"),
+                        prompt: L10n.text("选择目录"),
+                        initialDirectory: startURL
+                    ) { chosen in
+                        model.setUserscriptsSaveLocation(chosen)
+                    }
                 }
             } label: {
                 Label(
-                    status.scriptCount == 0 ? L10n.text("选择脚本目录…") : L10n.text("更换目录…"),
-                    systemImage: "arrow.triangle.branch"
+                    needsDirectoryAuthorization
+                        ? L10n.text("授权读取脚本目录…")
+                        : (status.scriptCount == 0 ? L10n.text("选择脚本目录…") : L10n.text("更换目录…")),
+                    systemImage: needsDirectoryAuthorization ? "lock.open" : "arrow.triangle.branch"
                 )
                 .lineLimit(1)
             }
@@ -262,7 +288,9 @@ struct UserscriptsExtensionAccessoryView: View {
 
     private var globalScriptsPanel: some View {
         VStack(alignment: .leading, spacing: 8) {
-            nativeSafariSyncBanner
+            if !needsDirectoryAuthorization {
+                nativeSafariSyncBanner
+            }
 
             HStack(spacing: 8) {
                 InlineSearchField(
@@ -270,6 +298,7 @@ struct UserscriptsExtensionAccessoryView: View {
                     text: $searchQuery
                 )
                 Button {
+                    model.refreshUserscriptsDirectoryStatus()
                     model.refreshUserscriptsState()
                 } label: {
                     Image(systemName: "arrow.clockwise")
@@ -289,6 +318,28 @@ struct UserscriptsExtensionAccessoryView: View {
                         .foregroundStyle(palette.secondaryText)
                 }
                 .padding(.vertical, 6)
+            } else if needsDirectoryAuthorization {
+                HStack(spacing: 8) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.warningBadgeText)
+                    Text("当前脚本目录受 macOS 隐私保护无法读取，请点上方「授权读取脚本目录…」确认后立即加载全部脚本开关。")
+                        .font(.caption)
+                        .foregroundStyle(palette.warningBadgeText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button("刷新") {
+                        model.refreshUserscriptsDirectoryStatus()
+                        model.refreshUserscriptsState()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .fixedSize()
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 7)
+                .background(RoundedRectangle(cornerRadius: 7).fill(palette.warningBadgeBackground))
+                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(palette.warningBadgeBorder, lineWidth: 0.75))
             } else if filteredScripts.isEmpty {
                 Text(model.userscriptsList.isEmpty ? L10n.text("当前脚本目录暂无 .user.js / .user.css 脚本。") : L10n.text("未找到匹配的脚本。"))
                     .font(.caption)

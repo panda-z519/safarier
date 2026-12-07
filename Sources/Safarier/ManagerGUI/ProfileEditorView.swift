@@ -78,11 +78,11 @@ struct ProfileEditorView: View {
 
                     networkSection
                     regionSection
+                    StartupTabsSection(tabs: $editor.values.startupTabs, showsAllValidationErrors: editor.errorText != nil)
+                    ProfileExtensionsSection(model: model, profile: original)
                     deviceModelSection
                     privacySection
                     ProfileMetadataSections(model: model, profile: original)
-                    StartupTabsSection(tabs: $editor.values.startupTabs, showsAllValidationErrors: editor.errorText != nil)
-                    ProfileExtensionsSection(model: model, profile: original)
                     otherSection(original: original)
                 } else {
                     Section {
@@ -109,9 +109,9 @@ struct ProfileEditorView: View {
 
                     networkSection
                     regionSection
+                    StartupTabsSection(tabs: $editor.values.startupTabs, showsAllValidationErrors: editor.errorText != nil)
                     deviceModelSection
                     privacySection
-                    StartupTabsSection(tabs: $editor.values.startupTabs, showsAllValidationErrors: editor.errorText != nil)
                     otherSection(original: nil)
                 }
             }
@@ -282,7 +282,6 @@ struct ProfileEditorView: View {
                             Image(systemName: "character.bubble")
                         }
                         .menuStyle(.borderlessButton)
-                        .menuIndicator(.hidden)
                         .fixedSize()
                         .help("常用语言")
                     }
@@ -488,7 +487,6 @@ struct TimeZoneMenu: View {
             Image(systemName: "globe")
         }
         .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
         .fixedSize()
         .help("选择时区")
     }
