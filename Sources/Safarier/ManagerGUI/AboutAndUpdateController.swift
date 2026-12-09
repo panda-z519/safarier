@@ -11,7 +11,7 @@ enum AboutAndUpdateController {
         case browser
     }
 
-    static let fallbackVersion = "1.5.17"
+    static let fallbackVersion = "1.5.18"
     static let notesLimit = 600
 
     /// 当前进程是否从正式 `.app` 应用包启动；开发构建与单元测试运行态返回 `false`。
