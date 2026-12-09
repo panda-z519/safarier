@@ -76,7 +76,7 @@ struct ProfileDetailHeader: View {
                     Label("启动浏览器", systemImage: "play.fill")
                         .frame(minWidth: 150)
                 }
-                .disabled(editor.hasChanges || editor.isSaving)
+                .disabled(editor.hasChanges || editor.isSaving || model.purging.contains(profile.id) || model.importingCookies.contains(profile.id))
                 .buttonStyle(.borderedProminent)
                 .controlSize(.extraLarge)
                 if !editor.hasChanges, !model.isRefreshingLocalNetworks, !model.isLocalDirectTargetAvailable(for: profile) {
@@ -115,22 +115,33 @@ struct ProfileDetailHeader: View {
 
     private func actions(_ state: RunState) -> some View {
         let purging = model.purging.contains(profile.id)
-        return HStack(spacing: 10) {
+        let importing = model.importingCookies.contains(profile.id)
+        let busyData = purging || importing
+        return HStack(spacing: 8) {
             Button { model.duplicate(profile) } label: { Label("复制环境", systemImage: "plus.square.on.square") }
                 .help("复制全部设置，新环境不带 Cookie 和登录状态")
-                .disabled(editor.hasChanges || editor.isSaving)
+                .disabled(editor.hasChanges || editor.isSaving || model.purging.contains(profile.id) || model.importingCookies.contains(profile.id))
+            Button { model.sheet = .importCookies(profile) } label: {
+                Label("导入 Cookie…", systemImage: "square.and.arrow.down")
+            }
+            .disabled(profile.mode == .ephemeral || state != .stopped || busyData)
+            .help(profile.mode == .ephemeral
+                ? L10n.text("临时环境不在磁盘上保存网站数据")
+                : L10n.text("从 JSON 或 Netscape cookies.txt 导入 Cookie"))
+            Spacer(minLength: 12)
+            Divider()
+                .frame(height: 16)
             Button { model.confirmation = .purgeProfile(profile) } label: {
                 Label(purging ? L10n.text("正在清理…") : L10n.text("清理沙盒数据…"), systemImage: "eraser")
             }
-            .disabled(profile.mode == .ephemeral || state != .stopped || purging)
+            .disabled(profile.mode == .ephemeral || state != .stopped || busyData)
             .help(profile.mode == .ephemeral
                 ? L10n.text("临时环境不在磁盘上保存网站数据")
                 : L10n.text("删除 Cookie、登录状态、本地存储和缓存"))
-            Spacer()
             Button(role: .destructive) { model.confirmation = .deleteProfile(profile) } label: {
                 Label("删除…", systemImage: "trash")
             }
-            .disabled(state != .stopped || purging)
+            .disabled(state != .stopped || busyData)
         }
         .padding(.vertical, 2)
     }

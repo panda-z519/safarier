@@ -40,8 +40,10 @@ struct SafarierAppView: View {
             case .newGroup(let profileID): ProfileGroupEditorSheet(model: model, original: nil, assigningProfileID: profileID)
             case .editGroup(let group): ProfileGroupEditorSheet(model: model, original: group)
             case .newSubscription: SubscriptionEditorView(model: model)
+            case .renameSubscription(let subscription): SubscriptionRenameView(model: model, subscription: subscription)
             case .newProxy: ProxyEditorView(model: model, original: nil)
             case .editProxy(let proxy): ProxyEditorView(model: model, original: proxy)
+            case .importCookies(let profile): CookieImportView(model: model, profile: profile)
             }
         }
         .confirmationDialog(

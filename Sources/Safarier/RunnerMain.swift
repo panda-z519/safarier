@@ -191,7 +191,7 @@ enum RunnerMain {
                 controller = session
                 app.delegate = session
                 if let runtime = session.extensionRuntime, !runtime.states.isEmpty, !spec.startURLs.isEmpty {
-                    // 冷启动防竞态：待 RunLoop 启动后以短超时等待扩展就位，再打开首批 URL，超时绝不卡死启动。
+                    // 冷启动防竞态：待 RunLoop 启动后以短超时等待扩展就位，再按启动握手节奏打开首批 URL，超时绝不卡死启动。
                     Task { @MainActor in
                         await session.startAfterWaitingForExtensions(
                             urls: spec.startURLs,
@@ -200,7 +200,7 @@ enum RunnerMain {
                         )
                     }
                 } else {
-                    session.start(urls: spec.startURLs, background: spec.background)
+                    session.scheduleStart(urls: spec.startURLs, background: spec.background)
                 }
             }
             app.run()

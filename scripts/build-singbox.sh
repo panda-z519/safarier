@@ -4,14 +4,14 @@
 # 在编译机上跑（不在 Mac 上编译），产物取回到 .build/sing-box/（sing-box-arm64、sing-box-amd64、LICENSE、COPYING、SOURCE；
 # 有 lipo 时另有合并好的 Universal sing-box）：
 #   remote-build --fetch out/sing-box:.build -- scripts/build-singbox.sh
-# 环境变量：SINGBOX_VERSION（默认 1.14.4，和 SingboxConfigBuilder 实测过的版本一致），
+# 环境变量：SINGBOX_VERSION（默认 1.14.6，和 SingboxConfigBuilder 实测过的版本一致），
 #           SINGBOX_TAGS（默认 with_utls,with_quic：VLESS Reality 和节点链接里的 fp 指纹要用 uTLS；设成空字符串只编核心——
 #           socks 入站，vless / vmess / trojan / shadowsocks（含 SS2022）/ socks / anytls 出站，ws / http / grpc-lite 传输，TLS。
 #           Hysteria2 需要 with_quic；TUN、WireGuard、Tailscale、Clash API 等可选功能都不编进来），
 #           SINGBOX_ARCHS（默认 "arm64 amd64"）。
 set -euo pipefail
 
-VERSION="${SINGBOX_VERSION:-1.14.4}"
+VERSION="${SINGBOX_VERSION:-1.14.6}"
 TAGS="${SINGBOX_TAGS-with_utls,with_quic}"
 ARCHS="${SINGBOX_ARCHS:-arm64 amd64}"
 cd "$(dirname "$0")/.."
@@ -46,7 +46,16 @@ fi
 
 cp "$SRC/LICENSE" "$OUT/LICENSE"
 # 上游 LICENSE 只是版权声明；GPL 要求随程序附上许可证全文。
-curl -fsSL --retry 3 --retry-all-errors --connect-timeout 15 --max-time 90 https://www.gnu.org/licenses/gpl-3.0.txt -o "$OUT/COPYING"
+# www.gnu.org 偶尔连不上（CI 运行器上见过 75 秒连接超时）：先重试，仍失败就改用 GitHub 许可证 API 里的同一份全文
+# （有 GH_TOKEN 时带上，避免共享出口 IP 触发匿名请求限流）。
+CURL_RETRY=(--retry 3 --retry-all-errors --connect-timeout 20 --max-time 60)
+if ! curl -fsSL "${CURL_RETRY[@]}" https://www.gnu.org/licenses/gpl-3.0.txt -o "$OUT/COPYING"; then
+  echo "==> www.gnu.org 下载失败，改用 GitHub 许可证 API 的 GPL-3.0 全文" >&2
+  auth=()
+  [ -n "${GH_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $GH_TOKEN")
+  curl -fsSL "${CURL_RETRY[@]}" -H 'Accept: application/vnd.github+json' ${auth[@]+"${auth[@]}"} https://api.github.com/licenses/gpl-3.0 \
+    | python3 -c 'import json, sys; sys.stdout.write(json.load(sys.stdin)["body"])' > "$OUT/COPYING"
+fi
 grep -q 'GNU GENERAL PUBLIC LICENSE' "$OUT/COPYING"
 {
   echo "sing-box ${VERSION}，GPL-3.0-or-later（版权声明见 LICENSE，许可证全文见 COPYING），未修改源码。"

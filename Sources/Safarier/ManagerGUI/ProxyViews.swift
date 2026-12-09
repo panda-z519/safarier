@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import SafarierCore
 import SafarierNetwork
@@ -48,6 +49,7 @@ struct ProxyEditorView: View {
     let original: ProxySettings?
     var onSaved: ((ProxySettings) -> Void)?
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.managerAppearancePalette) private var palette
     @State private var name: String
     @State private var kind: ProxyKind
     @State private var host: String
@@ -56,6 +58,9 @@ struct ProxyEditorView: View {
     @State private var username: String
     @State private var password = ""
     @State private var errorText: String?
+    @State private var autoFillNotice: String?
+    /// 编辑已有带密码代理时，一旦自动填充改写了认证凭据且新串未提供密码，禁止静默复用旧钥匙串密码。
+    @State private var requireExplicitPassword = false
     @State private var upstreamEnabled: Bool
     @State private var upstreamKind: UpstreamKind
     @State private var upstreamProxyID: UUID?
@@ -98,7 +103,33 @@ struct ProxyEditorView: View {
     var body: some View {
         VStack(spacing: 0) {
             Form {
-                Section("出口代理") {
+                Section {
+                    if let autoFillNotice {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(palette.positiveBadgeText)
+                            Text(autoFillNotice)
+                                .font(.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(palette.positiveBadgeText)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 6)
+                            Button {
+                                self.autoFillNotice = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(palette.positiveBadgeText.opacity(0.8))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(Text("关闭提示"))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(palette.positiveBadgeBackground))
+                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.positiveBadgeBorder, lineWidth: 1))
+                    }
                     TextField("名称", text: $name, prompt: Text("例如：本地代理"))
                     Picker("协议", selection: $kind) {
                         Text("SOCKS5").tag(ProxyKind.socks5)
@@ -106,8 +137,25 @@ struct ProxyEditorView: View {
                     }
                     TextField("服务器", text: $host, prompt: Text("主机名或 IP 地址"))
                         .autocorrectionDisabled()
+                        .onChange(of: host) { oldValue, newValue in
+                            applyParsedProxyIfNeeded(oldValue: oldValue, newValue: newValue)
+                        }
                     TextField("端口", text: $port)
                         .autocorrectionDisabled()
+                } header: {
+                    HStack {
+                        Text("出口代理")
+                        Spacer()
+                        Button {
+                            pasteProxyFromClipboard()
+                        } label: {
+                            Label("粘贴并识别", systemImage: "doc.on.clipboard")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .help("从剪贴板识别 ip:端口:用户名:密码 或 socks5:// 等代理字符串")
+                    }
                 }
                 Section {
                     Toggle("用户名和密码认证", isOn: $authenticated)
@@ -115,7 +163,7 @@ struct ProxyEditorView: View {
                         TextField("用户名", text: $username)
                             .autocorrectionDisabled()
                         SecureField("密码", text: $password, prompt: Text(
-                            original?.username == nil ? L10n.text("请输入密码") : L10n.text("留空保留原密码")
+                            (original?.username == nil || requireExplicitPassword) ? L10n.text("请输入密码") : L10n.text("留空保留原密码")
                         ))
                     }
                 } footer: {
@@ -269,6 +317,51 @@ struct ProxyEditorView: View {
         }
     }
 
+    private func pasteProxyFromClipboard() {
+        guard let raw = NSPasteboard.general.string(forType: .string),
+              let parsed = ProxyStringParser.parse(raw) else {
+            autoFillNotice = nil
+            errorText = L10n.text("剪贴板中没有可识别的代理字符串（支持 ip:端口:用户名:密码 或 socks5://…）。")
+            return
+        }
+        applyParsedProxy(parsed)
+    }
+
+    private func applyParsedProxyIfNeeded(oldValue: String, newValue: String) {
+        guard let parsed = ProxyStringParser.parseForAutoFill(oldValue: oldValue, newValue: newValue) else { return }
+        applyParsedProxy(parsed)
+    }
+
+    private func applyParsedProxy(_ parsed: ParsedProxyString) {
+        if host != parsed.host {
+            host = parsed.host
+        }
+        port = String(parsed.port)
+        let effectiveKind = parsed.kind ?? kind
+        if let parsedKind = parsed.kind {
+            kind = parsedKind
+        }
+        let hasAuth: Bool
+        if let parsedUser = parsed.username {
+            authenticated = true
+            username = parsedUser
+            password = parsed.password ?? ""
+            requireExplicitPassword = (original?.username != nil) && (parsed.password?.isEmpty != false)
+            hasAuth = true
+        } else {
+            authenticated = false
+            username = ""
+            password = ""
+            requireExplicitPassword = false
+            hasAuth = false
+        }
+        errorText = nil
+        let kindLabel = DisplayText.proxyKind(effectiveKind)
+        autoFillNotice = hasAuth
+            ? L10n.text("已自动识别 %@ · %@:%lld（含认证）", kindLabel, parsed.host, parsed.port)
+            : L10n.text("已自动识别 %@ · %@:%lld", kindLabel, parsed.host, parsed.port)
+    }
+
     private func save() {
         do {
             guard let port = Int(port), (1...65535).contains(port) else { throw ProxyManagementError.invalidPort }
@@ -294,11 +387,17 @@ struct ProxyEditorView: View {
             }
             let draft = proxy
             let password = password.isEmpty ? nil : password
+            let allowExistingPassword = !requireExplicitPassword
             isSaving = true
             Task { @MainActor in
                 defer { isSaving = false }
                 do {
-                    try await model.saveProxyValidated(draft, password: password, isNew: original == nil)
+                    try await model.saveProxyValidated(
+                        draft,
+                        password: password,
+                        isNew: original == nil,
+                        allowExistingPassword: allowExistingPassword
+                    )
                     onSaved?(model.proxy(draft.id) ?? draft)
                     dismiss()
                 } catch { errorText = DisplayText.describe(error) }
@@ -315,10 +414,18 @@ struct ProxyDetailView: View {
         Form {
             Section {
                 HStack {
-                    Label(proxy.name, systemImage: "network").font(.title2.weight(.semibold))
-                    Spacer()
+                    Label(proxy.name, systemImage: "network")
+                        .font(.title3.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
                     Button("编辑…") { model.sheet = .editProxy(proxy) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
+                        .fixedSize()
                     Button("删除…", role: .destructive) { model.confirmation = .deleteProxy(proxy) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
+                        .fixedSize()
                         .disabled(!model.profiles(using: proxy).isEmpty || !model.proxies(using: proxy).isEmpty)
                 }
                 LabeledContent("协议", value: DisplayText.proxyKind(proxy.kind))
@@ -380,6 +487,5 @@ struct ProxyDetailView: View {
             }
         }
         .formStyle(.grouped)
-        .navigationTitle(proxy.name)
     }
 }

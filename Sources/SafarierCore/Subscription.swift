@@ -182,10 +182,12 @@ public struct Subscription: Codable, Equatable, Identifiable, Sendable {
         self.nodes = nodes
     }
 
+    public static let maxNameLength = 128
+
     public func validate() throws {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else { throw SubscriptionValidationError.emptyName }
-        guard trimmedName.count <= 128 else { throw SubscriptionValidationError.nameTooLong(trimmedName.count) }
+        guard trimmedName.count <= Self.maxNameLength else { throw SubscriptionValidationError.nameTooLong(trimmedName.count) }
         let scheme = url.scheme?.lowercased() ?? ""
         guard ["http", "https", "file"].contains(scheme) else {
             throw SubscriptionValidationError.unsupportedURLScheme(scheme)

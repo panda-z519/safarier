@@ -51,7 +51,9 @@ struct NetworkResourcesView: View {
                 .fill(palette.borderColor)
                 .frame(height: 1)
             content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .themedWindowBackground()
         .navigationTitle("代理与订阅")
         .navigationSubtitle(L10n.text("%lld 个代理 · %lld 个订阅", model.proxies.count, model.subscriptions.count))
@@ -60,20 +62,13 @@ struct NetworkResourcesView: View {
     private var topBar: some View {
         HStack(spacing: 10) {
             if !model.profiles.isEmpty {
-                Button { model.toggleNetworkResources() } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("返回环境")
-                            .font(.system(size: 12, weight: .medium))
-                    }
-                    .foregroundStyle(palette.secondaryText)
-                    .padding(.horizontal, 10)
-                    .frame(height: 28)
-                    .background(RoundedRectangle(cornerRadius: 7).fill(palette.cardBackground))
-                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(palette.borderColor, lineWidth: 1))
+                WorkspaceTopBarButton(
+                    style: .back,
+                    title: L10n.text("返回环境"),
+                    systemImage: "chevron.left"
+                ) {
+                    model.toggleNetworkResources()
                 }
-                .buttonStyle(.plain)
                 .help("返回环境列表")
             }
 
@@ -82,41 +77,42 @@ struct NetworkResourcesView: View {
                 Text(L10n.text("订阅（%lld）", model.subscriptions.count)).tag(Tab.subscriptions)
             }
             .pickerStyle(.segmented)
+            .controlSize(.regular)
             .labelsHidden()
             .frame(maxWidth: 260)
 
             Spacer(minLength: 8)
 
             if activeTab == .proxies {
-                Button { model.sheet = .newProxy } label: {
-                    Label("添加代理", systemImage: "plus")
+                WorkspaceTopBarButton(
+                    style: .primary,
+                    title: L10n.text("添加代理"),
+                    systemImage: "plus"
+                ) {
+                    model.sheet = .newProxy
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
             } else {
-                if !model.subscriptions.isEmpty {
-                    Button { model.refreshAllSubscriptions() } label: {
-                        Label("刷新全部", systemImage: "arrow.clockwise")
+                if model.subscriptions.count > 1 {
+                    WorkspaceTopBarButton(
+                        style: .secondary,
+                        title: L10n.text("刷新全部"),
+                        systemImage: "arrow.clockwise",
+                        showsProgress: !model.refreshing.isEmpty,
+                        disabled: !model.refreshing.isEmpty
+                    ) {
+                        model.refreshAllSubscriptions()
                     }
-                    .controlSize(.small)
-                    .disabled(!model.refreshing.isEmpty)
                 }
-                Button { model.sheet = .newSubscription } label: {
-                    Label("添加订阅", systemImage: "plus")
+                WorkspaceTopBarButton(
+                    style: .primary,
+                    title: L10n.text("添加订阅"),
+                    systemImage: "plus"
+                ) {
+                    model.sheet = .newSubscription
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background {
-            if palette.usesSystemChrome {
-                Rectangle().fill(.bar)
-            } else {
-                palette.cardBackground
-            }
-        }
+        .workspaceTopBarChrome()
     }
 
     @ViewBuilder
@@ -133,6 +129,7 @@ struct NetworkResourcesView: View {
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 splitPane(list: { proxyList }) {
                     if let proxy = activeProxy {
@@ -140,6 +137,7 @@ struct NetworkResourcesView: View {
                             .id(proxy.id)
                     } else {
                         ContentUnavailableView("选择代理", systemImage: "network", description: Text("在左侧列表里选择要查看的独立代理。"))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
             }
@@ -155,6 +153,7 @@ struct NetworkResourcesView: View {
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 splitPane(list: { subscriptionList }) {
                     if let subscription = activeSubscription {
@@ -162,6 +161,7 @@ struct NetworkResourcesView: View {
                             .id(subscription.id)
                     } else {
                         ContentUnavailableView("选择订阅", systemImage: "antenna.radiowaves.left.and.right", description: Text("在左侧列表里选择要查看的订阅。"))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
             }
@@ -263,6 +263,7 @@ struct NetworkResourcesView: View {
                     }
                     .contextMenu {
                         Button("刷新订阅") { model.refresh(subscription) }
+                        Button("重命名订阅…") { model.sheet = .renameSubscription(subscription) }
                         Divider()
                         Button("删除订阅…", role: .destructive) { model.confirmation = .deleteSubscription(subscription) }
                     }

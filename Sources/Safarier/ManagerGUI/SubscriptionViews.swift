@@ -20,7 +20,8 @@ struct SubscriptionDetailView: View {
         let upstreamUsage = Dictionary(grouping: model.proxies(using: subscription), by: { $0.upstream?.nodeName ?? "" })
         VStack(alignment: .leading, spacing: 0) {
             header(refreshing)
-                .padding(20)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 16)
             Divider()
             if subscription.nodes.isEmpty {
                 ContentUnavailableView(
@@ -28,15 +29,23 @@ struct SubscriptionDetailView: View {
                     systemImage: "point.3.connected.trianglepath.dotted",
                     description: Text("订阅里没有可识别的节点，点「刷新订阅」重新拉取。")
                 )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 Table(rows, sortOrder: $sortOrder) {
                     TableColumn("名称") { row in Text(row.node.name) }
+                        .width(min: 110, ideal: 150)
                     TableColumn("协议") { row in ProtocolBadge(type: row.node.type) }
                         .width(min: 60, ideal: 70, max: 90)
                     TableColumn("服务器") { row in
                         let node = row.node
-                        Text(verbatim: "\(node.server):\(node.serverPort)").monospaced()
+                        let endpoint = "\(node.server):\(node.serverPort)"
+                        Text(verbatim: endpoint)
+                            .monospaced()
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(endpoint)
                     }
+                    .width(min: 145, ideal: 185)
                     TableColumn("传输") { row in Text(row.node.transport ?? "tcp") }
                         .width(min: 50, ideal: 60, max: 90)
                     TableColumn("TLS") { row in
@@ -76,71 +85,94 @@ struct SubscriptionDetailView: View {
                 }
             }
         }
-        .navigationTitle(subscription.name)
-        .navigationSubtitle(L10n.text("%lld 个节点", subscription.nodes.count))
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button { model.refresh(subscription) } label: { Label("刷新订阅", systemImage: "arrow.clockwise") }
-                    .help("刷新订阅")
-                    .disabled(refreshing)
-            }
-        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
     private func header(_ refreshing: Bool) -> some View {
-        HStack(alignment: .top, spacing: 16) {
-            Image(systemName: "antenna.radiowaves.left.and.right")
-                .font(.system(size: 24, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 56, height: 56)
-                .background(RoundedRectangle(cornerRadius: 13).fill(Color.indigo.gradient))
-            VStack(alignment: .leading, spacing: 6) {
-                Text(subscription.name)
-                    .font(.title2.weight(.semibold))
-                    .lineLimit(1)
-                Text(model.isInline(subscription) ? L10n.text("直接粘贴的节点链接（保存在本机）") : subscription.url.absoluteString)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
-                HStack(spacing: 6) {
-                    ForEach(protocolCounts, id: \.type) { item in
-                        HStack(spacing: 3) {
-                            ProtocolBadge(type: item.type)
-                            Text(verbatim: "\(item.count)").font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                    Text(updatedText)
-                        .font(.caption)
+        let isTesting = model.isTestingNodes(subscriptionID: subscription.id)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 14) {
+                Image(systemName: "antenna.radiowaves.left.and.right")
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 50, height: 50)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(Color.indigo.gradient))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(subscription.name)
+                        .font(.title3.weight(.semibold))
+                        .lineLimit(1)
+                    Text(model.isInline(subscription) ? L10n.text("直接粘贴的节点链接（保存在本机）") : subscription.url.absoluteString)
+                        .font(.callout)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    HStack(spacing: 6) {
+                        ForEach(protocolCounts, id: \.type) { item in
+                            HStack(spacing: 3) {
+                                ProtocolBadge(type: item.type)
+                                Text(verbatim: "\(item.count)")
+                                    .font(.caption)
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Text(updatedText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
-            }
-            Spacer(minLength: 16)
-            VStack(alignment: .trailing, spacing: 8) {
-                if model.isTestingNodes(subscriptionID: subscription.id) {
-                    Button("取消测试") { model.cancelNodeTests(subscriptionID: subscription.id) }
-                } else {
-                    Button("测试全部延迟") { model.testNodes(subscription.nodes, subscriptionID: subscription.id) }
-                        .disabled(subscription.nodes.isEmpty || refreshing)
-                }
+                Spacer(minLength: 16)
                 Button { model.refresh(subscription) } label: {
                     HStack(spacing: 6) {
                         if refreshing {
-                            ProgressView().controlSize(.small)
+                            ProgressView().controlSize(.mini)
                         } else {
                             Image(systemName: "arrow.clockwise")
                         }
                         Text(refreshing ? L10n.text("正在刷新…") : L10n.text("刷新订阅"))
+                            .lineLimit(1)
                     }
-                    .frame(minWidth: 110)
+                    .frame(minWidth: 96)
                 }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+                .controlSize(.regular)
                 .disabled(refreshing)
+            }
+
+            Divider()
+
+            HStack(spacing: 8) {
+                if isTesting {
+                    Button { model.cancelNodeTests(subscriptionID: subscription.id) } label: {
+                        Label("取消测试", systemImage: "xmark.circle")
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                } else {
+                    Button { model.testNodes(subscription.nodes, subscriptionID: subscription.id) } label: {
+                        Label("测试全部延迟", systemImage: "bolt")
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .disabled(subscription.nodes.isEmpty || refreshing)
+                }
+                Button { model.sheet = .renameSubscription(subscription) } label: {
+                    Label("重命名…", systemImage: "pencil")
+                        .lineLimit(1)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+                Spacer(minLength: 12)
                 Button(role: .destructive) { model.confirmation = .deleteSubscription(subscription) } label: {
                     Label("删除…", systemImage: "trash")
+                        .lineLimit(1)
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
                 .disabled(refreshing)
             }
         }
@@ -234,6 +266,141 @@ struct SubscriptionEditorView: View {
             } catch {
                 errorText = DisplayText.describe(error)
             }
+        }
+    }
+}
+
+/// 重命名已添加的订阅：只改显示名称，不动订阅来源、节点和环境绑定。
+struct SubscriptionRenameView: View {
+    @ObservedObject var model: ManagerModel
+    let subscription: Subscription
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.managerAppearancePalette) private var palette
+    @FocusState private var isNameFocused: Bool
+    @State private var name: String
+    @State private var errorText: String?
+
+    private static let maxNameLength = Subscription.maxNameLength
+
+    init(model: ManagerModel, subscription: Subscription) {
+        self.model = model
+        self.subscription = subscription
+        _name = State(initialValue: subscription.name)
+    }
+
+    private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var isTooLong: Bool { trimmedName.count > Self.maxNameLength }
+    private var canSave: Bool { !trimmedName.isEmpty && trimmedName != subscription.name && !isTooLong }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: "pencil.line")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(palette.accentColor)
+                        .frame(width: 36, height: 36)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(palette.accentSoftBackground))
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("重命名订阅")
+                            .font(.headline)
+                        Text(L10n.text("仅更新显示名称；原链接、已导入的 %lld 个节点与环境绑定均保持不变。", subscription.nodes.count))
+                            .font(.caption)
+                            .foregroundStyle(palette.secondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("订阅名称")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(palette.secondaryText)
+                        Spacer()
+                        Text(verbatim: "\(trimmedName.count) / \(Self.maxNameLength)")
+                            .font(.caption2)
+                            .monospacedDigit()
+                            .foregroundStyle(isTooLong ? palette.dangerBadgeText : palette.tertiaryText)
+                    }
+
+                    HStack(spacing: 6) {
+                        TextField("输入新的订阅名称", text: $name)
+                            .textFieldStyle(.plain)
+                            .focused($isNameFocused)
+                            .onSubmit {
+                                if canSave { save() }
+                            }
+                        if !name.isEmpty {
+                            Button {
+                                name = ""
+                                isNameFocused = true
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(palette.tertiaryText)
+                            }
+                            .buttonStyle(.plain)
+                            .help("清空")
+                            .accessibilityLabel(Text("清空"))
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(palette.cardBackground))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(
+                                isTooLong ? palette.dangerBadgeStroke : (isNameFocused ? palette.accentColor : palette.strongBorderColor),
+                                lineWidth: isNameFocused ? 1.5 : 1
+                            )
+                    )
+
+                    if let errorText {
+                        Label(errorText, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(palette.dangerBadgeText)
+                            .lineLimit(2)
+                    } else if isTooLong {
+                        Label("订阅名称不能超过 128 个字符。", systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(palette.dangerBadgeText)
+                    }
+                }
+            }
+            .padding(20)
+
+            Divider()
+
+            HStack(spacing: 10) {
+                Spacer(minLength: 0)
+                Button("取消", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("保存名称") { save() }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canSave)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+            .background(palette.cardSecondaryBackground)
+        }
+        .frame(width: 420)
+        .fixedSize(horizontal: false, vertical: true)
+        .onChange(of: name) { errorText = nil }
+        .task {
+            await Task.yield()
+            isNameFocused = true
+        }
+    }
+
+    private func save() {
+        guard canSave else { return }
+        do {
+            try model.renameSubscription(subscription, to: trimmedName)
+            dismiss()
+        } catch {
+            errorText = DisplayText.describe(error)
         }
     }
 }

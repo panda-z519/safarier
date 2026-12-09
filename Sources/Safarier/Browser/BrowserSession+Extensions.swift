@@ -93,7 +93,7 @@ extension BrowserSession {
         timeout: TimeInterval = 1.5
     ) async {
         await waitForExtensionsBeforeInitialNavigation(timeout: timeout)
-        start(urls: urls, background: background)
+        scheduleStart(urls: urls, background: background)
     }
 
     /// 等待扩展运行时完成首批加载，最多等待 `timeout` 秒后立刻放行。
