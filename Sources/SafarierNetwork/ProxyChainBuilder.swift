@@ -26,23 +26,49 @@ public enum ProxyChainBuilder {
         _ proxy: ProxySettings, in workspace: SafarierWorkspace, credentials: any CredentialStore
     ) throws -> ResolvedProxyChain? {
         guard let upstream = try workspace.validateProxyChain(proxy) else { return nil }
+        // 自定义 JSON 先解析校验，避免非法配置提前触发钥匙串读取。
+        let parsedCustom: [String: SingboxJSONValue]?
+        if case .custom(let json) = upstream {
+            parsedCustom = try CustomOutbound.parse(json)
+        } else {
+            parsedCustom = nil
+        }
+        var requiredKeys: [String] = []
+        if case .proxy(let saved) = upstream, saved.username?.isEmpty == false {
+            requiredKeys.append(saved.credentialKey)
+        }
+        if proxy.username?.isEmpty == false {
+            requiredKeys.append(proxy.credentialKey)
+        }
+        let secrets = requiredKeys.isEmpty ? [:] : try credentials.passwords(forKeys: requiredKeys)
         let entry: [String: SingboxJSONValue]
         let name: String
         switch upstream {
         case .proxy(let saved):
-            entry = try outbound(saved, credentials: credentials)
+            entry = try outbound(saved, password: secrets[saved.credentialKey])
             name = saved.name
         case .node(let node):
             entry = node.type == .mieru ? [:] : SingboxConfigBuilder.makeOutbound(node)
             name = node.name
-        case .custom(let json):
-            entry = try CustomOutbound.parse(json)
+        case .custom:
+            entry = parsedCustom ?? [:]
             name = L10n.text("自定义前置")
         }
-        return ResolvedProxyChain(upstream: upstream, entry: entry, exit: try outbound(proxy, credentials: credentials), entryName: name, exitName: proxy.name)
+        return ResolvedProxyChain(
+            upstream: upstream,
+            entry: entry,
+            exit: try outbound(proxy, password: secrets[proxy.credentialKey]),
+            entryName: name,
+            exitName: proxy.name
+        )
     }
 
     static func outbound(_ proxy: ProxySettings, credentials: any CredentialStore) throws -> [String: SingboxJSONValue] {
+        let password = proxy.username?.isEmpty == false ? try credentials.password(forKey: proxy.credentialKey) : nil
+        return try outbound(proxy, password: password)
+    }
+
+    private static func outbound(_ proxy: ProxySettings, password: String?) throws -> [String: SingboxJSONValue] {
         try proxy.validate()
         var value: [String: SingboxJSONValue] = [
             "type": .string(proxy.kind == .socks5 ? "socks" : "http"),
@@ -53,7 +79,7 @@ public enum ProxyChainBuilder {
             value["network"] = .string("tcp")
         }
         if let username = proxy.username, !username.isEmpty {
-            guard let password = try credentials.password(forKey: proxy.credentialKey), !password.isEmpty else {
+            guard let password, !password.isEmpty else {
                 throw ProxyConnectionError.missingPassword
             }
             value["username"] = .string(username)

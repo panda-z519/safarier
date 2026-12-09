@@ -35,13 +35,16 @@ struct SafarierAppView: View {
             UpdateNotesSheet(model: model, release: release)
         }
         .sheet(item: $model.sheet) { sheet in
-            switch sheet {
-            case .newProfile(let groupID): ProfileEditorView(model: model, original: nil, defaultGroupID: groupID)
-            case .newGroup(let profileID): ProfileGroupEditorSheet(model: model, original: nil, assigningProfileID: profileID)
-            case .editGroup(let group): ProfileGroupEditorSheet(model: model, original: group)
-            case .newSubscription: SubscriptionEditorView(model: model)
-            case .newProxy: ProxyEditorView(model: model, original: nil)
-            case .editProxy(let proxy): ProxyEditorView(model: model, original: proxy)
+            ManagerAppearanceProvider(sidebarStyle: currentSidebarStyle, colorTheme: currentColorTheme) {
+                switch sheet {
+                case .newProfile(let groupID): ProfileEditorView(model: model, original: nil, defaultGroupID: groupID)
+                case .newGroup(let profileID): ProfileGroupEditorSheet(model: model, original: nil, assigningProfileID: profileID)
+                case .editGroup(let group): ProfileGroupEditorSheet(model: model, original: group)
+                case .newSubscription: SubscriptionEditorView(model: model)
+                case .newProxy: ProxyEditorView(model: model, original: nil)
+                case .editProxy(let proxy): ProxyEditorView(model: model, original: proxy)
+                case .deleteProxy(let proxy): ProxyDeletionSheet(model: model, proxy: proxy)
+                }
             }
         }
         .confirmationDialog(
@@ -131,7 +134,6 @@ struct SafarierAppView: View {
         case .purgeProfile(let profile): return L10n.text("清理「%@」的沙盒数据？", profile.name)
         case .dissolveGroup(let group): return L10n.text("解散分组「%@」？", group.name)
         case .deleteSubscription(let subscription): return L10n.text("删除订阅「%@」？", subscription.name)
-        case .deleteProxy(let proxy): return L10n.text("删除代理「%@」？", proxy.name)
         case nil: return ""
         }
     }
@@ -152,11 +154,6 @@ struct SafarierAppView: View {
             Button("解散分组", role: .destructive) { model.dissolveGroup(group) }
         case .deleteSubscription(let subscription):
             Button("删除", role: .destructive) { model.delete(subscription) }
-        case .deleteProxy(let proxy):
-            Button("删除", role: .destructive) {
-                do { try model.deleteProxy(proxy) }
-                catch { model.message = .init(title: L10n.text("删除代理失败"), detail: DisplayText.describe(error)) }
-            }
         }
         Button("取消", role: .cancel) {}
     }
@@ -173,8 +170,6 @@ struct SafarierAppView: View {
             return Text("仅删除分组本身，组内所有环境及网站数据都会安全保留并移回「未分组」。")
         case .deleteSubscription:
             return Text("只删除本地保存的订阅链接和节点缓存。")
-        case .deleteProxy:
-            return Text("删除代理配置及钥匙串中的密码。被环境或其他代理引用的代理不能删除。")
         }
     }
 }

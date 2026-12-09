@@ -197,4 +197,55 @@ final class ProxyConnectionModelTests: XCTestCase {
         try await waitUntilFinished(model, exit.id)
         XCTAssertNil(model.proxyTests[exit.id])
     }
+
+    func testChainedProxyTestReadsCredentialsInSingleBatchWithoutDuplicateExitRead() async throws {
+        guard SingboxProcessManager.locateExecutable() != nil else { throw XCTSkip("本机没有 sing-box") }
+        final class CountingCredentials: CredentialStore, @unchecked Sendable {
+            private let inner = InMemoryCredentialStore()
+            private let lock = NSLock()
+            private(set) var singleReadCount = 0
+            private(set) var batchReadCount = 0
+
+            func password(forKey key: String) throws -> String? {
+                lock.lock(); singleReadCount += 1; lock.unlock()
+                return try inner.password(forKey: key)
+            }
+
+            func passwords(forKeys keys: [String]) throws -> [String: String] {
+                lock.lock(); batchReadCount += 1; lock.unlock()
+                var result: [String: String] = [:]
+                for key in keys {
+                    if let value = try inner.password(forKey: key) {
+                        result[key] = value
+                    }
+                }
+                return result
+            }
+
+            func setPassword(_ password: String, forKey key: String) throws {
+                try inner.setPassword(password, forKey: key)
+            }
+
+            func removePassword(forKey key: String) throws {
+                try inner.removePassword(forKey: key)
+            }
+        }
+
+        let counting = CountingCredentials()
+        let entry = ProxySettings(name: "Entry", kind: .socks5, host: "127.0.0.1", port: 1080, username: "entry-user")
+        let exit = ProxySettings(name: "Exit", kind: .httpConnect, host: "exit.invalid", port: 8080, username: "exit-user", upstream: .proxy(entry.id))
+        try workspace.proxies.insert(entry)
+        try workspace.proxies.insert(exit)
+        try counting.setPassword("entry-pass", forKey: entry.credentialKey)
+        try counting.setPassword("exit-pass", forKey: exit.credentialKey)
+
+        let result = ProxyConnectionResult(exitIP: "203.0.113.55", duration: 0.1)
+        let model = ManagerModel(workspace: workspace, credentials: counting, proxyTester: { _, _ in result })
+        model.testProxy(exit)
+        try await waitUntilFinished(model, exit.id)
+
+        XCTAssertEqual(model.proxyTests[exit.id], .success(result))
+        XCTAssertEqual(counting.batchReadCount, 1, "两跳链式代理测试应一次批量读取前后两跳凭据")
+        XCTAssertEqual(counting.singleReadCount, 0, "链式代理测试不应再单独重读出口代理密码")
+    }
 }

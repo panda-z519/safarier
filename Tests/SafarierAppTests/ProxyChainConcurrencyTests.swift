@@ -42,12 +42,13 @@ final class ProxyChainConcurrencyTests: XCTestCase {
         let entry = ProxySettings(name: "Entry", kind: .socks5, host: "192.0.2.1", port: 1080, username: "user")
         let exit = ProxySettings(name: "Exit", kind: .httpConnect, host: "192.0.2.2", port: 8080, upstream: .proxy(entry.id))
         try workspace.insertProxy(entry)
-        let credentials = InterleavingCredentialStore {
-            // 删除的初次引用检查已经通过；另一个进程此时保存一条引用。
-            try otherWriter.insertProxy(exit)
-        }
+        let credentials = InMemoryCredentialStore()
         try credentials.setPassword("original-password", forKey: entry.credentialKey)
         let model = ManagerModel(workspace: workspace, credentials: credentials)
+        model.beforeDeleteProxyLock = {
+            // 模拟在环境初检之后、加代理文件锁删除之前，另一个进程插入下游前置引用。
+            try otherWriter.insertProxy(exit)
+        }
 
         XCTAssertThrowsError(try model.deleteProxy(entry)) { error in
             guard case ProxyManagementError.usedAsUpstream(let names) = error else {

@@ -1493,3 +1493,11 @@
 "脚本目录受系统隐私保护，未授权读取" = "Scripts folder protected by macOS privacy";
 "当前脚本目录受 macOS 隐私保护无法读取，请点上方「授权读取脚本目录…」确认后立即加载全部脚本开关。" = "This scripts folder cannot be read due to macOS privacy controls. Click “Authorize Scripts Folder…” to load all script toggles.";
 "刷新" = "Refresh";
+"解除引用并删除" = "Detach References & Delete";
+"切回直连并删除" = "Switch to Direct & Delete";
+"已运行的环境将在下次启动时生效。" = "Running profiles will apply this change on next launch.";
+"%lld 个" = "%lld";
+"这些环境将切回直连" = "These profiles will switch to Direct";
+"跟随代理的语言/时区设置将一并关闭。" = "Proxy-based language/time zone settings will also be turned off.";
+"这些代理将移除前置连接" = "These proxies will have their upstream connection removed";
+"代理配置与钥匙串中的密码将被永久删除，此操作无法撤销。" = "The proxy configuration and its Keychain password will be permanently deleted. This cannot be undone.";

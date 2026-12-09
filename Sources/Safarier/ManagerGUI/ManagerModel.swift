@@ -39,6 +39,7 @@ final class ManagerModel: ObservableObject {
         case editGroup(ProfileGroup)
         case newSubscription, newProxy
         case editProxy(ProxySettings)
+        case deleteProxy(ProxySettings)
 
         var id: String {
             switch self {
@@ -48,13 +49,14 @@ final class ManagerModel: ObservableObject {
             case .newSubscription: return "new-subscription"
             case .newProxy: return "new-proxy"
             case .editProxy(let proxy): return "edit-proxy-\(proxy.id.uuidString)"
+            case .deleteProxy(let proxy): return "delete-proxy-\(proxy.id.uuidString)"
             }
         }
     }
 
     enum Confirmation {
         case deleteProfile(Profile), purgeProfile(Profile), dissolveGroup(ProfileGroup)
-        case deleteSubscription(Subscription), deleteProxy(ProxySettings)
+        case deleteSubscription(Subscription)
     }
 
     struct Message: Identifiable { let id = UUID(); var title: String; var detail: String }
@@ -198,6 +200,27 @@ final class ManagerModel: ObservableObject {
     // MARK: - 读取
 
     func reload() {
+        let previousProxyIndex: Int?
+        let previousSubscriptionIndex: Int?
+        let previousProfileIndex: Int?
+        switch selection {
+        case .proxy(let id):
+            previousProxyIndex = self.proxies.firstIndex { $0.id == id }
+            previousSubscriptionIndex = nil
+            previousProfileIndex = nil
+        case .subscription(let id):
+            previousProxyIndex = nil
+            previousSubscriptionIndex = self.subscriptions.firstIndex { $0.id == id }
+            previousProfileIndex = nil
+        case .profile(let id):
+            previousProxyIndex = nil
+            previousSubscriptionIndex = nil
+            previousProfileIndex = self.profiles.firstIndex { $0.id == id }
+        default:
+            previousProxyIndex = nil
+            previousSubscriptionIndex = nil
+            previousProfileIndex = nil
+        }
         do {
             let profiles = try workspace.profiles.all()
             let profileGroups = try workspace.profileGroups.all()
@@ -239,9 +262,27 @@ final class ManagerModel: ObservableObject {
         reloadExtensions()
         refreshRunningState()
         switch selection {
-        case .profile(let id) where profile(id) == nil: selection = nil
-        case .subscription(let id) where subscription(id) == nil: selection = nil
-        case .proxy(let id) where proxy(id) == nil: selection = nil
+        case .profile(let id) where profile(id) == nil:
+            if !profiles.isEmpty {
+                let fallback = profiles[min(previousProfileIndex ?? 0, profiles.count - 1)]
+                selection = .profile(fallback.id)
+            } else {
+                selection = nil
+            }
+        case .subscription(let id) where subscription(id) == nil:
+            if !subscriptions.isEmpty {
+                let fallback = subscriptions[min(previousSubscriptionIndex ?? 0, subscriptions.count - 1)]
+                selection = .subscription(fallback.id)
+            } else {
+                selection = .networkResources
+            }
+        case .proxy(let id) where proxy(id) == nil:
+            if !proxies.isEmpty {
+                let fallback = proxies[min(previousProxyIndex ?? 0, proxies.count - 1)]
+                selection = .proxy(fallback.id)
+            } else {
+                selection = .networkResources
+            }
         default: break
         }
     }
@@ -349,9 +390,57 @@ final class ManagerModel: ObservableObject {
         return profiles.filter { $0.proxyID == proxy.id || $0.proxyID.map(exits.contains) == true }
     }
 
+    /// 仅返回直接绑定此代理的环境（不含通过下游出口代理间接经过此代理的环境）。
+    func directProfiles(using proxy: ProxySettings) -> [Profile] {
+        profiles.filter { $0.proxyID == proxy.id }
+    }
+
     func proxies(using proxy: ProxySettings) -> [ProxySettings] {
         proxies.filter { $0.upstream?.proxyID == proxy.id }
     }
+
+    struct ProxyDeletionPlan: Equatable {
+        let directProfileNames: [String]
+        let downstreamProxyNames: [String]
+        let hasRunningAffectedProfiles: Bool
+        let clearsFollowProxyRegion: Bool
+
+        var hasReferences: Bool {
+            !directProfileNames.isEmpty || !downstreamProxyNames.isEmpty
+        }
+
+        var confirmButtonTitle: String {
+            if !downstreamProxyNames.isEmpty {
+                return L10n.text("解除引用并删除")
+            }
+            if !directProfileNames.isEmpty {
+                return L10n.text("切回直连并删除")
+            }
+            return L10n.text("删除")
+        }
+    }
+
+    func proxyDeletionPlan(for proxy: ProxySettings) -> ProxyDeletionPlan {
+        let direct = directProfiles(using: proxy)
+        let downstream = proxies(using: proxy)
+        let affected = profiles(using: proxy)
+        return ProxyDeletionPlan(
+            directProfileNames: direct.map(\.name),
+            downstreamProxyNames: downstream.map(\.name),
+            hasRunningAffectedProfiles: affected.contains { runState($0.id) != .stopped },
+            clearsFollowProxyRegion: direct.contains { $0.followProxyLanguages || $0.followProxyTimeZone }
+        )
+    }
+
+    /// 弹出代理删除确认框前刷新一次最新引用，避免展示过期的占用环境名单。
+    func requestDeleteProxy(_ proxy: ProxySettings) {
+        reload()
+        guard let latest = self.proxy(proxy.id) else { return }
+        sheet = .deleteProxy(latest)
+    }
+
+    /// 测试用并发注入钩子：在非解绑删除的环境引用初检通过后、加锁删除代理前执行。
+    var beforeDeleteProxyLock: (() throws -> Void)?
 
     func proxies(using subscription: Subscription) -> [ProxySettings] {
         proxies.filter { $0.upstream?.subscriptionID == subscription.id }
@@ -378,8 +467,13 @@ final class ManagerModel: ObservableObject {
             let records = try workspace.proxies.all()
             guard let current = records.first(where: { $0.id == proxy.id }) else { throw RepositoryError.notFound(proxy.id) }
             let chain = try ProxyChainBuilder.resolve(current, in: workspace, credentials: credentials)
-            let password = current.username?.isEmpty == false ? try credentials.password(forKey: current.credentialKey) : nil
-            if current.username?.isEmpty == false, password == nil { throw ProxyConnectionError.missingPassword }
+            let password: String?
+            if chain == nil, current.username?.isEmpty == false {
+                password = try credentials.password(forKey: current.credentialKey)
+                if password == nil { throw ProxyConnectionError.missingPassword }
+            } else {
+                password = nil
+            }
             let tester = proxyTester
             proxyTests[current.id] = .running
             proxyTestTasks[current.id] = Task { @MainActor [weak self] in
@@ -531,7 +625,11 @@ final class ManagerModel: ObservableObject {
         if case .custom(let json) = proxy.upstream {
             proxy.upstream = .custom(try CustomOutbound.encoded(CustomOutbound.parse(json)))
         }
-        let previous = try credentials.password(forKey: proxy.credentialKey)
+        // 仅在编辑已有且开启了认证的代理时读取旧密码，避免无认证代理触碰钥匙串。
+        let existing = isNew ? nil : try workspace.proxies.record(id: proxy.id)
+        let previous: String? = existing?.username?.isEmpty == false
+            ? try credentials.password(forKey: proxy.credentialKey)
+            : nil
         let next = proxy.username == nil ? nil : password ?? previous
         if proxy.username != nil, next?.isEmpty != false { throw ProxyManagementError.missingPassword }
         try withProxyPassword(next, previous: previous, key: proxy.credentialKey) {
@@ -545,21 +643,70 @@ final class ManagerModel: ObservableObject {
         selection = .proxy(proxy.id)
     }
 
-    func deleteProxy(_ proxy: ProxySettings) throws {
-        // 使用最新磁盘记录，避免侧边栏尚未刷新时删除仍被环境引用的代理。
-        let users = try workspace.profiles.all().filter { $0.proxyID == proxy.id }
-        guard users.isEmpty else { throw ProxyManagementError.inUse(users.map(\.name)) }
-        let exits = try workspace.proxies(usingProxyID: proxy.id)
-        guard exits.isEmpty else { throw ProxyManagementError.usedAsUpstream(exits.map(\.name)) }
-        let previous = try credentials.password(forKey: proxy.credentialKey)
-        try withProxyPassword(nil, previous: previous, key: proxy.credentialKey) {
-            // 初次检查后其它进程仍可能保存引用；必须在删除的同一把文件锁内重新检查。
-            _ = try workspace.proxies.delete(id: proxy.id) { records in
+    func deleteProxy(_ proxy: ProxySettings, detachReferences: Bool = false) throws {
+        var clearedUpstreamIDs: [UUID] = []
+        let removed: ProxySettings
+        if detachReferences {
+            var detachedProfiles: [UUID: Profile] = [:]
+            if try workspace.profiles.all().contains(where: { $0.proxyID == proxy.id }) {
+                try workspace.profiles.mutateAll { records in
+                    for index in records.indices where records[index].proxyID == proxy.id {
+                        detachedProfiles[records[index].id] = records[index]
+                        records[index].setOutbound(.direct(bypassSystemProxy: false))
+                        records[index].followProxyLanguages = false
+                        records[index].followProxyTimeZone = false
+                    }
+                }
+            }
+            do {
+                let (deletedProxy, affected) = try workspace.proxies.mutateAll { records -> (ProxySettings, [UUID]) in
+                    guard let index = records.firstIndex(where: { $0.id == proxy.id }) else {
+                        throw RepositoryError.notFound(proxy.id)
+                    }
+                    var affected: [UUID] = []
+                    for i in records.indices where records[i].upstream?.proxyID == proxy.id {
+                        records[i].upstream = nil
+                        affected.append(records[i].id)
+                    }
+                    let target = records.remove(at: index)
+                    return (target, affected)
+                }
+                removed = deletedProxy
+                clearedUpstreamIDs = affected
+            } catch {
+                // 若代理已被外部进程删除，不再把环境回滚指向不存在的代理；其他失败仅定点恢复出站与区域跟随字段。
+                if !detachedProfiles.isEmpty, (error as? RepositoryError) != .notFound(proxy.id) {
+                    try? workspace.profiles.mutateAll { records in
+                        for index in records.indices {
+                            guard let original = detachedProfiles[records[index].id],
+                                  records[index].outbound == .direct(bypassSystemProxy: false) else {
+                                continue
+                            }
+                            records[index].setOutbound(original.outbound)
+                            records[index].followProxyLanguages = original.followProxyLanguages
+                            records[index].followProxyTimeZone = original.followProxyTimeZone
+                        }
+                    }
+                }
+                throw error
+            }
+        } else {
+            // 使用最新磁盘记录，避免侧边栏尚未刷新时删除仍被环境引用的代理。
+            let users = try workspace.profiles.all().filter { $0.proxyID == proxy.id }
+            guard users.isEmpty else { throw ProxyManagementError.inUse(users.map(\.name)) }
+            try beforeDeleteProxyLock?()
+            // 在删除的同一把文件锁内原子核验下游前置引用并删除，避免锁外预检与锁内删除之间的窗口。
+            removed = try workspace.proxies.delete(id: proxy.id) { records in
                 let exits = records.filter { $0.upstream?.proxyID == proxy.id }
                 guard exits.isEmpty else { throw ProxyManagementError.usedAsUpstream(exits.map(\.name)) }
             }
         }
+        // 仅在被删代理实际启用过认证时清理钥匙串密码，避免无认证代理触发聚合 vault 读取弹窗或因拒签阻断删除。
+        if removed.username?.isEmpty == false {
+            try? credentials.removePassword(forKey: removed.credentialKey)
+        }
         cancelProxyTest(proxy.id)
+        for id in clearedUpstreamIDs { cancelProxyTest(id) }
         reload()
     }
 

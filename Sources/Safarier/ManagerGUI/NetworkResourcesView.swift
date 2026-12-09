@@ -55,6 +55,16 @@ struct NetworkResourcesView: View {
         .themedWindowBackground()
         .navigationTitle("代理与订阅")
         .navigationSubtitle(L10n.text("%lld 个代理 · %lld 个订阅", model.proxies.count, model.subscriptions.count))
+        .onAppear { syncEmptySelectionTab(with: model.selection) }
+        .onChange(of: model.selection) { _, next in syncEmptySelectionTab(with: next) }
+    }
+
+    private func syncEmptySelectionTab(with selection: ManagerModel.Selection?) {
+        switch selection {
+        case .proxy: emptySelectionTab = .proxies
+        case .subscription: emptySelectionTab = .subscriptions
+        default: break
+        }
     }
 
     private var topBar: some View {
@@ -220,8 +230,7 @@ struct NetworkResourcesView: View {
                     }
                     .contextMenu {
                         Button("编辑代理…") { model.sheet = .editProxy(proxy) }
-                        Button("删除代理…", role: .destructive) { model.confirmation = .deleteProxy(proxy) }
-                            .disabled(!model.profiles(using: proxy).isEmpty || !model.proxies(using: proxy).isEmpty)
+                        Button("删除代理…", role: .destructive) { model.requestDeleteProxy(proxy) }
                     }
                 }
             }

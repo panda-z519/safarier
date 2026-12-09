@@ -66,4 +66,58 @@ final class ProxyChainBuilderTests: XCTestCase {
         let proxy = ProxySettings(name: "IPv6", kind: .socks5, host: "[2001:db8::1]", port: 1080)
         XCTAssertEqual(try ProxyChainBuilder.outbound(proxy, credentials: InMemoryCredentialStore())["server"], .string("2001:db8::1"))
     }
+
+    func testResolveReadsBothHopCredentialsInSingleBatch() throws {
+        final class BatchSpyCredentials: CredentialStore, @unchecked Sendable {
+            private let inner = InMemoryCredentialStore()
+            private let lock = NSLock()
+            private(set) var singleReads = 0
+            private(set) var batchReads = 0
+            private(set) var lastBatchKeys: [String] = []
+
+            func password(forKey key: String) throws -> String? {
+                lock.lock(); singleReads += 1; lock.unlock()
+                return try inner.password(forKey: key)
+            }
+
+            func passwords(forKeys keys: [String]) throws -> [String: String] {
+                lock.lock()
+                batchReads += 1
+                lastBatchKeys = keys
+                lock.unlock()
+                var result: [String: String] = [:]
+                for key in keys {
+                    if let value = try inner.password(forKey: key) {
+                        result[key] = value
+                    }
+                }
+                return result
+            }
+
+            func setPassword(_ password: String, forKey key: String) throws {
+                try inner.setPassword(password, forKey: key)
+            }
+
+            func removePassword(forKey key: String) throws {
+                try inner.removePassword(forKey: key)
+            }
+        }
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = SafarierWorkspace(root: root)
+        let spy = BatchSpyCredentials()
+        let entry = ProxySettings(name: "Entry", kind: .socks5, host: "192.0.2.1", port: 1080, username: "entry-user")
+        try workspace.proxies.insert(entry)
+        try spy.setPassword("entry-secret", forKey: entry.credentialKey)
+        let exit = ProxySettings(name: "Exit", kind: .httpConnect, host: "192.0.2.2", port: 8080, username: "exit-user", upstream: .proxy(entry.id))
+        try spy.setPassword("exit-secret", forKey: exit.credentialKey)
+
+        let chain = try XCTUnwrap(ProxyChainBuilder.resolve(exit, in: workspace, credentials: spy))
+        XCTAssertEqual(chain.entry["password"], .string("entry-secret"))
+        XCTAssertEqual(chain.exit["password"], .string("exit-secret"))
+        XCTAssertEqual(spy.batchReads, 1)
+        XCTAssertEqual(spy.singleReads, 0)
+        XCTAssertEqual(spy.lastBatchKeys, [entry.credentialKey, exit.credentialKey])
+    }
 }

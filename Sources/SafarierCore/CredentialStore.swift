@@ -4,9 +4,24 @@ import Security
 /// 凭据（代理密码等）存储抽象。绝不把密码写进元数据文件。
 public protocol CredentialStore: Sendable {
     func password(forKey key: String) throws -> String?
+    /// 批量读取多个键对应的密码；默认逐个读取，单条聚合钥匙串实现可一次读出减少系统授权交互。
+    func passwords(forKeys keys: [String]) throws -> [String: String]
     func setPassword(_ password: String, forKey key: String) throws
     /// key 不存在时不报错。
     func removePassword(forKey key: String) throws
+}
+
+public extension CredentialStore {
+    func passwords(forKeys keys: [String]) throws -> [String: String] {
+        var result: [String: String] = [:]
+        var seen = Set<String>()
+        for key in keys where seen.insert(key).inserted {
+            if let value = try password(forKey: key) {
+                result[key] = value
+            }
+        }
+        return result
+    }
 }
 
 /// 仅用于测试：内存字典，不接触系统 Keychain。
@@ -35,16 +50,16 @@ public final class InMemoryCredentialStore: CredentialStore, @unchecked Sendable
     }
 }
 
-/// 基于 macOS Keychain 的 generic password 实现。
-public struct KeychainCredentialStore: CredentialStore {
-    private let service: String
+/// 底层单条目 Keychain 读写原语，便于在不碰真机钥匙串的情况下完整测试聚合与迁移逻辑。
+protocol KeychainRawStorage: Sendable {
+    func read(service: String, account: String) throws -> Data?
+    func write(_ data: Data, service: String, account: String) throws
+    func delete(service: String, account: String) throws
+}
 
-    public init(service: String = "app.safarier.proxy") {
-        self.service = service
-    }
-
-    public func password(forKey key: String) throws -> String? {
-        var query = baseQuery(forKey: key)
+private struct SystemKeychainRawStorage: KeychainRawStorage {
+    func read(service: String, account: String) throws -> Data? {
+        var query = baseQuery(service: service, account: account)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
 
@@ -56,21 +71,26 @@ public struct KeychainCredentialStore: CredentialStore {
         guard status == errSecSuccess else {
             throw CredentialStoreError.keychain(status)
         }
-        guard let data = item as? Data, let password = String(data: data, encoding: .utf8) else {
+        guard let data = item as? Data else {
             throw CredentialStoreError.keychain(errSecDecode)
         }
-        return password
+        return data
     }
 
-    public func setPassword(_ password: String, forKey key: String) throws {
-        let query = baseQuery(forKey: key)
-        let data = Data(password.utf8)
-
+    func write(_ data: Data, service: String, account: String) throws {
+        let query = baseQuery(service: service, account: account)
         let updateStatus = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if updateStatus == errSecItemNotFound {
             var addQuery = query
             addQuery[kSecValueData as String] = data
             let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+            if addStatus == errSecDuplicateItem {
+                let retryStatus = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+                guard retryStatus == errSecSuccess else {
+                    throw CredentialStoreError.keychain(retryStatus)
+                }
+                return
+            }
             guard addStatus == errSecSuccess else {
                 throw CredentialStoreError.keychain(addStatus)
             }
@@ -81,19 +101,166 @@ public struct KeychainCredentialStore: CredentialStore {
         }
     }
 
-    public func removePassword(forKey key: String) throws {
-        let status = SecItemDelete(baseQuery(forKey: key) as CFDictionary)
+    func delete(service: String, account: String) throws {
+        let status = SecItemDelete(baseQuery(service: service, account: account) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw CredentialStoreError.keychain(status)
         }
     }
 
-    private func baseQuery(forKey key: String) -> [String: Any] {
+    private func baseQuery(service: String, account: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: key,
+            kSecAttrAccount as String: account,
         ]
+    }
+}
+
+/// 基于 macOS Keychain 的单条聚合 generic password 实现。
+///
+/// 所有独立代理密码合并保存在同一条 `vault` 记录中，避免 ad-hoc 签名版本更新后
+/// 系统按单个钥匙串条目逐个弹窗要求授权；通过跨进程 `AdvisoryFileLock` 串行化
+/// 读-迁-写-删流程，防止多进程并发迁移或更新导致覆盖丢密，并兼容旧版按 `proxy.<UUID>` 分散存储的条目。
+public struct KeychainCredentialStore: CredentialStore {
+    public static let defaultVaultAccount = "vault"
+
+    private let service: String
+    private let vaultAccount: String
+    private let storage: any KeychainRawStorage
+    private let fileLock: AdvisoryFileLock
+
+    public init(service: String = "app.safarier.proxy") {
+        self.init(
+            service: service,
+            vaultAccount: Self.defaultVaultAccount,
+            storage: SystemKeychainRawStorage(),
+            lockURL: Self.defaultLockURL(service: service, vaultAccount: Self.defaultVaultAccount)
+        )
+    }
+
+    init(
+        service: String = "app.safarier.proxy",
+        vaultAccount: String = KeychainCredentialStore.defaultVaultAccount,
+        storage: any KeychainRawStorage,
+        lockURL: URL? = nil
+    ) {
+        self.service = service
+        self.vaultAccount = vaultAccount
+        self.storage = storage
+        self.fileLock = AdvisoryFileLock(
+            lockURL: lockURL ?? Self.defaultLockURL(service: service, vaultAccount: vaultAccount)
+        )
+    }
+
+    private static func defaultLockURL(service: String, vaultAccount: String) -> URL {
+        let baseDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        let sanitize: (String) -> String = { raw in
+            let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+            return String(raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" })
+        }
+        return baseDirectory
+            .appendingPathComponent("Safarier/locks", isDirectory: true)
+            .appendingPathComponent("keychain-\(sanitize(service))-\(sanitize(vaultAccount)).lock")
+    }
+
+    public func password(forKey key: String) throws -> String? {
+        try passwords(forKeys: [key])[key]
+    }
+
+    public func passwords(forKeys keys: [String]) throws -> [String: String] {
+        var uniqueKeys: [String] = []
+        var seen = Set<String>()
+        for key in keys where seen.insert(key).inserted {
+            uniqueKeys.append(key)
+        }
+        guard !uniqueKeys.isEmpty else { return [:] }
+
+        return try fileLock.withLock(exclusive: true, createIfMissing: true) {
+            let vault = try readVault()
+            var result: [String: String] = [:]
+            var missing: [String] = []
+            for key in uniqueKeys {
+                if let value = vault?[key] {
+                    result[key] = value
+                } else {
+                    missing.append(key)
+                }
+            }
+            guard !missing.isEmpty else { return result }
+
+            var migrated: [String: String] = [:]
+            for key in missing where key != vaultAccount {
+                guard let legacyData = try storage.read(service: service, account: key) else {
+                    continue
+                }
+                guard let legacyPassword = String(data: legacyData, encoding: .utf8) else {
+                    throw CredentialStoreError.keychain(errSecDecode)
+                }
+                result[key] = legacyPassword
+                migrated[key] = legacyPassword
+            }
+
+            if !migrated.isEmpty {
+                var updated = vault ?? [:]
+                for (key, value) in migrated {
+                    updated[key] = value
+                }
+                // 仅在聚合条目写入成功后才删旧条目，防止迁移中途失败导致密码丢失。
+                if (try? writeVault(updated)) != nil {
+                    for key in migrated.keys {
+                        try? storage.delete(service: service, account: key)
+                    }
+                }
+            }
+            return result
+        }
+    }
+
+    public func setPassword(_ password: String, forKey key: String) throws {
+        try fileLock.withLock(exclusive: true, createIfMissing: true) {
+            var vault = try readVault() ?? [:]
+            vault[key] = password
+            try writeVault(vault)
+            if key != vaultAccount {
+                try? storage.delete(service: service, account: key)
+            }
+        }
+    }
+
+    public func removePassword(forKey key: String) throws {
+        try fileLock.withLock(exclusive: true, createIfMissing: true) {
+            if var vault = try readVault(), vault.removeValue(forKey: key) != nil {
+                try writeVault(vault)
+            }
+            if key != vaultAccount {
+                try storage.delete(service: service, account: key)
+            }
+        }
+    }
+
+    private func readVault() throws -> [String: String]? {
+        guard let data = try storage.read(service: service, account: vaultAccount) else {
+            return nil
+        }
+        guard let decoded = try? JSONDecoder().decode([String: String].self, from: data) else {
+            throw CredentialStoreError.keychain(errSecDecode)
+        }
+        return decoded
+    }
+
+    private func writeVault(_ map: [String: String]) throws {
+        if map.isEmpty {
+            try storage.delete(service: service, account: vaultAccount)
+            return
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(map) else {
+            throw CredentialStoreError.keychain(errSecDecode)
+        }
+        try storage.write(data, service: service, account: vaultAccount)
     }
 }
 

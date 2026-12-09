@@ -225,7 +225,13 @@ enum ManagerCLI {
             let exits = records.filter { $0.upstream?.proxyID == id }
             guard exits.isEmpty else { throw CLIError("这些代理仍将它用作前置：\(exits.map(\.name).joined(separator: "、"))") }
         }
-        try KeychainCredentialStore().removePassword(forKey: removed.credentialKey)
+        if removed.username?.isEmpty == false {
+            do {
+                try KeychainCredentialStore().removePassword(forKey: removed.credentialKey)
+            } catch {
+                FileHandle.standardError.write(Data("警告：代理配置已删除，但清理钥匙串密码失败：\(error)\n".utf8))
+            }
+        }
         print(L10n.text("已删除代理 %@", removed.name))
         return 0
     }

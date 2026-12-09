@@ -318,8 +318,7 @@ struct ProxyDetailView: View {
                     Label(proxy.name, systemImage: "network").font(.title2.weight(.semibold))
                     Spacer()
                     Button("编辑…") { model.sheet = .editProxy(proxy) }
-                    Button("删除…", role: .destructive) { model.confirmation = .deleteProxy(proxy) }
-                        .disabled(!model.profiles(using: proxy).isEmpty || !model.proxies(using: proxy).isEmpty)
+                    Button("删除…", role: .destructive) { model.requestDeleteProxy(proxy) }
                 }
                 LabeledContent("协议", value: DisplayText.proxyKind(proxy.kind))
                 LabeledContent("服务器", value: proxy.host)
@@ -381,5 +380,212 @@ struct ProxyDetailView: View {
         }
         .formStyle(.grouped)
         .navigationTitle(proxy.name)
+    }
+}
+
+/// 独立代理删除确认弹窗：以结构化可滚动列表清晰展示受影响环境与下游代理，避免系统窄弹窗文字挤成一团。
+struct ProxyDeletionSheet: View {
+    @ObservedObject var model: ManagerModel
+    let proxy: ProxySettings
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.managerAppearancePalette) private var palette
+    @State private var errorText: String?
+
+    private var directProfiles: [Profile] { model.directProfiles(using: proxy) }
+    private var downstreamProxies: [ProxySettings] { model.proxies(using: proxy) }
+    private var plan: ManagerModel.ProxyDeletionPlan { model.proxyDeletionPlan(for: proxy) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(palette.dangerBadgeFill)
+                        .frame(width: 38, height: 38)
+                    Image(systemName: plan.hasReferences ? "exclamationmark.triangle.fill" : "trash.fill")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(palette.dangerBadgeText)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L10n.text("删除代理「%@」？", proxy.name))
+                        .font(.headline)
+                        .lineLimit(2)
+                    Text(verbatim: "\(DisplayText.proxyKind(proxy.kind)) · \(proxy.host):\(proxy.port)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 0)
+            }
+
+            if plan.hasReferences {
+                VStack(alignment: .leading, spacing: 0) {
+                    if !directProfiles.isEmpty {
+                        profileImpactSection
+                    }
+                    if !directProfiles.isEmpty && !downstreamProxies.isEmpty {
+                        Divider()
+                    }
+                    if !downstreamProxies.isEmpty {
+                        downstreamImpactSection
+                    }
+                }
+                .background(
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(palette.cardBackground)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(palette.borderColor, lineWidth: 1)
+                )
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                if plan.hasRunningAffectedProfiles {
+                    Label("已运行的环境将在下次启动时生效。", systemImage: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Text("代理配置与钥匙串中的密码将被永久删除，此操作无法撤销。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let errorText {
+                Text(errorText)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider()
+
+            HStack(spacing: 10) {
+                Spacer()
+                Button("取消", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(plan.confirmButtonTitle, role: .destructive) { confirmDelete() }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+    }
+
+    private var profileImpactSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("这些环境将切回直连")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(L10n.text("%lld 个", directProfiles.count))
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.primary.opacity(0.07)))
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(directProfiles) { profile in
+                        HStack(spacing: 8) {
+                            ProfileAvatar(profile: profile, size: 20)
+                            Text(profile.name)
+                                .font(.callout)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 6)
+                            if profile.mode == .ephemeral {
+                                impactTag("临时", foreground: palette.ephemeralPillText, background: palette.ephemeralPillBackground)
+                            }
+                            if model.runState(profile.id) != .stopped {
+                                impactTag("运行中", foreground: palette.positiveBadgeText, background: palette.positiveBadgeBackground)
+                            }
+                            if profile.followProxyLanguages || profile.followProxyTimeZone {
+                                impactTag("跟随代理", foreground: palette.secondaryText, background: palette.cardSecondaryBackground)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+            .frame(height: min(max(CGFloat(directProfiles.count) * 30 - 6, 24), 160))
+
+            if plan.clearsFollowProxyRegion {
+                Text("跟随代理的语言/时区设置将一并关闭。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+    }
+
+    private var downstreamImpactSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("这些代理将移除前置连接")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(L10n.text("%lld 个", downstreamProxies.count))
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.primary.opacity(0.07)))
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(downstreamProxies) { exit in
+                        HStack(spacing: 8) {
+                            Image(systemName: "network")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 20, height: 20)
+                            Text(exit.name)
+                                .font(.callout)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 6)
+                            Text(verbatim: "\(exit.host):\(exit.port)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+            .frame(height: min(max(CGFloat(downstreamProxies.count) * 30 - 6, 24), 120))
+        }
+        .padding(12)
+    }
+
+    private func impactTag(_ title: LocalizedStringKey, foreground: Color, background: Color) -> some View {
+        Text(title)
+            .font(.caption2.weight(.medium))
+            .lineLimit(1)
+            .foregroundStyle(foreground)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(background))
+            .fixedSize()
+    }
+
+    private func confirmDelete() {
+        do {
+            try model.deleteProxy(proxy, detachReferences: plan.hasReferences)
+            dismiss()
+        } catch {
+            model.reload()
+            errorText = DisplayText.describe(error)
+        }
     }
 }
