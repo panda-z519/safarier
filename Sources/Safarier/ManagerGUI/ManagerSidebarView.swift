@@ -416,7 +416,13 @@ struct ProfileRow: View {
     private var proxySymbol: String {
         switch proxy {
         case .direct: return "arrow.up.right"
-        case .localDirect: return "laptopcomputer"
+        case .localDirect(let state):
+            switch state {
+            case .automatic:
+                return "laptopcomputer"
+            case .pinned(_, _, let kind, let isOnline):
+                return DisplayText.interfaceSymbol(for: kind, isOnline: isOnline)
+            }
         case .proxy, .custom: return "network"
         case .node: return "antenna.radiowaves.left.and.right"
         case .missing, .missingNode: return "exclamationmark.triangle"

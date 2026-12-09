@@ -10,7 +10,9 @@ enum RunState {
 
 /// profile 的出站：直连、独立代理，或订阅节点（启动时经 sing-box 转成本地 SOCKS5）。
 enum ProxyBinding {
-    case direct, localDirect, custom
+    case direct
+    case localDirect(LocalDirectDisplayState)
+    case custom
     case proxy(ProxySettings)
     case missing(UUID)
     case node(Subscription, SubscriptionNode)
@@ -75,6 +77,9 @@ final class ManagerModel: ObservableObject {
     @Published var collapsedGroupKeys: Set<String> = []
     @Published private(set) var proxies: [ProxySettings] = []
     @Published private(set) var subscriptions: [Subscription] = []
+    @Published var localNetworkSnapshot: NetworkStateSnapshot = NetworkStateSnapshot()
+    @Published var isRefreshingLocalNetworks = false
+    @Published var localNetworkExitIPs: [String: LocalNetworkExitIPState] = [:]
     /// 扩展库与发现状态（读写逻辑集中在 `ManagerModel+Extensions.swift`）。
     @Published var extensions: [SafarierExtensionRecord] = []
     @Published var extensionsWorkspaceTab: ExtensionsWorkspaceTab = .installed
@@ -131,6 +136,15 @@ final class ManagerModel: ObservableObject {
 
     private var didCheckForUpdate = false
     private var orphanCleanupTask: Task<Void, Never>?
+    let localNetworkSnapshotProvider: @Sendable () -> NetworkStateSnapshot
+    let localNetworkExitIPProber: @Sendable (NetworkServiceState, @escaping @Sendable () -> Bool) -> String?
+    var localNetworkRefreshTask: Task<Void, Never>?
+    var localNetworkRefreshGeneration: UInt64 = 0
+    var localNetworkExitIPTask: Task<Void, Never>?
+    var localNetworkExitIPGeneration: UInt64 = 0
+    var localNetworkExitIPFingerprints: [String: String] = [:]
+    var hasRequestedLocalNetworkExitIP = false
+    var pendingForceExitIPRefresh = false
     let extensionDiscoveryReport: @Sendable () -> LocalExtensionDiscoveryReport
     var discoveryTask: Task<Void, Never>?
     var discoveryGeneration: UInt64 = 0
@@ -156,11 +170,30 @@ final class ManagerModel: ObservableObject {
          nodeTester: ProxyConnectionTester.NodeTest? = nil,
          nodeBatchTester: ProxyConnectionTester.NodeBatchTest? = nil,
          extensionDiscovery: (@Sendable () -> [DiscoveredLocalExtension])? = nil,
-         extensionDiscoveryReport: (@Sendable () -> LocalExtensionDiscoveryReport)? = nil) {
+         extensionDiscoveryReport: (@Sendable () -> LocalExtensionDiscoveryReport)? = nil,
+         localNetworkSnapshotProvider: (@Sendable () -> NetworkStateSnapshot)? = nil,
+         localNetworkExitIPProber: (@Sendable (NetworkServiceState) -> String?)? = nil,
+         syncInitialLocalNetworkSnapshot: Bool = false) {
         self.workspace = workspace
         self.userscriptsHost = UserscriptsNativeHost(workspaceRoot: workspace.root)
         self.credentials = credentials
         self.proxyTester = proxyTester
+        self.localNetworkSnapshotProvider = localNetworkSnapshotProvider ?? {
+            LocalNetworkInterfaceResolver.captureCurrentSnapshot()
+        }
+        if let localNetworkExitIPProber {
+            self.localNetworkExitIPProber = { service, _ in localNetworkExitIPProber(service) }
+        } else if localNetworkSnapshotProvider != nil || NSClassFromString("XCTestCase") != nil {
+            // 单元测试或注入模拟网卡快照但未显式注入公网探测器时，默认禁用真实外网探测。
+            self.localNetworkExitIPProber = { _, _ in nil }
+        } else {
+            self.localNetworkExitIPProber = { service, isCancelled in
+                LocalNetworkExitIPProber.probe(for: service, isCancelled: isCancelled)?.exitIP
+            }
+        }
+        if syncInitialLocalNetworkSnapshot {
+            self.localNetworkSnapshot = self.localNetworkSnapshotProvider()
+        }
         self.extensionDiscoveryReport = Self.makeExtensionDiscoveryReport(
             extensionDiscovery: extensionDiscovery,
             extensionDiscoveryReport: extensionDiscoveryReport
@@ -175,11 +208,16 @@ final class ManagerModel: ObservableObject {
         }
         collapsedGroupKeys = Set(UserDefaults.standard.stringArray(forKey: Self.collapsedGroupsDefaultsKey(for: workspace)) ?? [])
         reload()
+        if !syncInitialLocalNetworkSnapshot {
+            refreshLocalNetworks()
+        }
         selection = profiles.first.map { .profile($0.id) } ?? proxies.first.map { .proxy($0.id) } ?? subscriptions.first.map { .subscription($0.id) }
     }
 
     deinit {
         orphanCleanupTask?.cancel()
+        localNetworkRefreshTask?.cancel()
+        localNetworkExitIPTask?.cancel()
         discoveryTask?.cancel()
         userscriptsStatusTask?.cancel()
         userscriptsListTask?.cancel()
@@ -258,7 +296,10 @@ final class ManagerModel: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.reload() }
+            MainActor.assumeIsolated {
+                self?.reload()
+                self?.refreshLocalNetworks()
+            }
         }
         startObservingProfilesSync()
     }
@@ -620,8 +661,8 @@ final class ManagerModel: ObservableObject {
 
     func proxyBinding(for profile: Profile) -> ProxyBinding {
         switch profile.outbound {
-        case .direct(let bypass):
-            return bypass ? .localDirect : .direct
+        case .direct(let bypass, let pinned):
+            return bypass ? localDirectProxyBinding(for: pinned) : .direct
         case .customSingbox:
             return .custom
         case .subscriptionNode(let subscriptionID, let name):
@@ -640,16 +681,40 @@ final class ManagerModel: ObservableObject {
     func launch(_ profile: Profile) {
         guard requireSavedProfile(profile), runState(profile.id) == .stopped else { return }
         starting.insert(profile.id)
-        if let cleanup = orphanCleanupTask {
-            // 清理持锁期间仍允许点击启动；异步等锁释放，避免 Runner 因竞争锁而启动失败。
-            Task { [weak self] in
-                await cleanup.value
+        let cleanup = orphanCleanupTask
+        let needsLocalRecheck: Bool = {
+            if case .direct(true, _) = profile.outbound { return true }
+            return false
+        }()
+        if cleanup != nil || needsLocalRecheck {
+            // 清理等待或本机物理网卡实时复检均放到后台，不阻塞主线程；回到主线程后再次核验草稿与状态。
+            Task { @MainActor [weak self] in
+                if let cleanup { await cleanup.value }
                 guard let self else { return }
                 guard let current = self.profile(profile.id) else {
                     self.starting.remove(profile.id)
                     return
                 }
-                self.launchRunner(current)
+                if case .direct(true, _) = current.outbound {
+                    let freshSnapshot = await self.refreshLocalNetworksAsync()
+                    // 异步采快照期间用户可能修改或删除了环境，回到主线程后须重取最新记录再核验。
+                    guard let latest = self.profile(profile.id) else {
+                        self.starting.remove(profile.id)
+                        return
+                    }
+                    if case .direct(true, let pinned) = latest.outbound {
+                        do {
+                            _ = try LocalNetworkInterfaceResolver.resolve(from: freshSnapshot, pinned: pinned)
+                        } catch {
+                            self.starting.remove(latest.id)
+                            self.report(L10n.text("无法启动「%@」", latest.name), error)
+                            return
+                        }
+                    }
+                    self.launchRunner(latest)
+                } else {
+                    self.launchRunner(current)
+                }
             }
         } else {
             launchRunner(profile)
