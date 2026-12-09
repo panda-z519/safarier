@@ -583,6 +583,8 @@ struct SidebarProfilesSection: View {
                 .disabled(state != .stopped)
         }
         Button("复制环境") { model.duplicate(profile) }
+        Button("导入 Cookie…") { model.sheet = .importCookies(profile) }
+            .disabled(profile.mode == .ephemeral || state != .stopped || model.purging.contains(profile.id) || model.importingCookies.contains(profile.id))
         Divider()
         Button("上移") { model.stepMoveProfile(profile.id, direction: -1) }
             .disabled(siblingIndex == nil || siblingIndex == 0)

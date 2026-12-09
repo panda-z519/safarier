@@ -71,20 +71,13 @@ struct ExtensionsWorkspaceView: View {
     private func topBar(upgradableCount: Int) -> some View {
         HStack(spacing: 10) {
             if !model.profiles.isEmpty {
-                Button { model.toggleExtensionsWorkspace() } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("返回环境")
-                            .font(.system(size: 12, weight: .medium))
-                    }
-                    .foregroundStyle(palette.secondaryText)
-                    .padding(.horizontal, 10)
-                    .frame(height: 28)
-                    .background(RoundedRectangle(cornerRadius: 7).fill(palette.cardBackground))
-                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(palette.borderColor, lineWidth: 1))
+                WorkspaceTopBarButton(
+                    style: .back,
+                    title: L10n.text("返回环境"),
+                    systemImage: "chevron.left"
+                ) {
+                    model.toggleExtensionsWorkspace()
                 }
-                .buttonStyle(.plain)
                 .help("返回环境列表")
             }
 
@@ -101,13 +94,15 @@ struct ExtensionsWorkspaceView: View {
                     .tag(ExtensionsWorkspaceTab.discover)
             }
             .pickerStyle(.segmented)
+            .controlSize(.regular)
             .labelsHidden()
             .frame(maxWidth: 380)
 
             Spacer(minLength: 8)
 
             if model.extensionsWorkspaceTab == .installed {
-                topBarPrimaryButton(
+                WorkspaceTopBarButton(
+                    style: .primary,
                     title: model.isImportingExtension ? L10n.text("正在导入…") : L10n.text("导入 Safari 扩展…"),
                     systemImage: "plus",
                     showsProgress: model.isImportingExtension,
@@ -118,7 +113,8 @@ struct ExtensionsWorkspaceView: View {
                     }
                 }
             } else {
-                topBarPrimaryButton(
+                WorkspaceTopBarButton(
+                    style: .primary,
                     title: L10n.text("重新扫描"),
                     systemImage: "arrow.clockwise",
                     showsProgress: false,
@@ -128,15 +124,7 @@ struct ExtensionsWorkspaceView: View {
                 }
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background {
-            if palette.usesSystemChrome {
-                Rectangle().fill(.bar)
-            } else {
-                palette.cardBackground
-            }
-        }
+        .workspaceTopBarChrome()
     }
 
     /// 顶部非阻塞式成功提示条：导入或升级后给出清晰反馈，并提供「设为全局启用」快捷入口。
@@ -190,38 +178,6 @@ struct ExtensionsWorkspaceView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 9)
         .background(palette.positiveBadgeBackground)
-    }
-
-    /// 与左侧「返回环境」按钮严格同高（28pt）、同圆角（7pt）、同字号（12pt）的顶栏主操作按钮，避免视觉大小不一。
-    private func topBarPrimaryButton(
-        title: String,
-        systemImage: String,
-        showsProgress: Bool,
-        disabled: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                if showsProgress {
-                    ProgressView()
-                        .controlSize(.mini)
-                } else {
-                    Image(systemName: systemImage)
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                Text(title)
-                    .font(.system(size: 12, weight: .medium))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(palette.accentForeground)
-            .padding(.horizontal, 11)
-            .frame(height: 28)
-            .background(RoundedRectangle(cornerRadius: 7).fill(palette.accentColor))
-            .opacity(disabled ? 0.55 : 1)
-            .contentShape(RoundedRectangle(cornerRadius: 7))
-        }
-        .buttonStyle(.plain)
-        .disabled(disabled)
     }
 
     // MARK: - 主内容区

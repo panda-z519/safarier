@@ -72,13 +72,15 @@ public enum SingboxConfigError: Error, Equatable {
 }
 
 /// 最小的 sing-box 配置：一个本地 SOCKS5 入站，一个节点出站；路由全部走节点（`direct` 只是保留的出站，没有规则用它，
-/// 节点断了不会退回直连）。字段按 sing-box 1.12+ 的格式（1.14.4 实测 `sing-box check` 通过），
+/// 节点断了不会退回直连）。字段按 sing-box 1.12+ 的格式（1.14.6 实测 `sing-box check` 通过），
 /// 不再用 1.13 起移除的入站 `sniff` 和不存在的 `udp` 字段。
 public struct SingboxConfigBuilder: Sendable {
     public static let defaultInboundAddress = "127.0.0.1"
     public static let proxyTag = "proxy"
     public static let directTag = "direct"
+    public static let directLoopbackTag = "direct-loopback"
     public static let localDirectDNSTag = "local-direct-dns"
+    public static let loopbackHostsDNSTag = "loopback-hosts"
 
     public static func makeConfiguration(
         inboundPort: Int,
@@ -125,7 +127,7 @@ public struct SingboxConfigBuilder: Sendable {
         )
     }
 
-    /// 构造本机物理网卡直连配置：本地 SOCKS5 入站 + 绑定物理网卡的 direct 出站 + 绑定同接口的生效主 UDP DNS。
+    /// 构造本机物理网卡直连配置：本地 SOCKS5 入站 + 绑定物理网卡的 direct 出站 + 不绑网卡的 direct-loopback 回环分流 + 绑定同接口的生效主 UDP DNS。
     public static func makeLocalDirectConfiguration(
         inboundPort: Int,
         interfaceName: String,
@@ -136,6 +138,9 @@ public struct SingboxConfigBuilder: Sendable {
         guard (1...65535).contains(inboundPort) else { throw SingboxConfigError.invalidInboundPort(inboundPort) }
         let trimmedInterface = interfaceName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedInterface.isEmpty else { throw LocalNetworkDirectError.invalidInterfaceName(interfaceName) }
+        guard !LocalNetworkInterfaceResolver.isVirtualInterface(trimmedInterface) else {
+            throw LocalNetworkDirectError.virtualInterfaceNotAllowed(trimmedInterface)
+        }
 
         guard let primaryDNS = LocalNetworkInterfaceResolver.sanitizedDirectDNSServers(dnsServers).first else {
             throw LocalNetworkDirectError.noUsableDNSServer
@@ -154,19 +159,45 @@ public struct SingboxConfigBuilder: Sendable {
             "server_port": .number(53),
             "bind_interface": .string(trimmedInterface),
         ]
-        let outbound: [String: SingboxJSONValue] = [
+        let loopbackHostsDNS: [String: SingboxJSONValue] = [
+            "tag": .string(loopbackHostsDNSTag),
+            "type": .string("hosts"),
+            "path": .array([]),
+            "predefined": .object([
+                "localhost": .array([.string("127.0.0.1"), .string("::1")]),
+            ]),
+        ]
+        let directOutbound: [String: SingboxJSONValue] = [
             "type": .string("direct"),
             "tag": .string(directTag),
             "bind_interface": .string(trimmedInterface),
             "domain_resolver": .string(localDirectDNSTag),
         ]
+        let loopbackOutbound: [String: SingboxJSONValue] = [
+            "type": .string("direct"),
+            "tag": .string(directLoopbackTag),
+            "domain_resolver": .string(loopbackHostsDNSTag),
+        ]
+        let routeRules: [SingboxJSONValue] = [
+            .object([
+                "ip_cidr": .array([.string("127.0.0.0/8"), .string("::1/128")]),
+                "outbound": .string(directLoopbackTag),
+            ]),
+            .object([
+                "domain": .array([.string("localhost")]),
+                "outbound": .string(directLoopbackTag),
+            ]),
+        ]
         return SingboxConfiguration(
             log: ["level": .string(logLevel)],
             inbounds: [inbound],
-            outbounds: [outbound],
-            route: ["final": .string(directTag)],
+            outbounds: [directOutbound, loopbackOutbound],
+            route: [
+                "rules": .array(routeRules),
+                "final": .string(directTag),
+            ],
             dns: [
-                "servers": .array([.object(dnsServer)]),
+                "servers": .array([.object(dnsServer), .object(loopbackHostsDNS)]),
                 "final": .string(localDirectDNSTag),
             ]
         )
@@ -271,7 +302,7 @@ public struct SingboxConfigBuilder: Sendable {
     }
 
     /// 订阅里的传输方式（Xray 的 `type` / `net`）→ sing-box 的 transport。`tcp` / `raw` 就是不加传输层，
-    /// sing-box 没有这个类型（写了会报 unknown transport type）；各类型的字段名按 sing-box 1.14.4 `check` 实测。
+    /// sing-box 没有这个类型（写了会报 unknown transport type）；各类型的字段名按 sing-box 1.14.6 `check` 实测。
     static func makeTransport(_ node: SubscriptionNode) -> [String: SingboxJSONValue]? {
         guard let raw = node.transport?.lowercased(), !["", "tcp", "raw", "none"].contains(raw) else { return nil }
         let host = node.transportHost.flatMap { $0.isEmpty ? nil : $0 }

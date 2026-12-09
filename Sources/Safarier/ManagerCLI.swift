@@ -6,11 +6,16 @@ import SafarierWebKit
 /// 命令行 Manager。图形管理器（ManagerGUI）和这里共用 SafarierCore 的仓库和 `SafarierWorkspace.launch`。
 @MainActor
 enum ManagerCLI {
+    /// 可注入的本机网络快照采集函数，默认读取真实 macOS 系统状态，便于离线测试确定性验证。
+    static var localNetworkSnapshotProvider: () -> NetworkStateSnapshot = {
+        LocalNetworkInterfaceResolver.captureCurrentSnapshot()
+    }
+
     static let usage = L10n.text("""
     用法：
       safarier profile list
-      safarier profile create --name NAME [--mode persistent|ephemeral] [--lang proxy|timezone|en-US,en] [--tz proxy|system|America/Los_Angeles] [--url https://example.com] [--proxy PROXY_ID | --sub SUBSCRIPTION_ID --node NODE_NAME | --bypass-system-proxy] [--device MODEL] [--notes TEXT] [--spi default|none|all|afp,tz,webrtc,safari,webgpu,fontlist]
-      safarier profile update PROFILE_ID [--name NAME] [--lang proxy|timezone|en-US,en] [--tz proxy|system|ZONE] [--url URL|none] [--proxy PROXY_ID|none | --sub SUBSCRIPTION_ID --node NODE_NAME | --node none | --bypass-system-proxy | --no-bypass-system-proxy] [--device MODEL|none] [--notes TEXT] [--spi default|none|all|afp,tz,webrtc,safari,webgpu,fontlist]
+      safarier profile create --name NAME [--mode persistent|ephemeral] [--lang proxy|timezone|en-US,en] [--tz proxy|system|America/Los_Angeles] [--url https://example.com] [--proxy PROXY_ID | --sub SUBSCRIPTION_ID --node NODE_NAME | --bypass-system-proxy [--local-interface auto|IFACE_OR_ID]] [--device MODEL] [--notes TEXT] [--spi default|none|all|afp,tz,webrtc,safari,webgpu,fontlist]
+      safarier profile update PROFILE_ID [--name NAME] [--lang proxy|timezone|en-US,en] [--tz proxy|system|ZONE] [--url URL|none] [--proxy PROXY_ID|none | --sub SUBSCRIPTION_ID --node NODE_NAME | --node none | --bypass-system-proxy | --no-bypass-system-proxy] [--local-interface auto|none|IFACE_OR_ID] [--device MODEL|none] [--notes TEXT] [--spi default|none|all|afp,tz,webrtc,safari,webgpu,fontlist]
       safarier profile clone PROFILE_ID [--name NAME]
       safarier profile delete PROFILE_ID [--purge-data]
       safarier proxy list
@@ -52,6 +57,7 @@ enum ManagerCLI {
            其它值是语言标签（逗号分隔）或时区标识。未自定义语言时优先匹配生效时区，无地区时区时跟随系统。
     --url/--bypass-system-proxy：profile create/update 的 --url 可重复，按顺序替换启动页签列表（--url none 清空，省略保留）；launch --url 只覆盖本次启动。
            --bypass-system-proxy 可在直连模式下强制绕过系统代理与 TUN，与 --proxy/--sub/--node 互斥；--no-bypass-system-proxy 关闭。
+           --local-interface 配合 --bypass-system-proxy 锁定出网物理网卡（支持服务 ID、BSD 接口名如 en0 或展示名如 Wi-Fi；传 auto 或 none 切回自动主网）。
     --device：模拟机型（见 device list），决定浏览窗口的默认视口尺寸、比例和屏幕色域 / HDR。
     --spi：系统 WebKit 原生隐私能力。afp=高级隐私保护（反指纹），tz=引擎层时区同步，webrtc=关闭 WebRTC，
            safari=打开 Safari 专有接口（ApplePaySession、PushManager、navigator.mediaDevices），并像 Safari 一样关闭用户安装字体，
