@@ -26,7 +26,11 @@ enum ExtensionArchiveExtractor {
 
     /// 识别扩展来源类型并准备可直接读取 `manifest.json` 的资源目录。
     /// 调用方必须在使用完 `resourceRoot` 后清理 `cleanupDirectory`（当非 `nil` 时）。
-    static func prepareResource(from source: URL) throws -> PreparedResource {
+    /// - Parameter allowCrossBrowserArchives: 默认 `false`（正式版仅接受 `.zip` / `.app` / `.appex` / 目录）；仅测试版外接市场显式传 `true` 时额外受理 `.crx` / `.xpi` 归档。
+    static func prepareResource(
+        from source: URL,
+        allowCrossBrowserArchives: Bool = false
+    ) throws -> PreparedResource {
         let standardized = source.standardizedFileURL
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: standardized.path, isDirectory: &isDirectory) else {
@@ -61,7 +65,8 @@ enum ExtensionArchiveExtractor {
         }
 
         let ext = standardized.pathExtension.lowercased()
-        guard ext == "zip" else {
+        let allowedArchive = ext == "zip" || (allowCrossBrowserArchives && (ext == "crx" || ext == "xpi"))
+        guard allowedArchive else {
             throw WorkspaceError.invalidExtensionManifest
         }
 
@@ -288,12 +293,27 @@ enum ExtensionArchiveExtractor {
             throw WorkspaceError.invalidExtensionManifest
         }
 
-        try ExtensionArchiveZIPValidator.validateZIPArchiveSafety(stagedData, archiveURL: stagedSourceURL)
+        let zipData: Data
+        let zipArchiveURL: URL
+        if fileExtension == "crx" {
+            zipData = try ExtensionArchiveZIPValidator.extractZIPPayload(fromCRXData: stagedData)
+            guard UInt64(zipData.count) <= maxArchiveFileBytes else {
+                throw WorkspaceError.invalidExtensionManifest
+            }
+            zipArchiveURL = stagingRoot.appendingPathComponent("payload.zip", isDirectory: false)
+            try FileSystemSecurity.writePrivateAtomically(zipData, to: zipArchiveURL, fileManager: fm)
+            try? fm.removeItem(at: stagedSourceURL)
+        } else {
+            zipData = stagedData
+            zipArchiveURL = stagedSourceURL
+        }
+
+        try ExtensionArchiveZIPValidator.validateZIPArchiveSafety(zipData, archiveURL: zipArchiveURL)
 
         let extractRoot = stagingRoot.appendingPathComponent("extracted", isDirectory: true)
         try FileSystemSecurity.ensurePrivateDirectory(extractRoot, fileManager: fm)
-        try runUnzip(archiveURL: stagedSourceURL, destinationURL: extractRoot)
-        try? fm.removeItem(at: stagedSourceURL)
+        try runUnzip(archiveURL: zipArchiveURL, destinationURL: extractRoot)
+        try? fm.removeItem(at: zipArchiveURL)
 
         try validateExtractedTree(at: extractRoot)
         let resourceRoot = try locateExtractedResourceRoot(in: extractRoot)

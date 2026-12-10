@@ -74,6 +74,14 @@ struct InstalledExtensionDetailDrawer: View {
                             .font(.caption)
                             .monospaced()
                             .foregroundStyle(palette.secondaryText)
+                        if let sourceKind = record.sourceKind, sourceKind.hasPrefix("beta-market:") {
+                            Text("外接兼容")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(palette.accentColor)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(palette.accentColor.opacity(0.14)))
+                        }
                     }
 
                     if let description = effectiveDescription {

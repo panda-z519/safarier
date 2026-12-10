@@ -132,6 +132,58 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
     }
     public func loadAllScripts() throws -> [ParsedUserscriptFile] { try store.loadAllScripts() }
 
+    /// 校验并原子安装（或按同一身份原地升级）一条 `.user.js` 油猴脚本至当前工作区脚本目录，
+    /// 写入成功后自动清理其全局禁用旧记录并广播跨进程配置刷新。
+    @discardableResult
+    public func installUserscript(content: String, maxBytes: Int = 5 * 1024 * 1024) throws -> ParsedUserscriptFile {
+        let utf8Data = Data(content.utf8)
+        guard !utf8Data.isEmpty, utf8Data.count <= maxBytes else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: L10n.text("脚本内容为空或超出 5 MB 安全上限")])
+        }
+        let summary = UserscriptParser.parseMetadataSummary(from: content, isCSS: false)
+        guard content.contains("==UserScript=="),
+              content.contains("==/UserScript=="),
+              !summary.metadata.isEmpty,
+              let preview = UserscriptParser.parse(
+                content: content,
+                filename: "candidate.user.js",
+                fileURL: URL(fileURLWithPath: "/candidate.user.js"),
+                lastModified: Date()
+              ), preview.type == "js" else {
+            throw CocoaError(.fileReadCorruptFile, userInfo: [NSLocalizedDescriptionKey: L10n.text("不是有效的油猴脚本（缺少 // ==UserScript== 元数据头）")])
+        }
+
+        let installed: ParsedUserscriptFile = try store.withLock {
+            let dir = try store.currentScriptsDirectoryUnlocked()
+            let existing = try store.findScriptUnlocked(identity: preview.identityKey)
+            let targetFilename: String
+            if let existing {
+                targetFilename = existing.filename
+            } else {
+                targetFilename = try store.allocateFilenameUnlocked(
+                    name: preview.name,
+                    namespace: preview.namespace,
+                    type: "js",
+                    in: dir
+                )
+            }
+            let targetURL = try store.validatedChildURL(filename: targetFilename, in: dir)
+            try store.writeScriptAtomicallyUnlocked(content, to: targetURL, in: dir)
+            store.clearGlobalDisabledFilenameUnlocked(targetFilename)
+            guard let parsed = UserscriptParser.parse(
+                content: content,
+                filename: targetFilename,
+                fileURL: targetURL,
+                lastModified: Date()
+            ) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            return parsed
+        }
+        Self.postConfigChanged(for: store.workspaceRoot)
+        return installed
+    }
+
     // MARK: - 按环境精准启停脚本公开 API
 
     public func profileConfig(for profileID: UUID) -> UserscriptsProfileScriptConfig {

@@ -64,6 +64,12 @@ struct ExtensionsWorkspaceView: View {
             model.refreshUserscriptsDirectoryStatus()
         }
         .extensionRemovalConfirmation($pendingRemoval, model: model)
+        .sheet(isPresented: $model.showingBetaOptInAlert) {
+            BetaMarketplaceOptInSheet(model: model)
+        }
+        .sheet(isPresented: $model.showingBetaModuleSheet) {
+            BetaMarketplaceModuleSheet(model: model)
+        }
     }
 
     // MARK: - 顶栏（与 NetworkResourcesView.topBar 1:1 对称）
@@ -92,15 +98,22 @@ struct ExtensionsWorkspaceView: View {
                      ? L10n.text("发现本机 Safari 扩展（%lld）", model.discoveredExtensions.count)
                      : L10n.text("发现本机 Safari 扩展"))
                     .tag(ExtensionsWorkspaceTab.discover)
+                if model.betaMarketplaceSettings.isEnabled {
+                    Text("外接市场 · Beta")
+                        .tag(ExtensionsWorkspaceTab.betaMarketplace)
+                }
             }
             .pickerStyle(.segmented)
             .controlSize(.regular)
             .labelsHidden()
-            .frame(maxWidth: 380)
+            .frame(maxWidth: 460)
 
             Spacer(minLength: 8)
 
-            if model.extensionsWorkspaceTab == .installed {
+            betaModuleControlButton
+
+            switch model.extensionsWorkspaceTab {
+            case .installed:
                 WorkspaceTopBarButton(
                     style: .primary,
                     title: model.isImportingExtension ? L10n.text("正在导入…") : L10n.text("导入 Safari 扩展…"),
@@ -112,7 +125,7 @@ struct ExtensionsWorkspaceView: View {
                         Task { await model.importExtension(from: url) }
                     }
                 }
-            } else {
+            case .discover:
                 WorkspaceTopBarButton(
                     style: .primary,
                     title: L10n.text("重新扫描"),
@@ -122,9 +135,37 @@ struct ExtensionsWorkspaceView: View {
                 ) {
                     model.discoverLocalExtensions(force: true)
                 }
+            case .betaMarketplace:
+                EmptyView()
             }
         }
         .workspaceTopBarChrome()
+    }
+
+    private var betaModuleControlButton: some View {
+        Button {
+            if model.betaMarketplaceSettings.isEnabled {
+                model.showingBetaModuleSheet = true
+            } else {
+                model.requestEnableBetaMarketplace()
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(model.betaMarketplaceSettings.isEnabled ? palette.startingDotColor : palette.tertiaryText)
+                    .frame(width: 7, height: 7)
+                Text(model.betaMarketplaceSettings.isEnabled ? L10n.text("外接市场 · Beta") : L10n.text("启用外接市场 (Beta)"))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(palette.secondaryText)
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(RoundedRectangle(cornerRadius: 7).fill(palette.cardBackground))
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(palette.borderColor, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .help("管理或插拔测试版跨浏览器扩展市场")
     }
 
     /// 顶部非阻塞式成功提示条：导入或升级后给出清晰反馈，并提供「设为全局启用」快捷入口。
@@ -189,6 +230,8 @@ struct ExtensionsWorkspaceView: View {
             installedContent(upgradableByRecordID: upgradableByRecordID)
         case .discover:
             ExtensionDiscoveryView(model: model, pendingRemoval: $pendingRemoval)
+        case .betaMarketplace:
+            BetaExtensionMarketplaceView(model: model)
         }
     }
 

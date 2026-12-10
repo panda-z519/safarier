@@ -241,7 +241,8 @@ final class BrowserExtensionsSheetController: NSObject, NSSearchFieldDelegate {
             isBusy: busyRecordIDs.contains(record.id),
             warningBadgeTitle: presentation.warningBadgeTitle,
             diagnosticMessages: presentation.diagnosticMessages,
-            isDiagnosticsExpanded: expandedDiagnosticsIDs.contains(record.id)
+            isDiagnosticsExpanded: expandedDiagnosticsIDs.contains(record.id),
+            hasRuntimeIssue: presentation.hasRuntimeIssue
         )
         row.onToggle = { [weak self] newValue in
             Task { @MainActor [weak self] in await self?.toggleExtension(id: record.id, enabled: newValue) }
@@ -425,6 +426,7 @@ final class BrowserExtensionsSheetController: NSObject, NSSearchFieldDelegate {
         let canOpenOptions: Bool
         let warningBadgeTitle: String?
         let diagnosticMessages: [String]
+        let hasRuntimeIssue: Bool
     }
 
     private static func iconCacheKey(for record: SafarierExtensionRecord) -> String {
@@ -479,17 +481,19 @@ final class BrowserExtensionsSheetController: NSObject, NSSearchFieldDelegate {
         }
         for error in runtimeErrors { appendUnique(error) }
         if let compatibility = record.compatibility {
-            if !compatibility.unsupportedFeatures.isEmpty {
+            if !compatibility.warnings.isEmpty {
+                for warning in compatibility.warnings { appendUnique(warning) }
+            } else if !compatibility.unsupportedFeatures.isEmpty {
                 appendUnique(L10n.text("不支持的接口：%@", compatibility.unsupportedFeatures.joined(separator: ", ")))
             }
-            for warning in compatibility.warnings { appendUnique(warning) }
         }
 
+        let hasRuntimeIssue = isRuntimeFailed || !runtimeErrors.isEmpty
         let warningBadgeTitle: String?
         if !diagnostics.isEmpty {
             if record.compatibility?.level == .unsupported {
                 warningBadgeTitle = L10n.text("不兼容（%lld）", diagnostics.count)
-            } else if !runtimeErrors.isEmpty || isRuntimeFailed {
+            } else if hasRuntimeIssue {
                 warningBadgeTitle = L10n.text("告警（%lld）", diagnostics.count)
             } else {
                 warningBadgeTitle = L10n.text("部分受限（%lld）", diagnostics.count)
@@ -500,13 +504,13 @@ final class BrowserExtensionsSheetController: NSObject, NSSearchFieldDelegate {
 
         switch scopeState {
         case .disabled:
-            return RowPresentation(icon: icon, color: .tertiaryLabelColor, textColor: .secondaryLabelColor, text: L10n.text("未启用"), toolTip: nil, canOpenOptions: false, warningBadgeTitle: warningBadgeTitle, diagnosticMessages: diagnostics)
+            return RowPresentation(icon: icon, color: .tertiaryLabelColor, textColor: .secondaryLabelColor, text: L10n.text("未启用"), toolTip: nil, canOpenOptions: false, warningBadgeTitle: warningBadgeTitle, diagnosticMessages: diagnostics, hasRuntimeIssue: hasRuntimeIssue)
         case .globalDisabledForProfile:
-            return RowPresentation(icon: icon, color: .systemOrange, textColor: .systemOrange, text: L10n.text("已在本环境单独禁用全局"), toolTip: nil, canOpenOptions: false, warningBadgeTitle: warningBadgeTitle, diagnosticMessages: diagnostics)
+            return RowPresentation(icon: icon, color: .systemOrange, textColor: .systemOrange, text: L10n.text("已在本环境单独禁用全局"), toolTip: nil, canOpenOptions: false, warningBadgeTitle: warningBadgeTitle, diagnosticMessages: diagnostics, hasRuntimeIssue: hasRuntimeIssue)
         case .profileEnabled, .globalInherited:
             let runtimePresentation = resolveRuntimePresentation(for: record, canOpenOptions: canOpenOptions)
             let text = scopeState == .globalInherited ? L10n.text("全局默认 · %@", runtimePresentation.text) : runtimePresentation.text
-            return RowPresentation(icon: icon, color: runtimePresentation.color, textColor: runtimePresentation.textColor, text: text, toolTip: runtimePresentation.toolTip, canOpenOptions: runtimePresentation.canOpenOptions, warningBadgeTitle: warningBadgeTitle, diagnosticMessages: diagnostics)
+            return RowPresentation(icon: icon, color: runtimePresentation.color, textColor: runtimePresentation.textColor, text: text, toolTip: runtimePresentation.toolTip, canOpenOptions: runtimePresentation.canOpenOptions, warningBadgeTitle: warningBadgeTitle, diagnosticMessages: diagnostics, hasRuntimeIssue: hasRuntimeIssue)
         }
     }
 

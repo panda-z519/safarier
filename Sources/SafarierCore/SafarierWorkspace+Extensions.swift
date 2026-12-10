@@ -329,10 +329,15 @@ public extension SafarierWorkspace {
     func importOrUpgradeExtension(
         from sourceURL: URL,
         logicalID: String? = nil,
-        allowSameVersionReinstall: Bool = false
+        allowSameVersionReinstall: Bool = false,
+        sourceKindOverride: String? = nil,
+        allowCrossBrowserArchives: Bool = false
     ) throws -> ExtensionImportResult {
         // 先在锁外完成归档解压、安全校验与 manifest 解析，避免非法来源污染工作区目录。
-        let prepared = try ExtensionArchiveExtractor.prepareResource(from: sourceURL)
+        let prepared = try ExtensionArchiveExtractor.prepareResource(
+            from: sourceURL,
+            allowCrossBrowserArchives: allowCrossBrowserArchives
+        )
         defer {
             if let cleanupDirectory = prepared.cleanupDirectory {
                 try? FileManager.default.removeItem(at: cleanupDirectory)
@@ -341,7 +346,7 @@ public extension SafarierWorkspace {
 
         let manifest = try WebExtensionManifest.load(from: prepared.resourceRoot)
         let candidateLogicalID = Self.normalizedLogicalID(logicalID)
-        let detectedSourceKind = Self.inferSourceKind(from: sourceURL)
+        let detectedSourceKind = sourceKindOverride ?? Self.inferSourceKind(from: sourceURL)
         let now = Date()
 
         let result: ExtensionImportResult = try withExtensionsLock(exclusive: true) {

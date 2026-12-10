@@ -104,6 +104,28 @@ final class ManagerModel: ObservableObject {
     @Published var isBatchUpgradingExtensions = false
     @Published var importingExtensionIDs: Set<String> = []
     @Published var extensionBanner: ExtensionActionBanner?
+    @Published var betaMarketplaceSettings: BetaMarketplaceSettings = BetaMarketplaceSettings()
+    @Published var betaMarketplaceItems: [BetaMarketExtensionItem] = []
+    @Published var betaOnlineExtensionItems: [BetaMarketExtensionItem] = []
+    @Published var isSearchingBetaOnlineExtensions = false
+    @Published var betaOnlineSearchQuery = ""
+    @Published var betaOnlineSearchError: String?
+    @Published var betaUserscriptItems: [BetaUserscriptMarketItem] = []
+    @Published var isLoadingBetaUserscripts = false
+    @Published var hasLoadedLiveBetaUserscripts = false
+    @Published var betaUserscriptLoadedQuery = ""
+    @Published var betaUserscriptError: String?
+    @Published var installingBetaUserscriptIDs: Set<String> = []
+    @Published var betaInstalledUserscriptFilenamesByItemID: [String: String] = [:]
+    @Published var betaLocalDiscoveredItems: [BetaMarketExtensionItem] = []
+    @Published var betaLocalInaccessibleDirectories: [String] = []
+    @Published var isScanningBetaLocalExtensions = false
+    @Published var loadingBetaMarketItemIDs: Set<String> = []
+    @Published var isLoadingCheckedBetaPackage = false
+    @Published var betaPackageCheckState: BetaPackageCheckState?
+    @Published var pendingBetaPartialConfirmationItem: BetaMarketExtensionItem?
+    @Published var showingBetaOptInAlert = false
+    @Published var showingBetaModuleSheet = false
     @Published private(set) var running: Set<UUID> = []
     @Published private(set) var starting: Set<UUID> = []
     /// 正在拉取的订阅。
@@ -178,6 +200,20 @@ final class ManagerModel: ObservableObject {
     var pendingUserscriptsMutationCount = 0
     var hasLoadedUserscriptsState = false
     var extensionBannerDismissTask: Task<Void, Never>?
+    let betaMarketplaceSettingsStore: BetaMarketplaceSettingsStore
+    var betaLocalScanTask: Task<Void, Never>?
+    var betaLocalScanGeneration: UInt64 = 0
+    var betaPackageCheckTask: Task<Void, Never>?
+    var betaPackageLoadTask: Task<Void, Never>?
+    var betaMarketLoadTasks: [String: Task<Void, Never>] = [:]
+    var betaOnlineSearchTask: Task<Void, Never>?
+    var betaOnlineSearchGeneration: UInt64 = 0
+    var betaUserscriptFetchTask: Task<Void, Never>?
+    var betaUserscriptFetchGeneration: UInt64 = 0
+    var betaUserscriptInstallTasks: [String: Task<Void, Never>] = [:]
+    var betaEnginePreflight: @Sendable (URL) async -> String? = { url in
+        await WebExtensionPreflightValidator.validate(resourceRoot: url)
+    }
 
     init(workspace: SafarierWorkspace, credentials: any CredentialStore = KeychainCredentialStore(),
          proxyTester: @escaping ProxyConnectionTester.Test = { try await ProxyConnectionTester.check(proxy: $0, password: $1) },
@@ -192,6 +228,10 @@ final class ManagerModel: ObservableObject {
          updateChecker: (@Sendable (String, UpdateChannel) async throws -> UpdateStatus)? = nil) {
         self.workspace = workspace
         self.userscriptsHost = UserscriptsNativeHost(workspaceRoot: workspace.root)
+        self.betaMarketplaceSettingsStore = BetaMarketplaceSettingsStore(workspaceRoot: workspace.root)
+        self.betaMarketplaceSettings = betaMarketplaceSettingsStore.load()
+        self.betaMarketplaceItems = BetaExtensionCatalog.builtInItems()
+        self.betaUserscriptItems = BetaScriptCatClient.builtInFeaturedScripts()
         self.credentials = credentials
         self.proxyTester = proxyTester
         self.updateDefaults = updateDefaults
@@ -245,6 +285,13 @@ final class ManagerModel: ObservableObject {
         userscriptsListTask?.cancel()
         userscriptsMutationTask?.cancel()
         extensionBannerDismissTask?.cancel()
+        betaLocalScanTask?.cancel()
+        betaPackageCheckTask?.cancel()
+        betaPackageLoadTask?.cancel()
+        betaOnlineSearchTask?.cancel()
+        betaUserscriptFetchTask?.cancel()
+        for task in betaMarketLoadTasks.values { task.cancel() }
+        for task in betaUserscriptInstallTasks.values { task.cancel() }
         for task in proxyTestTasks.values { task.cancel() }
         for task in nodeTestTasks.values { task.cancel() }
         monitor?.invalidate()

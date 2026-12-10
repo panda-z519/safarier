@@ -2,6 +2,27 @@ import Foundation
 import WebKit
 import SafarierCore
 
+/// 第 4 层 Safari 扩展引擎装载预检器：仅调用苹果公开 `WKWebExtension(resourceBaseURL:)`，
+/// 在不写入正式扩展库、不挂载浏览器会话的前提下验证当前系统 WebKit 能否成功解析并装载扩展资源。
+/// 返回 `nil` 表示预检通过；返回非空字符串表示可读失败原因。
+public enum WebExtensionPreflightValidator: Sendable {
+    @MainActor
+    public static func validate(resourceRoot: URL) async -> String? {
+        if #available(macOS 15.4, *) {
+            do {
+                _ = try await WKWebExtension(resourceBaseURL: resourceRoot)
+                return nil
+            } catch {
+                let raw = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+                let detail = raw.isEmpty ? L10n.text("当前 Safari 扩展引擎无法装载该扩展包") : raw
+                return L10n.text("Safari 引擎预检失败：%@", detail)
+            }
+        } else {
+            return L10n.text("当前 macOS 版本低于原生 Safari 扩展运行要求（需 macOS 15.4 及以上）")
+        }
+    }
+}
+
 /// 单条已导入扩展在当前浏览器会话中的运行状态。
 /// 扩展包的解析与拷贝由 `SafarierWorkspace` 负责；本模块仅管理 WebKit 扩展控制器与上下文生命周期。
 public enum WebExtensionLoadState: Equatable, Sendable {

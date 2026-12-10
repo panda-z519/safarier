@@ -460,6 +460,29 @@ final class ExtensionVersionAndSecurityTests: XCTestCase {
         XCTAssertTrue(WebExtensionUnsupportedAPI.runtimeUnsupportedAPIIdentifiers.contains("browser.sidePanel"))
     }
 
+    func testCompatibilityReportDeduplicatesSameCapabilityAcrossManifestFieldsAndPermissions() throws {
+        let dir = try makeTempDirectory("manifest-dedup")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        // 还原 Cookie-Editor v1.13.0 真实声明：同时出现顶层 side_panel、devtools_page 与权限 sidePanel
+        let manifestJSON = """
+        {
+          "manifest_version": 3,
+          "name": "Cookie-Editor",
+          "version": "1.13.0",
+          "permissions": ["cookies", "sidePanel", "tabs"],
+          "side_panel": { "default_path": "interface/sidepanel/index.html" },
+          "devtools_page": "interface/devtools/devtools.html",
+          "action": { "default_popup": "interface/popup/cookie-list.html" }
+        }
+        """
+        try Data(manifestJSON.utf8).write(to: dir.appendingPathComponent("manifest.json"))
+
+        let manifest = try WebExtensionManifest.load(from: dir)
+        XCTAssertEqual(manifest.compatibility.level, .partial)
+        XCTAssertEqual(manifest.compatibility.unsupportedFeatures, ["sidePanel", "devtools"])
+        XCTAssertEqual(manifest.compatibility.warnings.count, 2, "同能力（side_panel + sidePanel）必须合并为 1 条说明，不得重复膨胀")
+    }
+
     // MARK: - 辅助
 
     private func makeTempDirectory(_ prefix: String) throws -> URL {

@@ -397,9 +397,10 @@ public struct WebExtensionManifest: Equatable, Sendable {
         var hasBlockingUnsupportedRequirement = false
 
         func recordFeature(_ feature: String, warning: String) {
-            if !unsupportedFeatures.contains(feature) {
-                unsupportedFeatures.append(feature)
-            }
+            // 按 feature 能力键去重：同一能力同时出现在顶层字段（如 side_panel / offscreen）与 permissions（sidePanel / offscreen）时，
+            // 仅保留一条清晰中文说明，避免向用户重复展示两条几乎相同的告警。
+            guard !unsupportedFeatures.contains(feature) else { return }
+            unsupportedFeatures.append(feature)
             if !warnings.contains(warning) {
                 warnings.append(warning)
             }

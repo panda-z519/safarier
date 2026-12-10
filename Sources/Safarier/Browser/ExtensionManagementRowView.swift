@@ -38,6 +38,7 @@ final class ExtensionManagementRowView: NSView {
     let scopeState: ExtensionProfileScopeState
     private let canOpenOptions: Bool
     private let canReload: Bool
+    private let hasRuntimeIssue: Bool
     let diagnosticMessages: [String]
     let iconView = NSImageView()
     let nameLabel = NSTextField(labelWithString: "")
@@ -76,19 +77,23 @@ final class ExtensionManagementRowView: NSView {
         isBusy: Bool,
         warningBadgeTitle: String? = nil,
         diagnosticMessages: [String] = [],
-        isDiagnosticsExpanded: Bool = false
+        isDiagnosticsExpanded: Bool = false,
+        hasRuntimeIssue: Bool = true
     ) {
         self.record = record
         self.scopeState = scopeState
         self.canOpenOptions = canOpenOptions
         self.canReload = isEnabled
+        self.hasRuntimeIssue = hasRuntimeIssue
         self.diagnosticMessages = diagnosticMessages
         warningBadgeButton = NSButton(title: warningBadgeTitle ?? "", target: nil, action: nil)
         restoreGlobalButton = NSButton(title: L10n.text("恢复全局"), target: nil, action: nil)
         reloadButton = NSButton(title: L10n.text("重新加载"), target: nil, action: nil)
         optionsButton = NSButton(title: L10n.text("选项"), target: nil, action: nil)
         uninstallButton = NSButton(title: L10n.text("卸载"), target: nil, action: nil)
-        copyDiagnosticsButton = NSButton(title: L10n.text("复制错误信息"), target: nil, action: nil)
+        // 仅在加载失败或存在运行时报错时显示“复制错误信息”和“重试”，静态部分受限说明不误导用户以为运行报错。
+        let copyTitle = hasRuntimeIssue ? L10n.text("复制错误信息") : L10n.text("复制兼容说明")
+        copyDiagnosticsButton = NSButton(title: copyTitle, target: nil, action: nil)
         retryButton = NSButton(title: L10n.text("重试"), target: nil, action: nil)
         super.init(frame: .zero)
 
@@ -243,8 +248,8 @@ final class ExtensionManagementRowView: NSView {
         retryButton.bezelStyle = .rounded
         retryButton.controlSize = .small
         retryButton.font = .systemFont(ofSize: 10.5)
-        retryButton.isHidden = !canReload
-        retryButton.isEnabled = canReload && !isBusy
+        retryButton.isHidden = !canReload || !hasRuntimeIssue
+        retryButton.isEnabled = canReload && hasRuntimeIssue && !isBusy
         retryButton.target = self
         retryButton.action = #selector(reloadClicked(_:))
 
@@ -294,7 +299,7 @@ final class ExtensionManagementRowView: NSView {
     func setBusy(_ busy: Bool) {
         restoreGlobalButton.isEnabled = !busy
         reloadButton.isEnabled = canReload && !busy
-        retryButton.isEnabled = canReload && !busy
+        retryButton.isEnabled = canReload && hasRuntimeIssue && !busy
         optionsButton.isEnabled = canOpenOptions && !busy
         enableSwitch.isEnabled = !busy
         uninstallButton.isEnabled = !busy

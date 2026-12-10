@@ -2654,4 +2654,66 @@ final class BrowserExtensionTests: XCTestCase {
         XCTAssertTrue(copied.contains(errorLine))
         XCTAssertEqual(copyButton.title, L10n.text("已复制"))
     }
+
+    /// 回归测试：扩展已正常加载且仅含静态部分受限时，去重同能力说明（不膨胀成 4 条）、隐藏重试按钮，
+    /// 并将按钮文案设为「复制兼容说明」；仅当存在真实加载失败或运行报错时显示「复制错误信息」与「重试」。
+    func testBrowserExtensionsSheetDeduplicatesPartialWarningsAndHidesRetryWithoutRuntimeIssue() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let session = try makeSession(name: "部分受限去重与按钮回归")
+        let host = session.openWindow(url: nil)
+        let runtime = try XCTUnwrap(session.extensionRuntime as? WebExtensionRuntime)
+
+        // 还原同时声明 side_panel、devtools_page 与 sidePanel 的扩展清单
+        let extDir = try makeExtensionSource(
+            folderName: "cookie-editor-like",
+            manifest: """
+            {
+              "manifest_version": 3,
+              "name": "Cookie-Editor",
+              "version": "1.13.0",
+              "description": "Inspect and edit cookies for the current profile.",
+              "permissions": ["cookies", "sidePanel", "tabs"],
+              "side_panel": { "default_path": "sidepanel.html" },
+              "devtools_page": "devtools.html",
+              "action": { "default_title": "Cookie-Editor" }
+            }
+            """
+        )
+        let record = try workspace.importExtension(from: extDir)
+        try workspace.enableExtension(record.id, for: session.profile.id)
+        await session.reconcileExtensionsFromWorkspace()
+        XCTAssertEqual(runtime.states[record.id], .loaded)
+        XCTAssertEqual(runtime.runtimeErrors(for: record.id), [])
+
+        host.manageExtensions(nil)
+        let sheet = try XCTUnwrap(host.extensionsSheet)
+        let row = try XCTUnwrap(sheet.rows.first { $0.record.id == record.id })
+        XCTAssertEqual(row.warningBadgeButton.title, L10n.text("部分受限（%lld）", 2))
+        XCTAssertEqual(row.diagnosticMessages.count, 2, "同能力告警应去重为 2 条且不附带重复的「不支持的接口」首行")
+        XCTAssertFalse(row.diagnosticMessages.contains(where: { $0.hasPrefix("不支持的接口：") }))
+        XCTAssertTrue(row.retryButton.isHidden, "正常已加载扩展的静态部分受限区不应显示重试按钮")
+        XCTAssertEqual(row.copyDiagnosticsButton.title, L10n.text("复制兼容说明"))
+        sheet.dismiss()
+
+        // 存在真实运行报错时，仍应显示「复制错误信息」与「重试」
+        let failedRow = ExtensionManagementRowView(
+            record: record,
+            scopeState: .profileEnabled,
+            icon: nil,
+            isEnabled: true,
+            statusColor: .systemRed,
+            statusTextColor: .systemRed,
+            statusText: L10n.text("加载失败：%@", "测试错误"),
+            statusToolTip: "测试错误",
+            canOpenOptions: false,
+            isBusy: false,
+            warningBadgeTitle: L10n.text("告警（%lld）", 1),
+            diagnosticMessages: [L10n.text("加载失败：%@", "测试错误")],
+            isDiagnosticsExpanded: true,
+            hasRuntimeIssue: true
+        )
+        XCTAssertFalse(failedRow.retryButton.isHidden, "真实运行报错时应显示重试按钮")
+        XCTAssertEqual(failedRow.copyDiagnosticsButton.title, L10n.text("复制错误信息"))
+    }
 }

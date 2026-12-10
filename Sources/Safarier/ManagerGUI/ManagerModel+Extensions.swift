@@ -2,10 +2,11 @@ import AppKit
 import Foundation
 import SafarierCore
 
-/// 独立扩展工作台的两个子分页。
+/// 独立扩展工作台的子分页（正式版仅含「已安装」「发现本机 Safari 扩展」；测试版挂载后解锁「外接市场 · Beta」）。
 enum ExtensionsWorkspaceTab: Hashable, Sendable {
     case installed
     case discover
+    case betaMarketplace
 }
 
 /// 发现页扩展相对当前已安装库的安装与升级状态。
