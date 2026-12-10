@@ -383,7 +383,7 @@ final class ManagerExtensionWorkspaceTests: XCTestCase {
     // MARK: - 开发态更新横幅抑制、跨进程扩展同步与发现页四态升级
 
     func testLaunchUpdateCheckSkipsWhenNotBundledAppAndFallbackVersionSynced() {
-        XCTAssertEqual(AboutAndUpdateController.fallbackVersion, "1.5.20")
+        XCTAssertEqual(AboutAndUpdateController.fallbackVersion, "1.5.21")
         XCTAssertFalse(AboutAndUpdateController.isBundledApp, "单元测试运行态不是 .app bundle")
 
         let workspace = SafarierWorkspace(root: FileManager.default.temporaryDirectory.appendingPathComponent("safarier-update-\(UUID().uuidString)", isDirectory: true))

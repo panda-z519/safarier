@@ -4,7 +4,8 @@
   <p><strong>专为 macOS 打造的原生 Safari 多环境指纹浏览器</strong></p>
   <p>基于 Apple 真 Safari 内核与 Safari 无痕隐私护盾构建 — 支持多账号独立沙盒、34 款真实 Mac 机型模拟、语言时区自动跟随代理、内置全协议订阅引擎。</p>
   <p>
-    <a href="https://github.com/panda-z519/safarier/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.20-0A84FF?style=flat-square" alt="Release v1.5.20" /></a>
+    <a href="https://github.com/panda-z519/safarier/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.21-0A84FF?style=flat-square" alt="Release v1.5.21" /></a>
+    <a href="https://github.com/panda-z519/safarier/releases"><img src="https://img.shields.io/badge/Beta-v1.5.22--beta.1-FF9F0A?style=flat-square" alt="Beta v1.5.22-beta.1" /></a>
     <img src="https://img.shields.io/badge/macOS-14.0%2B-1d1d1f?style=flat-square&logo=apple" alt="macOS 14.0+" />
     <img src="https://img.shields.io/badge/Apple%20Silicon%20%26%20Intel-Universal-34C759?style=flat-square" alt="Universal" />
     <img src="https://img.shields.io/badge/Engine-Native%20Safari-007AFF?style=flat-square&logo=safari" alt="Native Safari" />
@@ -27,6 +28,8 @@
 
 | 改动项 | 原因与主要内容 | 上游 PR 状态 |
 |---|---|---|
+| **双更新通道（正式版 / 测试版）与自动转正** | 同一 `Safarier.app` 内置「正式版（推荐）」与「包含测试版（Beta）」双通道切换，遵循 SemVer 2.0.0 预发布排序：首次从正式版切入测试版前自动创建 `0700`/`0600` 配置快照，测试功能合入主干发布正式版后自动无缝升级转正；Homebrew Cask 始终仅跟随正式版。 | 已整理 PR 分支（`feat/update-channel-prerelease`） |
+| **外接扩展市场（Beta 测试版通道）** | 在独立测试版 `v1.5.22-beta.1` 提供外接扩展市场与在线源抢先体验；正式版保持克制的纯 Safari 原生扩展体验，待测试版稳定后再合入正式版。 | Beta 测试版通道（Pre-release） |
 | **直连指定物理网卡、DNS 探活与公网 IP** | 为申请甲骨文云等强风控场景隔离电脑主网与手机热点：支持按网卡锁定副网卡直连、启动前 DNS 探活与 `localhost` 放行、公网出口 IP 展示、Clash TUN WebRTC 提醒与 `--local-interface`（离线 Fail-Closed）。 | 已提交：[Cd1s/safarier#58](https://github.com/Cd1s/safarier/pull/58)（待合并） |
 | **纯 Safari 原生扩展与 Userscripts 同步** | 坚持克制的原生 Safari 体验并避开跨浏览器兼容坑：基于公开 `WKWebExtension` 支持离线导入/升级、本机 Safari 扩展发现、双栏扩展中心与 `safarier ext` CLI；内置 Userscripts 三层同步（原生 Safari / 全局 / 单环境）。 | 本 Fork 新增（暂未提 PR） |
 | **侧边栏环境拖拽排序与分组管理** | 方便多账号归类与查找：支持拖拽或右键排序，新建/折叠/解散带色标分组（解散保留环境），详情页无冲突即时换组，CLI 同步展示分组列。 | 本 Fork 新增（暂未提 PR） |
@@ -34,7 +37,7 @@
 | **代理钥匙串聚合与一键解绑删除** | 减少多代理/升级时的钥匙串反复弹窗，解决被引用代理难删除的问题：聚合独立代理凭据；删除占用代理时列出全部占用方并支持一键解绑，删后停驻相邻项。 | 本 Fork 修复与优化 |
 | **管理器原生体验精修与自有更新源** | 减少切页与皮肤维护负担：回归单页纵向分组表单与 macOS 三档外观（跟随系统/浅色/深色），保留 4 种侧边栏风格、实时搜索、独立代理/扩展工作台与启动页签整行拖拽；更新源与 Cask 指向本仓库。 | 本 Fork 增量优化 |
 | **应用内更新与语言重启稳定化** | 避免弹窗拦截退出导致旧进程双开：重启前摘除阻塞弹窗并等待旧进程退出后再拉起新版，透传工作目录与界面语言，修复启动期抢锁竞态。 | 本 Fork 修复 |
-| **GitHub Actions 自动打包发布** | 推送 `vX.Y.Z` 标签或手动触发构建并发布 Apple Silicon / Intel / Universal 安装包与 SHA-256 校验，支持切换构建机。 | 仅本 Fork 发版使用 |
+| **GitHub Actions 自动打包发布** | 推送 `vX.Y.Z` 正式版或 `vX.Y.Z-beta.N` / `vX.Y.Z-rc.N` 预发布标签（或手动触发）自动构建 Apple Silicon / Intel / Universal 安装包与 SHA-256 校验，预发布自动标记 Pre-release 并跳过 Homebrew Cask 更新。 | 仅本 Fork 发版使用 |
 
 <details>
 <summary><strong>已合入上游分支 / PR 历史记录（4 项：#44 / #45 / #46 / #48，点击展开）</strong></summary>
@@ -85,9 +88,9 @@ Cask 会自动选择 Apple Silicon 或 Intel 版本，后续用 `brew upgrade --
 
 | 版本 | 适用电脑 | 下载安装包 |
 |---|---|---|
-| **Apple Silicon 版** | 搭载 **Apple Silicon** 芯片的 Mac | [**`Safarier-v1.5.20-macOS-arm64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
-| **Intel 版** | 搭载 **Intel** 处理器的 Mac | [**`Safarier-v1.5.20-macOS-x86_64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
-| **Universal 通用版** | 双架构合一（Apple Silicon 与 Intel 通用） | [**`Safarier-v1.5.20-macOS-universal.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Apple Silicon 版** | 搭载 **Apple Silicon** 芯片的 Mac | [**`Safarier-v1.5.21-macOS-arm64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Intel 版** | 搭载 **Intel** 处理器的 Mac | [**`Safarier-v1.5.21-macOS-x86_64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Universal 通用版** | 双架构合一（Apple Silicon 与 Intel 通用） | [**`Safarier-v1.5.21-macOS-universal.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
 
 1. 解压下载的压缩包，将 **`Safarier.app`** 拖入「**应用程序**」（`/Applications`）文件夹。
 2. 首次打开如果系统弹出安全提示，在「终端」粘贴运行这一行命令即可正常打开：
@@ -96,6 +99,14 @@ Cask 会自动选择 Apple Silicon 或 Intel 版本，后续用 `brew upgrade --
    ```
 
 应用只有 ad-hoc 签名，没有 Apple Developer ID 签名和公证，所以不放进官方 `homebrew-cask` 仓库，而是把本仓库当作 Homebrew tap 分发（`brew tap` 支持显式 URL）。
+
+### 更新通道与测试版体验（Beta / Pre-release）
+
+从 `v1.5.21` 起，同一个 `Safarier.app` 支持应用内切换双更新通道，无需安装两套独立软件：
+
+- **切换入口**：菜单栏 **Safarier → 更新通道**，或管理器右上角菜单 → **更新通道**，可在 **正式版（推荐）** 与 **包含测试版（Beta）** 之间随时切换。
+- **测试版抢先功能**：当前测试版 [**`v1.5.22-beta.1`**](https://github.com/panda-z519/safarier/releases/tag/v1.5.22-beta.1) 额外提供 **外接扩展市场** 抢先体验；正式版保持纯 Safari 原生扩展体验。
+- **自动备份与稳定转正**：首次从正式版升级到测试版前，应用会自动对当前工作区配置文件创建 `0700`/`0600` 权限快照；后续即使切回「正式版」也不会强行降级，待对应正式版（如 `v1.5.22`）发布后将自动原地升级转正。Homebrew Cask 始终只跟踪正式版。
 
 ---
 
