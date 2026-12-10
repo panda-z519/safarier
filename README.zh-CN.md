@@ -23,20 +23,30 @@
 
 ## 本 Fork 相对上游的改动与 PR 状态
 
-本仓库基于上游 [Cd1s/safarier](https://github.com/Cd1s/safarier) 持续迭代（已同步至上游最新 `main`，包含俄语界面本地化 [#43](https://github.com/Cd1s/safarier/pull/43) 与多启动页签合入 [#44](https://github.com/Cd1s/safarier/pull/44)），本 Fork 的增量改动及向上游提交 PR 的情况如下：
+本仓库基于上游 [Cd1s/safarier](https://github.com/Cd1s/safarier) 持续迭代，已同步俄语本地化 [#43](https://github.com/Cd1s/safarier/pull/43)、Cookie 批量导入、代理自动识别、订阅重命名与 `sing-box 1.14.6`。下表为**本 Fork 独有改动与待合并 PR**（已合入上游的 4 项见下方折叠区）：
 
-| 改动项 | 主要内容 | 上游 PR 状态 |
+| 改动项 | 原因与主要内容 | 上游 PR 状态 |
 |---|---|---|
-| **多启动页签列表与逐项暂停** | 每个环境支持配置多个启动网址、调整顺序与逐项暂停自动打开（详见[启动页签说明](docs/startup-tabs.md)）；本 Fork 额外包含设置界面重构、空行失焦闭环、删除聚焦行防越界闪退等交互优化。 | 核心功能已提交并合入上游：[Cd1s/safarier#44](https://github.com/Cd1s/safarier/pull/44)（后续界面重构与边界修复为本 Fork 增量优化，暂未提 PR） |
-| **管理窗口关闭留驻与多路径唤醒** | 点击管理窗口红叉（或 `⌘W`）关闭后管理器留在后台不退出（`⌘Q` 退出）；支持点击管理器程序坞图标、`⌘\`` 切回、浏览器菜单「窗口 → 打开环境管理器」（`⌥⌘0`）与任意程序坞图标右键菜单随时唤醒或重新拉起管理器，同时具备单实例锁与重启防竞态保护。 | 已合入上游：[Cd1s/safarier#45](https://github.com/Cd1s/safarier/pull/45) |
-| **浏览器 `⌘D` 原生弹窗添加启动页签** | 在浏览器窗口按 `⌘D`（或「文件 → 添加到启动页签…」）呼出原生 Safari 风格下拉确认表单，支持编辑/一键去掉参数/仅保留域名、选择追加到末尾或设为首页（同步 `⇧⌘H`）、识别重复与暂停项、跨进程锁内原子写入并实时同步管理器，底部支持一键撤销。 | 已合入上游：[Cd1s/safarier#46](https://github.com/Cd1s/safarier/pull/46) |
-| **直连模式强制使用本机网络** | 直连出站新增「强制使用本机网络」开关与 CLI `--bypass-system-proxy` / `--no-bypass-system-proxy`，通过环境专属本地 `sing-box` 自动绑定活跃物理网卡与本地真实 DNS，跳过 macOS 系统代理与 Clash / VPN 虚拟网卡（TUN），不影响其他软件与其他环境；无可用物理网卡时 Fail-Closed 阻断不回退。 | 已合入上游：[Cd1s/safarier#48](https://github.com/Cd1s/safarier/pull/48) |
-| **侧边栏环境拖拽排序与分组管理** | 支持通过鼠标拖拽或右键菜单调整环境与分组顺序，支持新建/编辑/折叠/解散带色标的环境分组（持久化至 `profile-groups.json`，解散分组安全保留环境），详情页支持无冲突即时切换分组，CLI `profile list` 同步展示分组列。 | 本 Fork 新增功能（已测试，暂未提 PR） |
-| **侧边栏风格与配色独立切换、独立代理工作台与自有更新源** | 顶栏调色盘支持将 4 种侧边栏风格（经典原生 / 分组胶囊 / 抽屉卡片 / 紧凑极客）与 4 种配色主题（跟随系统 / 苹果蓝 / 极客暗黑 / 暖纸工坊）自由组合，右侧主表单保持原样；新增侧边栏实时搜索与键盘导航、底栏平齐单排操作条及独立「代理与订阅」工作台，并将应用内自动更新与 Homebrew Cask 切换至本仓库（`panda-z519/safarier`）。 | 本 Fork 新增功能（已测试） |
-| **多窗口 `⌘Z` 整窗还原与打开网页性能优化** | 同环境误关多标签或单标签独立窗口后支持按 `⌘Z` / `⇧⌘T` 以原标签顺序、选中态与后台标签惰性加载还原为独立窗口（地址栏、查找栏及网页输入框优先撤销文字编辑）；通过历史记录后台防抖异步原子落盘、起始页按需惰性创建、地址栏差分刷新与 `CALayer` 进度条以及引擎方法签名核验缓存，消除打开网址与加载时的主线程卡顿。 | 已提交 PR：[Cd1s/safarier#55](https://github.com/Cd1s/safarier/pull/55)（审查与实测通过，待合并） |
-| **应用内更新与语言重启稳定化** | 重启退出前统一摘除会拦截退出的弹窗（含嵌套/排队 Sheet 与模态框）并提供兜底退出，避免旧版进程滞留导致双开；重启脚本改为等待旧进程彻底退出后再拉起新版并透传 `SAFARIER_HOME` 与已保存界面语言，替换完成后立即清理临时更新包、防并发重入，并修复启动期切换语言的抢锁竞态及开发态更新横幅误报。 | 本 Fork 修复（已测试） |
-| **原生 Web 扩展、本机发现、Userscripts 隔离与双栏扩展中心** | 基于苹果公开 `WKWebExtension` 支持多格式（目录 / `.app` / `.appex` / `.zip` / `.crx`）安全导入、通用 Chrome 扩展兼容诊断与原子原地升级；提供左右双栏「扩展中心」检查器（兼容性体检、权限摘要、按分组批量矩阵与详情直达跳转）、本机 Safari / Chromium 去重发现、全局默认启用与单环境覆盖、对齐原生 Safari 位置的工具栏扩展按钮/弹窗/热管理面板及 `safarier ext` CLI；内置 Userscripts 单环境脚本隔离（继承全局 / 精选白名单、代理环境 Fail-Closed 经代理拉取）；侧边栏去噪并收敛为底栏 4 图标分组工具栏，保持原生分组表单质感并补齐英俄三语。 | 本 Fork 新增功能（已测试，暂未提 PR） |
-| **GitHub Actions 自动打包发布** | 推送 `vX.Y.Z` 标签或手动触发工作流自动构建并发布 Apple Silicon / Intel / Universal 安装包与 SHA-256 校验文件，支持手动切换云端构建机。 | 未提交 PR（仅用于本 Fork 发版） |
+| **直连指定物理网卡、DNS 探活与公网 IP** | 为申请甲骨文云等强风控场景隔离电脑主网与手机热点：支持按网卡锁定副网卡直连、启动前 DNS 探活与 `localhost` 放行、公网出口 IP 展示、Clash TUN WebRTC 提醒与 `--local-interface`（离线 Fail-Closed）。 | 已提交：[Cd1s/safarier#58](https://github.com/Cd1s/safarier/pull/58)（待合并） |
+| **纯 Safari 原生扩展与 Userscripts 同步** | 坚持克制的原生 Safari 体验并避开跨浏览器兼容坑：基于公开 `WKWebExtension` 支持离线导入/升级、本机 Safari 扩展发现、双栏扩展中心与 `safarier ext` CLI；内置 Userscripts 三层同步（原生 Safari / 全局 / 单环境）。 | 本 Fork 新增（暂未提 PR） |
+| **侧边栏环境拖拽排序与分组管理** | 方便多账号归类与查找：支持拖拽或右键排序，新建/折叠/解散带色标分组（解散保留环境），详情页无冲突即时换组，CLI 同步展示分组列。 | 本 Fork 新增（暂未提 PR） |
+| **多窗口 `⌘Z` 整窗还原与性能优化** | 防止误关整窗丢标签并消除打开网页卡顿：支持 `⌘Z` / `⇧⌘T` 按原序整窗还原（优先保留文本撤销），并优化历史异步落盘、起始页懒加载、地址栏差分刷新与签名核验缓存。 | 已提交：[Cd1s/safarier#55](https://github.com/Cd1s/safarier/pull/55)（待合并） |
+| **代理钥匙串聚合与一键解绑删除** | 减少多代理/升级时的钥匙串反复弹窗，解决被引用代理难删除的问题：聚合独立代理凭据；删除占用代理时列出全部占用方并支持一键解绑，删后停驻相邻项。 | 本 Fork 修复与优化 |
+| **管理器原生体验精修与自有更新源** | 减少切页与皮肤维护负担：回归单页纵向分组表单与 macOS 三档外观（跟随系统/浅色/深色），保留 4 种侧边栏风格、实时搜索、独立代理/扩展工作台与启动页签整行拖拽；更新源与 Cask 指向本仓库。 | 本 Fork 增量优化 |
+| **应用内更新与语言重启稳定化** | 避免弹窗拦截退出导致旧进程双开：重启前摘除阻塞弹窗并等待旧进程退出后再拉起新版，透传工作目录与界面语言，修复启动期抢锁竞态。 | 本 Fork 修复 |
+| **GitHub Actions 自动打包发布** | 推送 `vX.Y.Z` 标签或手动触发构建并发布 Apple Silicon / Intel / Universal 安装包与 SHA-256 校验，支持切换构建机。 | 仅本 Fork 发版使用 |
+
+<details>
+<summary><strong>已合入上游分支 / PR 历史记录（4 项：#44 / #45 / #46 / #48，点击展开）</strong></summary>
+
+| 改动项 | 主要内容 | 上游 PR 记录 |
+|---|---|---|
+| **多启动页签列表与逐项暂停** | 单环境配置多启动网址、拖拽排序与逐项暂停（详见[启动页签说明](docs/startup-tabs.md)）；本 Fork 保留后续界面重构与边界修复。 | 核心已合入：[Cd1s/safarier#44](https://github.com/Cd1s/safarier/pull/44) |
+| **管理窗口关闭留驻与多路径唤醒** | 关闭窗口后管理器后台留驻（`⌘Q` 退出），支持程序坞、`⌘\`` 与 `⌥⌘0` 随时唤醒，带单实例防竞态保护。 | 已合入：[Cd1s/safarier#45](https://github.com/Cd1s/safarier/pull/45) |
+| **浏览器 `⌘D` 原生弹窗添加启动页签** | 按 `⌘D` 呼出原生下拉确认表单，支持整理网址、置顶为首页、重复识别、原子同步管理器与底部一键撤销。 | 已合入：[Cd1s/safarier#46](https://github.com/Cd1s/safarier/pull/46) |
+| **直连模式强制使用本机网络（首版）** | 直连出站自动绑定活跃物理网卡，跳过系统代理与 Clash/VPN TUN，无物理网卡时 Fail-Closed（后续指定副网卡见 `#58`）。 | 已合入：[Cd1s/safarier#48](https://github.com/Cd1s/safarier/pull/48) |
+
+</details>
 
 ---
 
@@ -96,14 +106,14 @@ Cask 会自动选择 Apple Silicon 或 Intel 版本，后续用 `brew upgrade --
 | **多环境隔离与一键复制** | 支持 **持久环境**（长期保持账号登录态）与 **临时无痕环境**（关窗即焚）。支持右键或按 **`⌘D`** 一键复制环境配置，秒开新沙盒。 |
 | **环境拖拽排序与分组管理** | 侧边栏支持直接拖动调整环境与分组顺序，支持新建、编辑、折叠与解散带色标的环境分组（解散时组内环境安全保留至「未分组」），并支持跨分组拖拽、右键快速移动与详情页无冲突即时换组；CLI `profile list` 同步展示分组列。 |
 | **启动页签列表** | 每个环境可配置多个网址、调整顺序，并逐项暂停自动打开；启动时在同一窗口按顺序打开已启用项，并将首个启用项作为主页。详见[启动页签说明](docs/startup-tabs.md)。 |
-| **原生 Web 扩展与 Userscripts 兼容** | 基于苹果公开 `WKWebExtension`（macOS 15.4+）支持离线导入目录 / `.app` / `.appex` / `.zip` / `.crx` 扩展包及自动版本升级，支持自动发现本机 Safari / Chrome / Edge / Arc / Brave 扩展并按环境或全局独立开关，内置 Userscripts 完整原生脚本宿主兼容（支持原版目录关联与热生效）及 `safarier ext` CLI 管理。 |
+| **纯 Safari 原生扩展与 Userscripts 同步** | 基于苹果公开 `WKWebExtension`（macOS 15.4+）支持离线导入 Safari 扩展（目录 / `.app` / `.appex` / `.zip`）及原子版本升级，自动发现本机 Safari 扩展并按全局或单环境独立开关；内置 Userscripts 三层脚本同步与隔离（跟随原生 Safari 基准 / 全局默认 / 单环境覆写与白名单，支持原版目录关联与热生效）及 `safarier ext` CLI 管理。 |
 | **34 款真实 Mac 机型模拟** | 内置 **MacBook Pro 16" & 14"**（Apple Silicon XDR）、**MacBook Air 15" & 13"**、**iMac 24" 4.5K**、**Mac Studio（搭配 5K Studio Display）**、**Mac mini（4K Retina）**、**Mac Pro（搭配 6K Pro Display XDR）** 真实预设，自动对齐视口比例、Retina 像素比、P3 广色域与 HDR 屏幕特性。 |
 | **语言与时区自动跟随代理** | 开启「**跟随代理**」后，启动时自动识别出口地区与时区；语言默认按生效时区匹配（如美国时区使用 en-US）。仅手动配置时区也会同步语言，自定义语言优先。 |
 | **真机级系统字体隔离** | 默认开启：屏蔽第三方字体，并按生效语言过滤内置及下载的中日韩专用字体；英文环境隐藏宋体、冬青黑体、苹方及其本地化别名，保留常用字体和通用字符回退。修改语言、时区或字体设置后需重启环境。 |
 | **内置全协议代理引擎** | 无需额外开启代理软件。支持直接导入机场订阅链接，或直接粘贴单条/多条节点链接（全面支持 `VLESS` / `Reality`、`VMess`、`Trojan`、`Shadowsocks` / `SS2022`、`AnyTLS`、`SOCKS5`、`HTTP`）。 |
 | **两跳链式代理** | 在代理编辑页为 SOCKS5 / HTTP 出口添加前置：已保存代理、订阅节点或自定义 sing-box 出站 JSON。环境选择此代理后使用完整链路，连接测试显示最终出口 IP；任一跳失败都不会退回单跳或直连。 |
 | **断连阻断，零真实 IP 泄漏** | 每个环境的网页请求与 DNS 解析强制走该环境的独立代理通道；如果节点断开，页面立即停止加载，绝不静默退回本机网络。 |
-| **直连绕过系统代理与指定物理网卡** | 在出站选择「直连」时可开启「**强制使用本机网络**」，支持自动跟随主物理网卡或锁定指定副网卡（如 Wi-Fi 手机热点），启动前自动完成候选 DNS 探活并放行本机 `localhost`，按需展示各网卡真实公网出口 IP，并在检测到 Clash TUN 时提示一键关闭 WebRTC；完全跳过系统代理与虚拟隧道且零影响宿主机其他软件，目标网卡断开时严格 Fail-Closed 阻断不回退。CLI 支持 `--bypass-system-proxy`、`--no-bypass-system-proxy` 与 `--local-interface`。 |
+| **直连绕过系统代理与指定物理网卡** | 在出站选择「直连」时可开启「**强制使用本机网络**」，支持自动跟随主物理网卡或锁定指定副网卡（如 Wi-Fi 手机热点，适合申请甲骨文云等需将电脑网络与手机热点直接隔离的场景），启动前自动完成候选 DNS 探活并放行本机 `localhost`，按需展示各网卡真实公网出口 IP，并在检测到 Clash TUN 时提示一键关闭 WebRTC；完全跳过系统代理与虚拟隧道且零影响宿主机其他软件，目标网卡断开时严格 Fail-Closed 阻断不回退。CLI 支持 `--bypass-system-proxy`、`--no-bypass-system-proxy` 与 `--local-interface`。 |
 
 支持 [Clash YAML 订阅及本地文件](docs/clash-upstream-proxies.md)中的 **HTTP / HTTPS、SOCKS5、Shadowsocks / SS2022、VMess、Trojan、AnyTLS、VLESS / Reality、Mieru 和 Hysteria2**（含端口跳跃）。这些节点均可直接绑定环境或用作前置；只导入节点，不应用 Clash 的 DNS、路由规则和监听配置。
 
@@ -112,6 +122,14 @@ Cask 会自动选择 Apple Silicon 或 Intel 版本，后续用 `brew upgrade --
 远程订阅中的 Hysteria2 链接无法直接导入时，Safarier 会自动向同一地址请求 Clash 格式；在补齐节点并保留已有可用节点及名称后，采用更完整的结果。
 
 订阅列表和节点选择器提供单个及批量 **HTTPS 延迟**测试，整批并发请求、逐个显示结果，单节点超时 8 秒，可随时取消。订阅页和节点选择器默认按延迟升序排列，点击「HTTPS 延迟」标题切换升序 / 降序；失败节点始终排在底部，未完成测速的节点排在成功节点之后。选择器的「测试当前列表」测试搜索匹配的全部节点；搜索为空时测试整个订阅。普通节点共用一个临时代理核心，Mieru 使用独立桥接。前置编辑页显示前置自身的延迟；保存后的代理详情「测试连接」显示完整链路的耗时和最终出口 IP。
+
+<div align="center">
+  <img src="docs/assets/extensions-zh.png" width="100%" alt="Safarier 纯 Safari 扩展中心与 Userscripts 三层同步实机界面" />
+</div>
+
+<div align="center">
+  <img src="docs/assets/proxies-zh.png" width="100%" alt="Safarier 独立代理与订阅工作台实机界面" />
+</div>
 
 ---
 
