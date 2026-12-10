@@ -1,6 +1,7 @@
 name: Publish Release
 
-# 手动触发（只接受 main）：把 release.yml 建好的草稿正式发布并设为最新版本，再更新 Homebrew Cask。
+# 手动触发（只接受 main）：把 release.yml 建好的草稿正式发布。
+# 正式版（X.Y.Z）设为最新版本并更新 Homebrew Cask；预发布（X.Y.Z-beta.N / X.Y.Z-rc.N）标记为 Pre-release 且跳过 Cask。
 # 用于不方便打开网页编辑草稿的时候（例如在手机上）。
 # GITHUB_TOKEN 发布的 Release 不会触发 update-cask.yml，所以 Cask 在这里一起更新，步骤与 update-cask.yml 相同。
 
@@ -8,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "要发布的草稿版本号（不带 v，例如 1.6.0）"
+        description: "要发布的草稿版本号（不带 v，正式版如 1.6.0，预发布如 1.7.0-beta.1）"
         required: true
 
 permissions:
@@ -34,7 +35,15 @@ jobs:
 
       - name: Check draft
         run: |
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "版本号格式不对：$VERSION" >&2; exit 1; }
+          if [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            is_prerelease="false"
+          elif [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(beta|rc)\.(0|[1-9][0-9]*)$ ]]; then
+            is_prerelease="true"
+          else
+            echo "版本号格式不对（需符合 SemVer 且无前导零）：$VERSION" >&2
+            exit 1
+          fi
+          echo "IS_PRERELEASE=$is_prerelease" >> "$GITHUB_ENV"
           info="$(gh release view "$TAG" --json isDraft,assets --jq '{isDraft, assets: [.assets[].name]}')"
           echo "$info"
           [ "$(jq -r .isDraft <<<"$info")" = "true" ] || { echo "$TAG 不是草稿，不重复发布" >&2; exit 1; }
@@ -46,18 +55,25 @@ jobs:
             done
           done
 
-      - name: Publish as latest
+      - name: Publish release
         run: |
-          gh release edit "$TAG" --draft=false --latest
-          gh release view "$TAG" --json url,isDraft,tagName,publishedAt
-          latest="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)"
-          [ "$latest" = "$TAG" ] || { echo "最新版本是 $latest，不是 $TAG" >&2; exit 1; }
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            gh release edit "$TAG" --draft=false --prerelease
+            gh release view "$TAG" --json url,isDraft,isPrerelease,tagName,publishedAt
+          else
+            gh release edit "$TAG" --draft=false --latest
+            gh release view "$TAG" --json url,isDraft,tagName,publishedAt
+            latest="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)"
+            [ "$latest" = "$TAG" ] || { echo "最新版本是 $latest，不是 $TAG" >&2; exit 1; }
+          fi
 
       - name: Update cask from release assets
+        if: env.IS_PRERELEASE != 'true'
         run: |
           scripts/update-cask.sh "$TAG" || { sleep 60; scripts/update-cask.sh "$TAG"; }
 
       - name: Commit and push cask
+        if: env.IS_PRERELEASE != 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

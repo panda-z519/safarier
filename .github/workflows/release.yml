@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "版本号（不带 v，例如 1.6.0），必须和 scripts/build-app.sh 的默认版本一致"
+        description: "版本号（不带 v，正式版如 1.6.0，预发布如 1.7.0-beta.1 或 1.7.0-rc.1）"
         required: true
 
 permissions:
@@ -43,12 +43,27 @@ jobs:
 
       - name: Check version, notes and tag
         run: |
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "版本号格式不对：$VERSION" >&2; exit 1; }
-          grep -qF "VERSION=\"\${SAFARIER_VERSION:-$VERSION}\"" scripts/build-app.sh \
-            || { echo "scripts/build-app.sh 的默认版本不是 $VERSION" >&2; exit 1; }
+          if [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            is_prerelease="false"
+            stage_label=""
+            grep -qF "VERSION=\"\${SAFARIER_VERSION:-$VERSION}\"" scripts/build-app.sh \
+              || { echo "scripts/build-app.sh 的默认版本不是 $VERSION" >&2; exit 1; }
+          elif [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(beta|rc)\.(0|[1-9][0-9]*)$ ]]; then
+            is_prerelease="true"
+            if [[ "${BASH_REMATCH[4]}" == "rc" ]]; then
+              stage_label="RC"
+            else
+              stage_label="Beta"
+            fi
+          else
+            echo "版本号格式不对（需符合 SemVer 且无前导零）：$VERSION" >&2
+            exit 1
+          fi
           [ -f ".github/release-notes/$TAG.md" ] || { echo "缺少 .github/release-notes/$TAG.md" >&2; exit 1; }
           if gh release view "$TAG" >/dev/null 2>&1; then echo "Release $TAG 已存在（含草稿）" >&2; exit 1; fi
           if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then echo "tag $TAG 已存在" >&2; exit 1; fi
+          echo "IS_PRERELEASE=$is_prerelease" >> "$GITHUB_ENV"
+          echo "STAGE_LABEL=$stage_label" >> "$GITHUB_ENV"
 
       - name: Toolchain
         run: |
@@ -80,7 +95,7 @@ jobs:
           mkdir -p release
           for arch in arm64 x86_64 universal; do
             app="$PWD/dist/$arch/Safarier.app"
-            SINGBOX_DIR="$PWD/out/sing-box" SAFARIER_ARCH="$arch" SAFARIER_APP_OUT="$app" scripts/build-app.sh
+            SINGBOX_DIR="$PWD/out/sing-box" SAFARIER_VERSION="$VERSION" SAFARIER_ARCH="$arch" SAFARIER_APP_OUT="$app" scripts/build-app.sh
             zip="Safarier-v$VERSION-macOS-$arch.zip"
             (cd "$(dirname "$app")" && ditto -c -k --sequesterRsrc --keepParent Safarier.app "$GITHUB_WORKSPACE/release/$zip")
             (cd release && shasum -a 256 "$zip" > "$zip.sha256")
@@ -131,9 +146,11 @@ jobs:
             echo "- \`swift test\`: $(cat test-summary.txt | sed 's/^[[:space:]]*//') (live canvas-noise check skipped on the virtual GPU)"
             echo "- Every package was checked after extraction with \`shasum -c\`, \`codesign --verify --deep --strict\` and a headless \`probe\` run."
           } >> "$notes"
-          gh release create "$TAG" release/* \
-            --draft \
-            --target "$GITHUB_SHA" \
-            --title "Safarier $TAG" \
-            --notes-file "$notes"
-          gh release view "$TAG" --json url,isDraft,assets --jq '{url, isDraft, assets: [.assets[].name]}'
+          release_args=(--draft --target "$GITHUB_SHA" --notes-file "$notes")
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            release_args+=(--prerelease --title "Safarier $TAG ($STAGE_LABEL)")
+          else
+            release_args+=(--title "Safarier $TAG")
+          fi
+          gh release create "$TAG" release/* "${release_args[@]}"
+          gh release view "$TAG" --json url,isDraft,isPrerelease,assets --jq '{url, isDraft, isPrerelease, assets: [.assets[].name]}'

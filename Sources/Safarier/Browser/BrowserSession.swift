@@ -443,8 +443,9 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
 
     @objc func toggleConfirmBeforeClose(_ sender: Any?) { confirmsBeforeClose.toggle() }
 
-    @objc func showAbout(_ sender: Any?) { AboutAndUpdateController.showAbout(context: .browser) }
-    @objc func checkForUpdates(_ sender: Any?) { AboutAndUpdateController.checkForUpdates(context: .browser) }
+    // 浏览器（Runner）进程严禁直连 GitHub API（绕过环境代理会泄露真实 IP），检查更新一律只打开 Releases 网页。
+    @objc func showAbout(_ sender: Any?) { AboutAndUpdateController.showAbout { AboutAndUpdateController.openReleases() } }
+    @objc func checkForUpdates(_ sender: Any?) { AboutAndUpdateController.openReleases() }
     @objc func openGitHub(_ sender: Any?) { AboutAndUpdateController.openGitHub() }
 
     private var keyController: BrowserWindowController? {

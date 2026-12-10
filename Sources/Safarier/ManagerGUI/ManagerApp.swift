@@ -94,8 +94,15 @@ struct ManagerApp: App {
     static var workspace: SafarierWorkspace!
 
     @NSApplicationDelegateAdaptor(ManagerAppDelegate.self) private var appDelegate
-    @StateObject private var model = ManagerModel(workspace: ManagerApp.workspace)
+    @StateObject private var model: ManagerModel
     @Environment(\.openWindow) private var openWindow
+
+    init() {
+        let managerModel = ManagerModel(workspace: ManagerApp.workspace)
+        // 在主窗出现前立即绑定菜单控制器，避免 `.onAppear` 之前触发菜单造成状态漂移。
+        UpdateChannelMenuController.shared.bind(model: managerModel)
+        _model = StateObject(wrappedValue: managerModel)
+    }
 
     var body: some Scene {
         Window("Safarier", id: Self.mainWindowID) {
@@ -112,12 +119,13 @@ struct ManagerApp: App {
         .commands {
             SidebarCommands()
             CommandGroup(replacing: .appInfo) {
-                Button("关于 Safarier") { AboutAndUpdateController.showAbout() }
-                Button("检查更新…") { AboutAndUpdateController.checkForUpdates() }
+                Button("关于 Safarier") { model.showAbout() }
+                Button("检查更新…") { model.checkForUpdatesManually() }
+                    .disabled(model.isInstallingUpdate)
             }
             CommandGroup(replacing: .help) {
                 Button("Safarier GitHub 主页") { AboutAndUpdateController.openGitHub() }
-                Button("查看最新版本 (GitHub Releases)") { AboutAndUpdateController.openReleases() }
+                Button("查看最新版本 (GitHub Releases)") { model.openReleasesPage() }
                 Button("反馈问题 (GitHub Issues)") { AboutAndUpdateController.openIssues() }
             }
             CommandGroup(replacing: .newItem) {
@@ -207,9 +215,12 @@ final class ManagerAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         hasFinishedLaunching = true
-        // SwiftUI 的 Commands 会把嵌套语言菜单摊平，二级菜单用 AppKit 插进 App 菜单；
+        // SwiftUI 的 Commands 会把嵌套二级菜单摊平，语言与更新通道二级菜单统一用 AppKit 插进 App 菜单；
         // 放到下一个 runloop，等 SwiftUI 把主菜单建好。
-        DispatchQueue.main.async { LanguageMenuController.shared.install() }
+        DispatchQueue.main.async {
+            LanguageMenuController.shared.install()
+            UpdateChannelMenuController.shared.install()
+        }
         NSApp.activate(ignoringOtherApps: true)
         if let workspace = ManagerApp.workspace {
             startObservingWakeup(scope: workspace.managerWakeupScope)
