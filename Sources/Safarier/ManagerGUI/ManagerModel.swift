@@ -126,6 +126,8 @@ final class ManagerModel: ObservableObject {
     @Published var isInstallingUpdate = false
     @Published var updateStatusText: String?
     @Published var showingUpdateNotes: ReleaseInfo?
+    /// 当前选择的更新通道（正式版 / 包含测试版），持久化在 UserDefaults；编排逻辑见 `ManagerModel+Updates.swift`。
+    @Published var updateChannel: UpdateChannel
 
     private var profileEditors: [UUID: ProfileEditorState] = [:]
 
@@ -142,7 +144,11 @@ final class ManagerModel: ObservableObject {
         return false
     }
 
-    private var didCheckForUpdate = false
+    var didCheckForUpdate = false
+    let updateDefaults: UserDefaults
+    let updateChecker: @Sendable (String, UpdateChannel) async throws -> UpdateStatus
+    var updateCheckGeneration: UInt64 = 0
+    var updateCheckTask: Task<Void, Never>?
     private var orphanCleanupTask: Task<Void, Never>?
     let localNetworkSnapshotProvider: @Sendable () -> NetworkStateSnapshot
     let localNetworkExitIPProber: @Sendable (NetworkServiceState, @escaping @Sendable () -> Bool) -> String?
@@ -181,11 +187,18 @@ final class ManagerModel: ObservableObject {
          extensionDiscoveryReport: (@Sendable () -> LocalExtensionDiscoveryReport)? = nil,
          localNetworkSnapshotProvider: (@Sendable () -> NetworkStateSnapshot)? = nil,
          localNetworkExitIPProber: (@Sendable (NetworkServiceState) -> String?)? = nil,
-         syncInitialLocalNetworkSnapshot: Bool = false) {
+         syncInitialLocalNetworkSnapshot: Bool = false,
+         updateDefaults: UserDefaults = .standard,
+         updateChecker: (@Sendable (String, UpdateChannel) async throws -> UpdateStatus)? = nil) {
         self.workspace = workspace
         self.userscriptsHost = UserscriptsNativeHost(workspaceRoot: workspace.root)
         self.credentials = credentials
         self.proxyTester = proxyTester
+        self.updateDefaults = updateDefaults
+        self.updateChannel = UpdateChannel.load(from: updateDefaults)
+        self.updateChecker = updateChecker ?? { current, channel in
+            try await UpdateChecker.checkLatest(currentVersion: current, channel: channel)
+        }
         self.localNetworkSnapshotProvider = localNetworkSnapshotProvider ?? {
             LocalNetworkInterfaceResolver.captureCurrentSnapshot()
         }
@@ -223,6 +236,7 @@ final class ManagerModel: ObservableObject {
     }
 
     deinit {
+        updateCheckTask?.cancel()
         orphanCleanupTask?.cancel()
         localNetworkRefreshTask?.cancel()
         localNetworkExitIPTask?.cancel()
@@ -370,37 +384,6 @@ final class ManagerModel: ObservableObject {
             self.profilesSyncObserver = nil
         }
         stopObservingExtensionsSync()
-    }
-
-    /// 启动后静默查一次；非 `.app` bundle 运行态（开发构建 / 测试）跳过自动检查，消除开发版误报；失败不打扰用户。
-    func checkForUpdateOnLaunch(isBundledApp: Bool? = nil) {
-        guard !didCheckForUpdate else { return }
-        didCheckForUpdate = true
-        guard isBundledApp ?? AboutAndUpdateController.isBundledApp else { return }
-        let current = AboutAndUpdateController.currentVersion
-        Task { @MainActor [weak self] in
-            guard let status = try? await UpdateChecker.checkLatest(currentVersion: current),
-                  case .updateAvailable(_, let latest) = status else { return }
-            self?.availableUpdate = latest
-        }
-    }
-
-    func installAvailableUpdate() {
-        guard let release = availableUpdate, !isInstallingUpdate else { return }
-        isInstallingUpdate = true
-        updateStatusText = L10n.text("准备更新…")
-        Task { @MainActor [weak self] in
-            do {
-                try await AboutAndUpdateController.installUpdateAndRelaunch(release) { text in
-                    Task { @MainActor in self?.updateStatusText = text }
-                }
-                self?.updateStatusText = nil
-            } catch {
-                self?.updateStatusText = nil
-                self?.message = .init(title: L10n.text("更新失败"), detail: DisplayText.describe(error))
-            }
-            self?.isInstallingUpdate = false
-        }
     }
 
     func refreshRunningState() {

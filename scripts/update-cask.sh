@@ -20,6 +20,9 @@ command -v curl >/dev/null || { echo "需要 curl 命令行工具" >&2; exit 1; 
 if [ -z "$TAG" ]; then
   TAG="$(gh api "repos/$CASK_REPO/releases/latest" --jq .tag_name)"
 fi
+# 仅允许符合 SemVer（无前导零）的正式版标签（vX.Y.Z）写入正式 Homebrew Cask，防止误传预发布或非法标签。
+[[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] \
+  || { echo "拒绝更新正式 Cask：仅接受正式版标签 vX.Y.Z（当前收到：${TAG}）" >&2; exit 1; }
 # Cask 的 version 不带前缀 v，tag 带；两者对应同一个发布。
 VERSION="${TAG#v}"
 [ -n "$VERSION" ] || { echo "无法确定版本号（tag：$TAG）" >&2; exit 1; }

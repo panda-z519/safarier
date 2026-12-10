@@ -138,41 +138,22 @@ enum UILanguage {
     }
 }
 
-/// App 菜单里的「语言」二级菜单。SwiftUI 的 Commands 会把嵌套菜单摊平，所以用 AppKit 插进 App 菜单；
+/// App 菜单里的「语言」二级菜单，委托给公共 `AppMenuSubmenuInjector` 挂载；
 /// 条目在菜单打开时按实际安装的 .lproj 重建，新增语言不用改代码。
 @MainActor
 final class LanguageMenuController: NSObject, NSMenuDelegate {
     static let shared = LanguageMenuController()
-    private weak var installedItem: NSMenuItem?
-
-    private var observing = false
 
     func install() {
-        ensureInstalled()
-        guard !observing else { return }
-        observing = true
-        // SwiftUI 会在状态变化时重建主菜单，把插进去的条目丢掉：每次菜单栏更新后补齐。
-        NotificationCenter.default.addObserver(
-            forName: NSApplication.didUpdateNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.ensureInstalled() }
-        }
-    }
-
-    private func ensureInstalled() {
-        guard let appMenu = NSApp.mainMenu?.items.first?.submenu else { return }
-        if let installedItem, installedItem.menu === appMenu, appMenu.items.contains(where: { $0 === installedItem }) {
-            return
-        }
-        let title = L10n.text("语言")
-        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        let submenu = NSMenu(title: title)
-        submenu.delegate = self
-        item.submenu = submenu
-        // 放在「关于 / 检查更新」所在的分隔线之后、Services 之前。
-        let index = appMenu.items.firstIndex { $0.submenu?.title == "Services" || $0.title == "Services" } ?? appMenu.items.count
-        appMenu.insertItem(item, at: max(0, index - 1))
-        installedItem = item
+        AppMenuSubmenuInjector.shared.register(
+            AppMenuSubmenuInjector.Entry(
+                id: "language",
+                title: L10n.text("语言"),
+                anchor: .beforeServices,
+                autoenablesItems: true,
+                delegate: self
+            )
+        )
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {

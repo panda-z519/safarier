@@ -32,7 +32,9 @@ struct SafarierAppView: View {
         }
         .tint(currentColorTheme.accentColor)
         .sheet(item: $model.showingUpdateNotes) { release in
-            UpdateNotesSheet(model: model, release: release)
+            ManagerAppearanceProvider(sidebarStyle: currentSidebarStyle, colorTheme: currentColorTheme) {
+                UpdateNotesSheet(model: model, release: release)
+            }
         }
         .sheet(item: $model.sheet) { sheet in
             ManagerAppearanceProvider(sidebarStyle: currentSidebarStyle, colorTheme: currentColorTheme) {
@@ -78,11 +80,25 @@ struct SafarierAppView: View {
             }
             ToolbarItem(placement: .primaryAction) {
                 Menu {
-                    Button("检查更新…") { AboutAndUpdateController.checkForUpdates() }
-                    Button("关于 Safarier") { AboutAndUpdateController.showAbout() }
+                    Button("检查更新…") { model.checkForUpdatesManually() }
+                        .disabled(model.isInstallingUpdate)
+                    Menu("更新通道") {
+                        Picker("更新通道", selection: Binding(
+                            get: { model.updateChannel },
+                            set: { model.setUpdateChannel($0) }
+                        )) {
+                            ForEach(UpdateChannel.allCases, id: \.self) { channel in
+                                Text(DisplayText.updateChannel(channel)).tag(channel)
+                            }
+                        }
+                        .pickerStyle(.inline)
+                        .labelsHidden()
+                    }
+                    .disabled(model.isInstallingUpdate)
+                    Button("关于 Safarier") { model.showAbout() }
                     Divider()
                     Button("Safarier GitHub 主页") { AboutAndUpdateController.openGitHub() }
-                    Button("查看最新版本 (GitHub Releases)") { AboutAndUpdateController.openReleases() }
+                    Button("查看最新版本 (GitHub Releases)") { model.openReleasesPage() }
                 } label: {
                     Label("更多", systemImage: "ellipsis.circle")
                 }
@@ -178,33 +194,70 @@ struct SafarierAppView: View {
 
 // MARK: - 更新提醒
 
+/// 预发布测试版语义胶囊徽章（对齐 `ModeBadge`，供更新横幅与更新说明弹窗共用）。
+struct PreviewReleaseBadge: View {
+    var compact = false
+    @Environment(\.managerAppearancePalette) private var palette
+
+    var body: some View {
+        Text("测试版")
+            .font((compact ? Font.caption2 : Font.caption).weight(.semibold))
+            .foregroundStyle(palette.warningBadgeText)
+            .padding(.horizontal, compact ? 6 : 7)
+            .padding(.vertical, compact ? 1.5 : 2)
+            .background(Capsule().fill(palette.warningBadgeBackground))
+            .overlay(Capsule().strokeBorder(palette.warningBadgeBorder, lineWidth: 0.75))
+            .fixedSize()
+    }
+}
+
 /// 详情区域顶部的新版本横幅。
 struct UpdateBannerView: View {
     @ObservedObject var model: ManagerModel
     let release: ReleaseInfo
+    @Environment(\.managerAppearancePalette) private var palette
 
     var body: some View {
+        let copy = UpdateNoticeCopy.banner(currentVersion: AboutAndUpdateController.currentVersion, release: release)
         HStack(spacing: 12) {
-            Image(systemName: "arrow.down.circle.fill")
+            Image(systemName: copy.showsPreviewBadge ? "flask.fill" : "arrow.down.circle.fill")
                 .font(.title2)
-                .foregroundStyle(.tint)
+                .foregroundStyle(copy.showsPreviewBadge ? palette.warningBadgeText : palette.accentColor)
             VStack(alignment: .leading, spacing: 2) {
-                Text(L10n.text("发现新版本 %@（当前 v%@）", release.tagName, AboutAndUpdateController.currentVersion))
-                    .font(.headline)
+                HStack(spacing: 6) {
+                    Text(copy.title)
+                        .font(.headline)
+                        .lineLimit(1)
+                    if copy.showsPreviewBadge {
+                        PreviewReleaseBadge(compact: true)
+                    }
+                }
                 if let status = model.updateStatusText {
-                    Text(status).font(.caption).foregroundStyle(.secondary)
+                    Text(status)
+                        .font(.caption)
+                        .foregroundStyle(palette.secondaryText)
+                        .lineLimit(2)
+                } else if let subtitle = copy.subtitle {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(palette.secondaryText)
+                        .lineLimit(2)
                 }
             }
+            .layoutPriority(1)
             Spacer(minLength: 8)
             if model.isInstallingUpdate {
                 ProgressView().controlSize(.small)
             }
             Button("点一下重启更新") { model.installAvailableUpdate() }
                 .buttonStyle(.borderedProminent)
+                .fixedSize()
                 .disabled(model.isInstallingUpdate)
             Button("查看更新内容") { model.showingUpdateNotes = release }
+                .fixedSize()
                 .disabled(model.isInstallingUpdate)
             Button("查看 GitHub 项目") { AboutAndUpdateController.openGitHub() }
+                .fixedSize()
             Button { model.isUpdateBannerDismissed = true } label: {
                 Image(systemName: "xmark")
             }
@@ -214,7 +267,7 @@ struct UpdateBannerView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(Color.accentColor.opacity(0.12))
+        .background(copy.showsPreviewBadge ? palette.warningBadgeBackground.opacity(0.55) : palette.accentSoftBackground)
     }
 }
 
@@ -223,10 +276,22 @@ struct UpdateNotesSheet: View {
     @ObservedObject var model: ManagerModel
     let release: ReleaseInfo
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.managerAppearancePalette) private var palette
 
     var body: some View {
+        let caption = UpdateNoticeCopy.notesCaption(currentVersion: AboutAndUpdateController.currentVersion, release: release)
         VStack(alignment: .leading, spacing: 12) {
-            Text(L10n.text("%@ 更新内容", release.tagName)).font(.title3.bold())
+            HStack(spacing: 8) {
+                Text(L10n.text("%@ 更新内容", release.tagName)).font(.title3.bold())
+                if release.isPreviewRelease {
+                    PreviewReleaseBadge()
+                }
+            }
+            if let caption {
+                Text(caption)
+                    .font(.caption)
+                    .foregroundStyle(palette.secondaryText)
+            }
             ScrollView {
                 Text(release.body.isEmpty ? release.name : release.body)
                     .textSelection(.enabled)
@@ -234,13 +299,13 @@ struct UpdateNotesSheet: View {
             }
             .frame(minHeight: 200, maxHeight: 360)
             if let status = model.updateStatusText {
-                Text(status).font(.caption).foregroundStyle(.secondary)
+                Text(status).font(.caption).foregroundStyle(palette.secondaryText)
             }
             HStack {
                 Button("查看 GitHub 项目") { AboutAndUpdateController.openGitHub() }
                 Spacer()
                 if model.isInstallingUpdate { ProgressView().controlSize(.small) }
-                Button("立即更新并重启") { model.installAvailableUpdate() }
+                Button("立即更新并重启") { model.installUpdate(release) }
                     .buttonStyle(.borderedProminent)
                     .disabled(model.isInstallingUpdate)
                 Button("关闭") { dismiss() }

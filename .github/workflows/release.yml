@@ -5,10 +5,12 @@ on:
     tags:
       - 'v[0-9]*.[0-9]*.[0-9]*'
       - '!v*-*'
+      - 'v[0-9]*.[0-9]*.[0-9]*-beta.[0-9]*'
+      - 'v[0-9]*.[0-9]*.[0-9]*-rc.[0-9]*'
   workflow_dispatch:
     inputs:
       tag:
-        description: '要构建并发布的已有版本标签，例如 v1.5.2'
+        description: '要构建并发布的已有标签，例如 v1.5.20、v1.6.0-beta.1 或 v1.6.0-rc.1'
         required: true
         type: string
       runner:
@@ -46,9 +48,24 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo '需要 vX.Y.Z 格式的标签'; exit 1; }
+          if [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            is_prerelease="false"
+            stage_label=""
+          elif [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(beta|rc)\.(0|[1-9][0-9]*)$ ]]; then
+            is_prerelease="true"
+            if [[ "${BASH_REMATCH[4]}" == "rc" ]]; then
+              stage_label="RC"
+            else
+              stage_label="Beta"
+            fi
+          else
+            echo '需要符合 SemVer（不含前导零）的 vX.Y.Z、vX.Y.Z-beta.N 或 vX.Y.Z-rc.N 标签'
+            exit 1
+          fi
           [ "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" ]
           echo "SAFARIER_VERSION=${RELEASE_TAG#v}" >> "$GITHUB_ENV"
+          echo "IS_PRERELEASE=$is_prerelease" >> "$GITHUB_ENV"
+          echo "STAGE_LABEL=$stage_label" >> "$GITHUB_ENV"
 
       - uses: maxim-lobanov/setup-xcode@v1
         with:
@@ -106,11 +123,24 @@ jobs:
         run: |
           set -euo pipefail
           assets=(dist/Safarier-*.zip dist/Safarier-*.zip.sha256)
-          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            title="Safarier $RELEASE_TAG ($STAGE_LABEL)"
+            notes='预发布测试版（Pre-release）：仅推送给在应用内开启「更新通道 → 包含测试版（Beta）」的用户，不影响正式版更新与 Homebrew Cask。首次从正式版升级前会自动备份配置文件；稳定并合入 main 发布正式版（vX.Y.Z）后将自动无缝升级转正。提供 arm64、x86_64 与 Universal 通用包，附带 SHA-256 校验文件，应用使用 ad-hoc 签名。'
+            if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --prerelease
+              gh release upload "$RELEASE_TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+            else
+              gh release create "$RELEASE_TAG" "${assets[@]}" \
+                --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+                --title "$title" --generate-notes --notes "$notes"
+            fi
           else
-            gh release create "$RELEASE_TAG" "${assets[@]}" \
-              --repo "$GITHUB_REPOSITORY" --verify-tag \
-              --title "Safarier $RELEASE_TAG" --generate-notes \
-              --notes '提供 Apple Silicon（arm64）、Intel（x86_64）及 Universal 通用版。解压 ZIP 后将 Safarier.app 拖入应用程序目录。每个安装包附有 SHA-256 校验文件。应用使用 ad-hoc 签名。'
+            if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release upload "$RELEASE_TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+            else
+              gh release create "$RELEASE_TAG" "${assets[@]}" \
+                --repo "$GITHUB_REPOSITORY" --verify-tag \
+                --title "Safarier $RELEASE_TAG" --generate-notes \
+                --notes '提供 Apple Silicon（arm64）、Intel（x86_64）及 Universal 通用版。解压 ZIP 后将 Safarier.app 拖入应用程序目录。每个安装包附有 SHA-256 校验文件。应用使用 ad-hoc 签名。'
+            fi
           fi

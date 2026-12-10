@@ -309,4 +309,11 @@ enum DisplayText {
             return (error as NSError).localizedDescription
         }
     }
+
+    static func updateChannel(_ channel: UpdateChannel) -> String {
+        switch channel {
+        case .stable: return L10n.text("正式版（推荐）")
+        case .beta: return L10n.text("包含测试版（Beta）")
+        }
+    }
 }
