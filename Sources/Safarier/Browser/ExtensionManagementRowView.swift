@@ -36,13 +36,17 @@ final class ExtensionSectionHeaderView: NSView {
 final class ExtensionManagementRowView: NSView {
     let record: SafarierExtensionRecord
     let scopeState: ExtensionProfileScopeState
+    private let statusColor: NSColor
     private let canOpenOptions: Bool
     private let canReload: Bool
     private let hasRuntimeIssue: Bool
+    private let isBetaExternal: Bool
     let diagnosticMessages: [String]
     let iconView = NSImageView()
     let nameLabel = NSTextField(labelWithString: "")
     let metaLabel = NSTextField(labelWithString: "")
+    let betaExternalBadgeContainer = NSView()
+    let betaExternalBadgeLabel = NSTextField(labelWithString: "")
     let statusDot = NSView()
     let statusLabel = NSTextField(labelWithString: "")
     let warningBadgeButton: NSButton
@@ -78,13 +82,16 @@ final class ExtensionManagementRowView: NSView {
         warningBadgeTitle: String? = nil,
         diagnosticMessages: [String] = [],
         isDiagnosticsExpanded: Bool = false,
-        hasRuntimeIssue: Bool = true
+        hasRuntimeIssue: Bool = true,
+        isBetaExternal: Bool = false
     ) {
         self.record = record
         self.scopeState = scopeState
+        self.statusColor = statusColor
         self.canOpenOptions = canOpenOptions
         self.canReload = isEnabled
         self.hasRuntimeIssue = hasRuntimeIssue
+        self.isBetaExternal = isBetaExternal
         self.diagnosticMessages = diagnosticMessages
         warningBadgeButton = NSButton(title: warningBadgeTitle ?? "", target: nil, action: nil)
         restoreGlobalButton = NSButton(title: L10n.text("恢复全局"), target: nil, action: nil)
@@ -99,9 +106,7 @@ final class ExtensionManagementRowView: NSView {
 
         wantsLayer = true
         layer?.cornerRadius = 8
-        layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.65).cgColor
         layer?.borderWidth = 0.5
-        layer?.borderColor = NSColor.separatorColor.cgColor
 
         let resolvedIcon = icon ?? ExtensionMonogramIcon.make(for: record.name, size: NSSize(width: 22, height: 22))
         resolvedIcon.size = NSSize(width: 22, height: 22)
@@ -127,7 +132,6 @@ final class ExtensionManagementRowView: NSView {
 
         statusDot.wantsLayer = true
         statusDot.layer?.cornerRadius = 3.5
-        statusDot.layer?.backgroundColor = statusColor.cgColor
         statusDot.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             statusDot.widthAnchor.constraint(equalToConstant: 7),
@@ -153,9 +157,26 @@ final class ExtensionManagementRowView: NSView {
         statusRow.alignment = .centerY
         statusRow.spacing = 5
 
-        let titleRow = NSStackView(views: [nameLabel, metaLabel])
+        betaExternalBadgeLabel.stringValue = L10n.text("外接兼容")
+        betaExternalBadgeLabel.font = .systemFont(ofSize: 9.5, weight: .semibold)
+        betaExternalBadgeLabel.textColor = .controlAccentColor
+        betaExternalBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        betaExternalBadgeContainer.wantsLayer = true
+        betaExternalBadgeContainer.layer?.cornerRadius = 6
+        betaExternalBadgeContainer.isHidden = !isBetaExternal
+        betaExternalBadgeContainer.translatesAutoresizingMaskIntoConstraints = false
+        betaExternalBadgeContainer.addSubview(betaExternalBadgeLabel)
+        NSLayoutConstraint.activate([
+            betaExternalBadgeLabel.leadingAnchor.constraint(equalTo: betaExternalBadgeContainer.leadingAnchor, constant: 5),
+            betaExternalBadgeLabel.trailingAnchor.constraint(equalTo: betaExternalBadgeContainer.trailingAnchor, constant: -5),
+            betaExternalBadgeLabel.topAnchor.constraint(equalTo: betaExternalBadgeContainer.topAnchor, constant: 1.5),
+            betaExternalBadgeLabel.bottomAnchor.constraint(equalTo: betaExternalBadgeContainer.bottomAnchor, constant: -1.5),
+        ])
+
+        let titleRow = NSStackView(views: [nameLabel, metaLabel, betaExternalBadgeContainer])
         titleRow.orientation = .horizontal
-        titleRow.alignment = .firstBaseline
+        titleRow.alignment = .centerY
         titleRow.spacing = 6
 
         let infoStack = NSStackView(views: [titleRow, statusRow])
@@ -229,9 +250,7 @@ final class ExtensionManagementRowView: NSView {
         // 可原地展开/折叠的兼容性告警与运行时错误详情区
         diagnosticsContainer.wantsLayer = true
         diagnosticsContainer.layer?.cornerRadius = 6
-        diagnosticsContainer.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.08).cgColor
         diagnosticsContainer.layer?.borderWidth = 0.5
-        diagnosticsContainer.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.35).cgColor
         diagnosticsContainer.isHidden = !isDiagnosticsExpanded || diagnosticMessages.isEmpty
 
         diagnosticsTextLabel.stringValue = diagnosticMessages.map { "• \($0)" }.joined(separator: "\n")
@@ -290,6 +309,24 @@ final class ExtensionManagementRowView: NSView {
             mainRow.widthAnchor.constraint(equalTo: outerStack.widthAnchor, constant: -24),
             diagnosticsContainer.widthAnchor.constraint(equalTo: outerStack.widthAnchor, constant: -24),
         ])
+        applyAppearanceColors()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearanceColors()
+    }
+
+    /// 随系统浅色/深色外观动态解析并刷新所有 `CALayer` 背景色与边框色。
+    private func applyAppearanceColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.65).cgColor
+            self.layer?.borderColor = NSColor.separatorColor.cgColor
+            self.statusDot.layer?.backgroundColor = self.statusColor.cgColor
+            self.betaExternalBadgeContainer.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
+            self.diagnosticsContainer.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.08).cgColor
+            self.diagnosticsContainer.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.35).cgColor
+        }
     }
 
     @available(*, unavailable)

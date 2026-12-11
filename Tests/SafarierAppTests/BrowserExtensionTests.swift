@@ -2656,9 +2656,11 @@ final class BrowserExtensionTests: XCTestCase {
     }
 
     /// 回归测试：扩展已正常加载且仅含静态部分受限时，去重同能力说明（不膨胀成 4 条）、隐藏重试按钮，
-    /// 并将按钮文案设为「复制兼容说明」；仅当存在真实加载失败或运行报错时显示「复制错误信息」与「重试」。
+    /// 并将按钮文案设为「复制兼容说明」；仅当存在真实加载失败或运行报错时通过真实损坏扩展驱动面板显示「复制错误信息」与「重试」。
     func testBrowserExtensionsSheetDeduplicatesPartialWarningsAndHidesRetryWithoutRuntimeIssue() async throws {
-        guard #available(macOS 15.4, *) else { return }
+        guard #available(macOS 15.4, *) else {
+            throw XCTSkip("浏览器扩展运行状态面板回归测试需要 macOS 15.4 及以上版本")
+        }
 
         let session = try makeSession(name: "部分受限去重与按钮回归")
         let host = session.openWindow(url: nil)
@@ -2696,24 +2698,119 @@ final class BrowserExtensionTests: XCTestCase {
         XCTAssertEqual(row.copyDiagnosticsButton.title, L10n.text("复制兼容说明"))
         sheet.dismiss()
 
-        // 存在真实运行报错时，仍应显示「复制错误信息」与「重试」
-        let failedRow = ExtensionManagementRowView(
-            record: record,
-            scopeState: .profileEnabled,
-            icon: nil,
-            isEnabled: true,
-            statusColor: .systemRed,
-            statusTextColor: .systemRed,
-            statusText: L10n.text("加载失败：%@", "测试错误"),
-            statusToolTip: "测试错误",
-            canOpenOptions: false,
-            isBusy: false,
-            warningBadgeTitle: L10n.text("告警（%lld）", 1),
-            diagnosticMessages: [L10n.text("加载失败：%@", "测试错误")],
-            isDiagnosticsExpanded: true,
-            hasRuntimeIssue: true
-        )
-        XCTAssertFalse(failedRow.retryButton.isHidden, "真实运行报错时应显示重试按钮")
+        // 通过真实损坏磁盘扩展资源触发真实运行时加载失败，驱动 BrowserExtensionsSheetController 展示「重试」与「复制错误信息」
+        let installedResourceDir = workspace.extensionResourceDirectory(for: record)
+        try Data("{ corrupt manifest json".utf8).write(to: installedResourceDir.appendingPathComponent("manifest.json"))
+        _ = try await session.reloadExtension(id: record.id)
+        guard case .failed = runtime.states[record.id] else {
+            return XCTFail("损坏扩展清单重载后应进入 .failed 状态，实际：\(String(describing: runtime.states[record.id]))")
+        }
+
+        host.manageExtensions(nil)
+        let failedSheet = try XCTUnwrap(host.extensionsSheet)
+        let failedRow = try XCTUnwrap(failedSheet.rows.first { $0.record.id == record.id })
+        XCTAssertFalse(failedRow.retryButton.isHidden, "真实运行时加载失败时面板行必须显示重试按钮")
         XCTAssertEqual(failedRow.copyDiagnosticsButton.title, L10n.text("复制错误信息"))
+        failedSheet.dismiss()
+    }
+
+    /// 回归测试：UserscriptsNativeHost.installUserscript 强制校验 @name、5 MB 上限，
+    /// 在未配置自定义外部目录时不隐式劫持原版 Safari 容器目录，并提供无副作用的元数据/高危权限预览；
+    /// 同时验证卸载扩展时清理 unpinnedExtensionIDs。
+    func testUserscriptsInstallHardeningPreviewAndUnpinnedCleanup() async throws {
+        let isolatedRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("safarier-us-hardening-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: isolatedRoot) }
+
+        let wsRoot = isolatedRoot.appendingPathComponent("workspace", isDirectory: true)
+        let fakeHome = isolatedRoot.appendingPathComponent("fake-home", isDirectory: true)
+        let nativeScriptsDir = fakeHome.appendingPathComponent(
+            "Library/Containers/com.userscripts.macos.Userscripts-Extension/Data/Documents/scripts",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: nativeScriptsDir, withIntermediateDirectories: true)
+        // 在模拟原版 Safari 容器中预置一个脚本，使 detectReadableNativeScriptsDirectoryUnlocked 可读到该外部目录
+        let nativeScript = """
+        // ==UserScript==
+        // @name         Native Safari Script
+        // @version      1.0.0
+        // @match        *://*/*
+        // ==/UserScript==
+        console.log('native');
+        """
+        try Data(nativeScript.utf8).write(to: nativeScriptsDir.appendingPathComponent("Native_Safari_Script.user.js"))
+
+        let host = UserscriptsNativeHost(workspaceRoot: wsRoot, homeDirectory: fakeHome)
+
+        // 1. 缺少 @name 的油猴脚本必须被拒绝（防止退化为 candidate.user.js 互相覆盖）
+        let missingNameScript = """
+        // ==UserScript==
+        // @version      1.0.0
+        // @match        https://example.com/*
+        // ==/UserScript==
+        console.log('nameless');
+        """
+        XCTAssertThrowsError(try host.previewUserscript(content: missingNameScript))
+        XCTAssertThrowsError(try host.installUserscript(content: missingNameScript))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: wsRoot.appendingPathComponent("userscripts/candidate.user.js").path))
+
+        // 2. 超过 5 MB 上限或空内容必须被拒绝
+        XCTAssertThrowsError(try host.installUserscript(content: ""))
+        let oversized = "// ==UserScript==\n// @name Big\n// ==/UserScript==\n" + String(repeating: "x", count: 5 * 1024 * 1024)
+        XCTAssertThrowsError(try host.installUserscript(content: oversized))
+
+        // 3. 预览纯只读（不创建默认目录也不改写配置）且准确识别高危权限
+        let candidateV2 = """
+        // ==UserScript==
+        // @name         Safe Market Script
+        // @namespace    https://example.org/ns
+        // @version      2.0.0
+        // @description  Demo preview
+        // @match        https://example.com/*
+        // @grant        GM_xmlhttpRequest
+        // @grant        GM_getValue
+        // @connect      api.example.com
+        // @require      https://cdn.example.com/lib.js
+        // ==/UserScript==
+        console.log('v2');
+        """
+        let previewBeforeInstall = try host.previewUserscript(content: candidateV2)
+        XCTAssertEqual(previewBeforeInstall.name, "Safe Market Script")
+        XCTAssertEqual(previewBeforeInstall.version, "2.0.0")
+        XCTAssertEqual(previewBeforeInstall.connects, ["api.example.com"])
+        XCTAssertEqual(previewBeforeInstall.requires, ["https://cdn.example.com/lib.js"])
+        XCTAssertEqual(previewBeforeInstall.highRiskGrants, ["GM_xmlhttpRequest"])
+        XCTAssertFalse(previewBeforeInstall.willOverwriteExisting)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: wsRoot.appendingPathComponent("userscripts").path))
+
+        // 4. 安装必须落入 Safarier 默认隔离目录，绝不隐式劫持 saveLocationPath 指向外部原版 Safari 容器
+        let installed = try host.installUserscript(content: candidateV2)
+        let defaultScriptsDir = wsRoot.appendingPathComponent("userscripts", isDirectory: true)
+        XCTAssertTrue(installed.fileURL.path.hasPrefix(defaultScriptsDir.standardizedFileURL.path), "应写入 Safarier 默认私有目录")
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: nativeScriptsDir.appendingPathComponent(installed.filename).path),
+            "绝不能未经用户确认向外部原版 Safari 容器目录写入脚本"
+        )
+        XCTAssertNil(host.loadSettings().saveLocationPath, "未配置自定义目录时不得隐式改写 saveLocationPath")
+
+        // 5. 同身份低版本预览准确标出覆盖与降级状态
+        let candidateV1 = candidateV2.replacingOccurrences(of: "2.0.0", with: "1.0.0")
+        let downgradePreview = try host.previewUserscript(content: candidateV1)
+        XCTAssertTrue(downgradePreview.willOverwriteExisting)
+        XCTAssertEqual(downgradePreview.existingFilename, installed.filename)
+        XCTAssertEqual(downgradePreview.existingVersion, "2.0.0")
+        XCTAssertTrue(downgradePreview.isDowngrade)
+
+        // 6. 卸载扩展时同步回收工具栏 unpinnedExtensionIDs 中的孤儿 UUID
+        let session = try makeSession(name: "卸载偏好回收回归")
+        let extDir = try makeExtensionSource(
+            folderName: "unpin-cleanup-ext",
+            manifest: #"{"manifest_version":3,"name":"Unpin Cleanup","version":"1.0.0"}"#
+        )
+        let record = try workspace.importExtension(from: extDir)
+        session.setExtensionPinnedToToolbar(false, for: record.id)
+        XCTAssertTrue(session.unpinnedExtensionIDs.contains(record.id))
+        try await session.uninstallExtension(id: record.id)
+        XCTAssertFalse(session.unpinnedExtensionIDs.contains(record.id), "彻底卸载扩展后应清理 unpinnedExtensionIDs 中的孤儿 UUID")
     }
 }

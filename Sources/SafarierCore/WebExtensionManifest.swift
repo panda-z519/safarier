@@ -78,6 +78,9 @@ public struct WebExtensionManifest: Equatable, Sendable {
         )
     }
 
+    /// 单条 `manifest.json` 允许读取的最大字节数（4 MB），防止异常超大清单引发 OOM。
+    public static let maxManifestFileBytes: Int = 4 * 1024 * 1024
+
     /// 从扩展资源根目录加载并校验 `manifest.json`。
     /// - Parameters:
     ///   - resourceRoot: 包含 `manifest.json` 的扩展根目录。
@@ -95,10 +98,22 @@ public struct WebExtensionManifest: Equatable, Sendable {
             throw WorkspaceError.invalidExtensionManifest
         }
 
+        let resolvedManifestURL = manifestURL.resolvingSymlinksInPath()
+        guard let values = try? resolvedManifestURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true,
+              let fileSize = values.fileSize,
+              fileSize > 0,
+              fileSize <= maxManifestFileBytes else {
+            throw WorkspaceError.invalidExtensionManifest
+        }
+
         let rawData: Data
         do {
-            rawData = try Data(contentsOf: manifestURL)
+            rawData = try Data(contentsOf: resolvedManifestURL)
         } catch {
+            throw WorkspaceError.invalidExtensionManifest
+        }
+        guard rawData.count <= maxManifestFileBytes else {
             throw WorkspaceError.invalidExtensionManifest
         }
 
@@ -211,8 +226,17 @@ public struct WebExtensionManifest: Equatable, Sendable {
     /// 读取指定扩展资源目录的 `manifest.json`，安全解析最合适的本地图标文件 URL。
     public static func resolveBestIconURL(in resourceRoot: URL) -> URL? {
         let manifestURL = resourceRoot.appendingPathComponent("manifest.json")
-        guard FileSystemSecurity.isWithinCanonicalRoot(manifestURL, root: resourceRoot),
-              let rawData = try? Data(contentsOf: manifestURL) else {
+        guard FileSystemSecurity.isWithinCanonicalRoot(manifestURL, root: resourceRoot) else {
+            return nil
+        }
+        let resolvedURL = manifestURL.resolvingSymlinksInPath()
+        guard let values = try? resolvedURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true,
+              let fileSize = values.fileSize,
+              fileSize > 0,
+              fileSize <= maxManifestFileBytes,
+              let rawData = try? Data(contentsOf: resolvedURL),
+              rawData.count <= maxManifestFileBytes else {
             return nil
         }
         let cleaned = strippingUTF8BOM(rawData)
@@ -409,15 +433,18 @@ public struct WebExtensionManifest: Equatable, Sendable {
         let requiredSet = Set(permissions)
         let optionalSet = Set(optionalPermissions)
 
-        // 1. 静态检查 manifest 顶层声明的 Chrome 专属入口（chrome_url_overrides.newtab 已由浏览器原生支持，不记作不兼容）。
+        // 1. 静态检查 manifest 顶层声明的跨浏览器专属入口（chrome_url_overrides.newtab 已由浏览器原生支持，不记作不兼容）。
         if manifest["side_panel"] != nil {
-            recordFeature("sidePanel", warning: "声明了 Chrome 侧边栏（side_panel），当前内核暂不支持侧边栏视图")
+            recordFeature("sidePanel", warning: L10n.text("声明了 Chrome 侧边栏（side_panel），当前内核暂不支持侧边栏视图"))
+        }
+        if manifest["sidebar_action"] != nil {
+            recordFeature("sidebarAction", warning: L10n.text("声明了 Firefox 侧边栏（sidebar_action），当前内核暂不支持侧边栏视图"))
         }
         if manifest["offscreen"] != nil {
-            recordFeature("offscreen", warning: "声明了离屏文档（offscreen），当前内核暂不支持离屏文档")
+            recordFeature("offscreen", warning: L10n.text("声明了离屏文档（offscreen），当前内核暂不支持离屏文档"))
         }
         if manifest["devtools_page"] != nil {
-            recordFeature("devtools", warning: "声明了开发者工具面板（devtools_page），当前内核暂不支持开发者工具扩展")
+            recordFeature("devtools", warning: L10n.text("声明了开发者工具面板（devtools_page），当前内核暂不支持开发者工具扩展"))
         }
 
         // 2. 复用单一权威清单静态检查 permissions / optional_permissions 中的非支持权限。
@@ -432,13 +459,13 @@ public struct WebExtensionManifest: Equatable, Sendable {
             }
         }
 
-        // 3. 检查 nativeMessaging（内置支持 Userscripts 原生宿主时不记作缺失能力）。
-        let hasBuiltInNativeHost = requiresNativeHost && UserscriptsNativeHost.isUserscriptsExtensionName(resolvedName)
+        // 3. 检查 nativeMessaging（仅对严格匹配官方内置 Userscripts 宿主的扩展放行，杜绝第三方扩展借包含子串冒充）。
+        let hasBuiltInNativeHost = requiresNativeHost && UserscriptsNativeHost.isBuiltInUserscriptsHostExtension(logicalID: nil, name: resolvedName)
         if requiresNativeHost && !hasBuiltInNativeHost {
-            recordFeature("nativeMessaging", warning: "声明了本机原生消息通信（nativeMessaging），缺少外部原生宿主时功能可能受限")
+            recordFeature("nativeMessaging", warning: L10n.text("声明了本机原生消息通信（nativeMessaging），缺少外部原生宿主时功能可能受限"))
         }
 
-        // 4. 对声明了 declarativeNetRequest 的扩展轻量扫描静态规则与后台脚本，提前识别 WebKit 不支持的 Chrome 专属 Client Hints 请求头。
+        // 4. 对声明了 declarativeNetRequest 的扩展扫描静态规则 JSON 与后台脚本，提前识别 WebKit 不支持的 Chrome 专属 Client Hints 请求头。
         let declaresDNR = requiredSet.contains("declarativeNetRequest")
             || requiredSet.contains("declarativeNetRequestWithHostAccess")
             || optionalSet.contains("declarativeNetRequest")
@@ -447,7 +474,7 @@ public struct WebExtensionManifest: Equatable, Sendable {
         if declaresDNR && detectsUnsupportedSecChUaHeaderRules(in: manifest, resourceRoot: resourceRoot) {
             recordFeature(
                 "declarativeNetRequest.secChUaHeaders",
-                warning: "网络规则引用了 Chrome 专属请求头（Sec-CH-UA*），WebKit 内核不识别此类请求头，可能导致后台规则加载失败"
+                warning: L10n.text("网络规则引用了 Chrome 专属请求头（Sec-CH-UA*），WebKit 内核不识别此类请求头，可能导致后台规则加载失败")
             )
         }
 
@@ -458,7 +485,7 @@ public struct WebExtensionManifest: Equatable, Sendable {
         let hasOptionsUI = manifest["options_ui"] != nil || manifest["options_page"] != nil
         let hasStandardCore = hasContentScripts || hasDeclarativeNetRequest || hasActionUI || hasOptionsUI || hasOverrideNewTab
 
-        if !hasStandardCore && (manifest["devtools_page"] != nil || manifest["side_panel"] != nil) {
+        if !hasStandardCore && (manifest["devtools_page"] != nil || manifest["side_panel"] != nil || manifest["sidebar_action"] != nil) {
             hasBlockingUnsupportedRequirement = true
         }
         if requiredSet.contains("nativeMessaging") && !hasBuiltInNativeHost && !hasContentScripts && !hasDeclarativeNetRequest {
@@ -488,42 +515,65 @@ public struct WebExtensionManifest: Equatable, Sendable {
     )
 
     private static let maxCompatibilityScanFileBytes = 256 * 1024
+    private static let maxDNRRuleJSONScanBytes = 8 * 1024 * 1024
+    private static let quotedSecChUaHeaderRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"["'`]sec-ch-ua[a-z0-9\-]*["'`]"#,
+        options: [.caseInsensitive]
+    )
 
-    /// 轻量扫描声明的静态规则文件与后台脚本中是否包含 `Sec-CH-UA*` 请求头修改规则（单文件上限 256 KB，严格限制在扩展根目录内）。
+    /// 扫描声明的静态规则 JSON 与后台脚本中是否包含 `Sec-CH-UA*` 请求头修改规则：
+    /// - 静态 DNR 规则集优先采用结构化 JSON 解析 `action.requestHeaders[].header` / `responseHeaders[].header`（上限 8 MB），避免 256 KB 截断漏检与注释误报；
+    /// - 后台脚本轻量扫描动态规则调用上下文与引号包裹的 `sec-ch-ua*` 请求头字面量（单文件上限 256 KB）。
     private static func detectsUnsupportedSecChUaHeaderRules(
         in manifest: [String: Any],
         resourceRoot: URL
     ) -> Bool {
-        var candidateRelativePaths: [String] = []
+        var visited = Set<String>()
 
+        // 1. 结构化解析声明的静态 DNR 规则集 JSON（最多扫描前 16 个规则集，单文件上限 8 MB）
         if let dnr = manifest["declarative_net_request"] as? [String: Any],
            let ruleResources = dnr["rule_resources"] as? [[String: Any]] {
-            for resource in ruleResources.prefix(8) {
-                if let path = resource["path"] as? String {
-                    candidateRelativePaths.append(path)
+            for resource in ruleResources.prefix(16) {
+                guard let rawPath = resource["path"] as? String,
+                      let resolvedURL = safeResolvedFileURL(rawPath, inside: resourceRoot, visited: &visited),
+                      let values = try? resolvedURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                      values.isRegularFile == true,
+                      let fileSize = values.fileSize,
+                      fileSize > 0,
+                      fileSize <= maxDNRRuleJSONScanBytes,
+                      let data = try? Data(contentsOf: resolvedURL) else {
+                    continue
+                }
+                let cleaned = strippingUTF8BOM(data)
+                if let rules = (try? JSONSerialization.jsonObject(with: cleaned)) as? [[String: Any]] {
+                    if dnrRulesContainUnsupportedSecChUaHeader(rules) {
+                        return true
+                    }
+                    continue
+                }
+                // JSON 语法异常但文件较小，回退轻量文本检查（要求存在结构化键与引号包裹头名）
+                if fileSize <= maxCompatibilityScanFileBytes,
+                   let content = String(data: cleaned, encoding: .utf8),
+                   scriptContentContainsSecChUaHeaderRule(content) {
+                    return true
                 }
             }
         }
+
+        // 2. 轻量扫描后台脚本中是否动态注册了包含 Sec-CH-UA* 的 modifyHeaders 规则
+        var backgroundPaths: [String] = []
         if let background = manifest["background"] as? [String: Any] {
             if let worker = background["service_worker"] as? String {
-                candidateRelativePaths.append(worker)
+                backgroundPaths.append(worker)
             }
             if let scripts = background["scripts"] as? [String] {
-                candidateRelativePaths.append(contentsOf: scripts.prefix(4))
+                backgroundPaths.append(contentsOf: scripts.prefix(4))
             }
         }
 
-        var visited = Set<String>()
-        for rawPath in candidateRelativePaths {
-            guard let fileURL = validatedIconURL(rawPath, inside: resourceRoot) else {
-                continue
-            }
-            let resolvedURL = fileURL.resolvingSymlinksInPath()
-            guard FileSystemSecurity.isWithinCanonicalRoot(resolvedURL, root: resourceRoot),
-                  visited.insert(resolvedURL.path).inserted else {
-                continue
-            }
-            guard let values = try? resolvedURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+        for rawPath in backgroundPaths {
+            guard let resolvedURL = safeResolvedFileURL(rawPath, inside: resourceRoot, visited: &visited),
+                  let values = try? resolvedURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
                   values.isRegularFile == true,
                   let fileSize = values.fileSize,
                   fileSize > 0,
@@ -532,16 +582,62 @@ public struct WebExtensionManifest: Equatable, Sendable {
                   let content = String(data: strippingUTF8BOM(data), encoding: .utf8) else {
                 continue
             }
-            let lowered = content.lowercased()
-            let hasHeaderRuleContext = lowered.contains("modifyheaders")
-                || lowered.contains("requestheaders")
-                || lowered.contains("updatedynamicrules")
-                || lowered.contains("updatesessionrules")
-            if hasHeaderRuleContext && lowered.contains("sec-ch-ua") {
+            if scriptContentContainsSecChUaHeaderRule(content) {
                 return true
             }
         }
         return false
+    }
+
+    private static func safeResolvedFileURL(
+        _ rawPath: String,
+        inside resourceRoot: URL,
+        visited: inout Set<String>
+    ) -> URL? {
+        guard let fileURL = validatedIconURL(rawPath, inside: resourceRoot) else {
+            return nil
+        }
+        let resolvedURL = fileURL.resolvingSymlinksInPath()
+        guard FileSystemSecurity.isWithinCanonicalRoot(resolvedURL, root: resourceRoot),
+              visited.insert(resolvedURL.path).inserted else {
+            return nil
+        }
+        return resolvedURL
+    }
+
+    private static func dnrRulesContainUnsupportedSecChUaHeader(_ rules: [[String: Any]]) -> Bool {
+        for rule in rules {
+            guard let action = rule["action"] as? [String: Any] else { continue }
+            if let type = action["type"] as? String, type.caseInsensitiveCompare("modifyHeaders") != .orderedSame {
+                continue
+            }
+            for headerListKey in ["requestHeaders", "responseHeaders"] {
+                guard let headers = action[headerListKey] as? [[String: Any]] else { continue }
+                for item in headers {
+                    if let headerName = item["header"] as? String,
+                       headerName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("sec-ch-ua") {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private static func scriptContentContainsSecChUaHeaderRule(_ content: String) -> Bool {
+        let lowered = content.lowercased()
+        let hasRuleAPIContext = lowered.contains("modifyheaders")
+            || lowered.contains("requestheaders")
+            || lowered.contains("updatedynamicrules")
+            || lowered.contains("updatesessionrules")
+        guard hasRuleAPIContext, lowered.contains("sec-ch-ua") else {
+            return false
+        }
+        if let regex = quotedSecChUaHeaderRegex {
+            let range = NSRange(content.startIndex..., in: content)
+            return regex.firstMatch(in: content, options: [], range: range) != nil
+        }
+        return true
     }
 
     private static func isUnresolvedMessagePlaceholder(_ value: String) -> Bool {

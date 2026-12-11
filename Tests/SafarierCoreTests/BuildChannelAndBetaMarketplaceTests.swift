@@ -134,6 +134,75 @@ final class BuildChannelAndBetaMarketplaceTests: XCTestCase {
         } else {
             XCTFail("应触发升级防回归置灰，实际为 \(state)")
         }
+
+        // 全 5 态完整核对：.notInstalled / .installed / .upgradeAvailable / .nativeSafariInstalled（含 zip/unpacked 不误判原生 Safari）
+        let zipInstalled = SafarierExtensionRecord(
+            name: "Clean Tool",
+            version: "1.0.0",
+            manifestVersion: 3,
+            logicalID: "chromium:cleantool",
+            sourceKind: "zip"
+        )
+        let cleanToolV1 = BetaMarketExtensionItem(
+            id: "mk-clean-1",
+            logicalID: "chromium:cleantool",
+            canonicalKey: "clean-tool",
+            name: "Clean Tool",
+            version: "1.0.0",
+            origin: .openSource,
+            category: .efficiency,
+            sourceLabel: "开源",
+            descriptionText: "",
+            iconSymbol: "CT",
+            iconTintHex: "#0F766E",
+            evaluation: BetaCompatibilityEvaluation(verdict: .compatible)
+        )
+        let cleanToolV2 = BetaMarketExtensionItem(
+            id: "mk-clean-2",
+            logicalID: "chromium:cleantool",
+            canonicalKey: "clean-tool",
+            name: "Clean Tool",
+            version: "2.0.0",
+            origin: .openSource,
+            category: .efficiency,
+            sourceLabel: "开源",
+            descriptionText: "",
+            iconSymbol: "CT",
+            iconTintHex: "#0F766E",
+            evaluation: BetaCompatibilityEvaluation(verdict: .compatible)
+        )
+        XCTAssertEqual(BetaExtensionCompatibilityGate.resolveInstallState(for: cleanToolV1, in: []), .notInstalled)
+        XCTAssertEqual(BetaExtensionCompatibilityGate.resolveInstallState(for: cleanToolV1, in: [zipInstalled]), .installed(zipInstalled))
+        XCTAssertEqual(
+            BetaExtensionCompatibilityGate.resolveInstallState(for: cleanToolV2, in: [zipInstalled]),
+            .upgradeAvailable(installed: zipInstalled, newVersion: "2.0.0")
+        )
+
+        // unpacked 同样不得误判为原生 Safari
+        let unpackedInstalled = SafarierExtensionRecord(
+            name: "Clean Tool",
+            version: "1.0.0",
+            manifestVersion: 3,
+            logicalID: "chromium:cleantool",
+            sourceKind: "unpacked"
+        )
+        XCTAssertEqual(
+            BetaExtensionCompatibilityGate.resolveInstallState(for: cleanToolV2, in: [unpackedInstalled]),
+            .upgradeAvailable(installed: unpackedInstalled, newVersion: "2.0.0")
+        )
+
+        // appex 与无 sourceKind 但含原生 Bundle ID 的历史记录视为原生 Safari 版
+        let nativeBundleRecord = SafarierExtensionRecord(
+            name: "Dark Reader for Safari",
+            version: "1.0.0",
+            manifestVersion: 3,
+            logicalID: "com.example.darkreader.safari",
+            sourceKind: nil
+        )
+        XCTAssertEqual(
+            BetaExtensionCompatibilityGate.resolveInstallState(for: marketDarkReader, in: [nativeBundleRecord]),
+            .nativeSafariInstalled(nativeBundleRecord)
+        )
     }
 
     func testURLResolverAcceptsChromeEdgeOpenSourceAndRejectsUnsafeInputs() {
@@ -164,13 +233,18 @@ final class BuildChannelAndBetaMarketplaceTests: XCTestCase {
             XCTFail("应识别大小写混合的 Chrome 商店链接")
         }
 
-        // 本机/内网/IPv6 私有与映射地址拦截回归
+        // 本机/内网/IPv6 私有与映射地址拦截回归（含 Darwin 前导零绕过、TUN Fake-IP、本地 NAT64 与特殊域名）
         for blockedHost in [
             "localhost",
             "localhost.",
+            "local",
+            "localhost.localdomain",
             "foo.local",
             "127.0.0.1",
             "127.1",
+            "0177.0.0.1",
+            "012.0.0.1",
+            "0251.254.169.254",
             "2130706433",
             "0x7f000001",
             "10.0.0.1",
@@ -179,6 +253,8 @@ final class BuildChannelAndBetaMarketplaceTests: XCTestCase {
             "192.168.1.2",
             "100.64.0.1",
             "169.254.169.254",
+            "198.18.0.1",
+            "198.19.255.254",
             "::1",
             "[::1]",
             "::",
@@ -187,6 +263,7 @@ final class BuildChannelAndBetaMarketplaceTests: XCTestCase {
             "fe80::1%en0",
             "fec0::1",
             "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
             "::ffff:127.0.0.1",
             "::ffff:192.168.0.5",
         ] {
@@ -196,8 +273,39 @@ final class BuildChannelAndBetaMarketplaceTests: XCTestCase {
             XCTAssertFalse(BetaMarketURLResolver.isDisallowedLocalOrPrivateHost(allowedHost), "不应误拦公网地址：\(allowedHost)")
         }
 
+        // 图标白名单与重定向 CDN 白名单契约
+        for allowedIcon in ["addons.mozilla.org", "addons.cdn.mozilla.net", "scriptcat.org", "cdn.scriptcat.org"] {
+            XCTAssertTrue(BetaMarketURLResolver.isAllowedIconHost(allowedIcon), "应放行官方图标主机：\(allowedIcon)")
+        }
+        for blockedIcon in ["evil-scriptcat.org", "attacker.example.com", "127.0.0.1", "0177.0.0.1", "198.18.0.1"] {
+            XCTAssertFalse(BetaMarketURLResolver.isAllowedIconHost(blockedIcon), "应拒绝非官方或私网图标主机：\(blockedIcon)")
+        }
+        for allowedRedirect in [
+            "clients2.google.com",
+            "clients2.googleusercontent.com",
+            "edge.microsoft.com",
+            "msedgeextensions.sf.tlu.dl.delivery.mp.microsoft.com",
+            "addons.mozilla.org",
+            "addons.cdn.mozilla.net",
+            "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+            "raw.githubusercontent.com",
+            "codeload.github.com",
+            "scriptcat.org",
+            "greasyfork.org",
+            "update.greasyfork.org",
+            "openuserjs.org",
+        ] {
+            XCTAssertTrue(BetaMarketURLResolver.isAllowedRedirectHost(allowedRedirect), "应放行官方重定向主机：\(allowedRedirect)")
+        }
+        for blockedRedirect in ["evil.invalid", "0177.0.0.1", "198.18.0.1", "64:ff9b:1::1", "github.com.evil.invalid"] {
+            XCTAssertFalse(BetaMarketURLResolver.isAllowedRedirectHost(blockedRedirect), "应拒绝非官方或私网重定向主机：\(blockedRedirect)")
+        }
+
         XCTAssertNil(BetaMarketURLResolver.resolve("http://github.com/a/b/c.zip"))
-        XCTAssertNil(BetaMarketURLResolver.resolve("https://evil.example/a.zip"))
+        XCTAssertNil(BetaMarketURLResolver.resolve("https://user:pass@github.com/a/b/c.zip"))
+        XCTAssertNil(BetaMarketURLResolver.resolve("https://evil.invalid/a.zip"))
         XCTAssertNil(BetaMarketURLResolver.resolve("https://github.com/a/b/../../secret.zip"))
         XCTAssertNil(BetaMarketURLResolver.resolve("not-a-url"))
     }
@@ -252,6 +360,28 @@ final class BuildChannelAndBetaMarketplaceTests: XCTestCase {
         XCTAssertEqual(discovered[0].name, "Sample Tool")
         XCTAssertEqual(discovered[0].version, "1.2.0")
         XCTAssertEqual(discovered[0].evaluation.verdict, .compatible)
+
+        // 低系统版本门禁：全部内置条目均置为 incompatible 且剥离 downloadURL
+        let lowOSCatalog = BetaExtensionCatalog.builtInItems(osSupportsWebExtensions: false)
+        XCTAssertTrue(lowOSCatalog.allSatisfy { $0.evaluation.verdict == .incompatible && $0.downloadURL == nil })
+
+        // 本机发现：缺失/不可访问目录记入 inaccessibleDirectories，且指向外部的符号链接目录必须被拦截
+        let outsideExt = root.appendingPathComponent("outside-secret-ext", isDirectory: true)
+        try writeManifest(
+            to: outsideExt,
+            json: #"{"manifest_version":3,"name":"Escaped Ext","version":"9.9.9","action":{"default_popup":"p.html"}}"#
+        )
+        try FileManager.default.createSymbolicLink(
+            at: extRoot.appendingPathComponent("escaped-link"),
+            withDestinationURL: outsideExt
+        )
+        let missingDir = root.appendingPathComponent("does-not-exist", isDirectory: true)
+        let report = BetaLocalChromiumDiscovery.discoverWithReport(
+            inAuthorizedDirectories: [extRoot, missingDir],
+            osSupportsWebExtensions: true
+        )
+        XCTAssertEqual(report.items.count, 1, "逃逸出授权目录的符号链接扩展绝不应被扫描读取")
+        XCTAssertEqual(report.inaccessibleDirectories, [missingDir.standardizedFileURL.path])
     }
 
     func testReadOnlyImportFromStableDoesNotModifyStableWorkspace() throws {
@@ -262,8 +392,34 @@ final class BuildChannelAndBetaMarketplaceTests: XCTestCase {
         let stableWS = SafarierWorkspace(root: stableRoot)
         let betaWS = SafarierWorkspace(root: betaRoot)
 
-        let profile = Profile(name: "正式环境 01", mode: .persistent)
-        try stableWS.profiles.insert(profile)
+        // 在测试版预置一个有效代理与分组，验证保留有效外键、清理悬空外键
+        let sharedProxy = ProxySettings(name: "Shared Proxy", kind: .httpConnect, host: "proxy.example.com", port: 8080)
+        try betaWS.proxies.insert(sharedProxy)
+        let sharedGroup = ProfileGroup(name: "Shared Group")
+        try betaWS.profileGroups.insert(sharedGroup)
+
+        let danglingProxyProfile = Profile(
+            name: "悬空代理环境",
+            mode: .persistent,
+            proxyID: UUID(),
+            groupID: UUID()
+        )
+        let danglingSubProfile = Profile(
+            name: "悬空订阅环境",
+            mode: .persistent,
+            subscriptionID: UUID(),
+            nodeName: "stale-node",
+            groupID: UUID()
+        )
+        let validFKProfile = Profile(
+            name: "有效外键环境",
+            mode: .persistent,
+            proxyID: sharedProxy.id,
+            groupID: sharedGroup.id
+        )
+        try stableWS.profiles.insert(danglingProxyProfile)
+        try stableWS.profiles.insert(danglingSubProfile)
+        try stableWS.profiles.insert(validFKProfile)
 
         let extSource = base.appendingPathComponent("ext-src", isDirectory: true)
         try writeManifest(
@@ -273,19 +429,36 @@ final class BuildChannelAndBetaMarketplaceTests: XCTestCase {
         try stableWS.importOrUpgradeExtension(from: extSource)
 
         let summary = try BetaStableWorkspaceImporter.importReadOnlyFromStable(stableRoot: stableRoot, into: betaWS)
-        XCTAssertEqual(summary.importedProfiles, 1)
+        XCTAssertEqual(summary.importedProfiles, 3)
         XCTAssertEqual(summary.importedExtensions, 1)
-        XCTAssertEqual(try betaWS.profiles.all().count, 1)
+        let betaProfiles = try betaWS.profiles.all()
+        XCTAssertEqual(betaProfiles.count, 3)
         XCTAssertEqual(try betaWS.extensionRecords().count, 1)
 
-        // 修改测试版不影响正式版目录（S14），且悬空代理/分组外键已安全清理防启动崩溃
-        let imported = try XCTUnwrap(try betaWS.profiles.all().first)
-        XCTAssertNil(imported.proxyID)
-        XCTAssertNil(imported.subscriptionID)
-        XCTAssertNil(imported.groupID)
+        // 悬空代理/分组外键必须全部清零
+        let importedDanglingProxy = try XCTUnwrap(betaProfiles.first { $0.id == danglingProxyProfile.id })
+        XCTAssertNil(importedDanglingProxy.proxyID)
+        XCTAssertNil(importedDanglingProxy.groupID)
+
+        // 悬空订阅/节点名/分组外键必须全部清零
+        let importedDanglingSub = try XCTUnwrap(betaProfiles.first { $0.id == danglingSubProfile.id })
+        XCTAssertNil(importedDanglingSub.subscriptionID)
+        XCTAssertNil(importedDanglingSub.nodeName)
+        XCTAssertNil(importedDanglingSub.groupID)
+
+        // 测试版已存在的有效外键必须保留
+        let importedValid = try XCTUnwrap(betaProfiles.first { $0.id == validFKProfile.id })
+        XCTAssertEqual(importedValid.proxyID, sharedProxy.id)
+        XCTAssertEqual(importedValid.groupID, sharedGroup.id)
+
+        // 同目录传入必须短路返回 (0, 0)
+        let sameDirSummary = try BetaStableWorkspaceImporter.importReadOnlyFromStable(stableRoot: betaRoot, into: betaWS)
+        XCTAssertEqual(sameDirSummary, BetaStableImportSummary(importedProfiles: 0, importedExtensions: 0))
+
+        // 修改测试版不影响正式版目录（S14）
         try betaWS.profiles.insert(Profile(name: "仅测试版新建", mode: .persistent))
-        XCTAssertEqual(try stableWS.profiles.all().count, 1)
-        XCTAssertEqual(try betaWS.profiles.all().count, 2)
+        XCTAssertEqual(try stableWS.profiles.all().count, 3)
+        XCTAssertEqual(try betaWS.profiles.all().count, 4)
     }
 
     func testRemoteCatalogStripsLocalPathAndRejectsUntrustedDownloadHost() throws {
@@ -302,8 +475,29 @@ final class BuildChannelAndBetaMarketplaceTests: XCTestCase {
             "descriptionText": "desc",
             "iconSymbol": "OK",
             "iconTintHex": "#15803D",
+            "iconImageURL": "https://attacker.invalid/pixel.png",
             "downloadURL": "https://github.com/org/repo/releases/download/v1/ext.zip",
             "localPath": "/etc/passwd",
+            "permissionsSummary": [],
+            "evaluation": {
+              "verdict": "compatible",
+              "coreCapabilities": [],
+              "degradedCapabilities": [],
+              "requiresNativeHost": false,
+              "layers": []
+            }
+          },
+          {
+            "id": "r-unknown-enum",
+            "logicalID": "future:x",
+            "name": "Future Category Item",
+            "version": "1.0.0",
+            "origin": "futureStore",
+            "category": "quantum",
+            "sourceLabel": "Future",
+            "descriptionText": "unknown enum should be skipped",
+            "iconSymbol": "FU",
+            "iconTintHex": "#111111",
             "permissionsSummary": [],
             "evaluation": {
               "verdict": "compatible",
@@ -324,7 +518,7 @@ final class BuildChannelAndBetaMarketplaceTests: XCTestCase {
             "descriptionText": "desc",
             "iconSymbol": "EV",
             "iconTintHex": "#000000",
-            "downloadURL": "https://evil.example/ext.zip",
+            "downloadURL": "https://evil.invalid/ext.zip",
             "permissionsSummary": [],
             "evaluation": {
               "verdict": "compatible",
@@ -337,9 +531,10 @@ final class BuildChannelAndBetaMarketplaceTests: XCTestCase {
         ]
         """
         let parsed = try BetaExtensionCatalog.parseRemoteCatalog(from: Data(injectedJSON.utf8))
-        XCTAssertEqual(parsed.count, 1)
+        XCTAssertEqual(parsed.count, 1, "未知枚举条目与非白名单下载主机应被逐条跳过，不影响其余有效条目")
         XCTAssertEqual(parsed[0].id, "r1")
         XCTAssertNil(parsed[0].localPath, "远端清单绝不允许注入本机路径")
+        XCTAssertNil(parsed[0].iconImageURL, "非官方图标域名必须剥离为 nil")
     }
 
     func testAMOSearchParserPrechecksPermissionsAndBlocksIncompatibleDownload() throws {
@@ -397,15 +592,50 @@ final class BuildChannelAndBetaMarketplaceTests: XCTestCase {
           ]
         }
         """
-        let items = try BetaAMOExtensionClient.parseSearchResponse(from: Data(amoJSON.utf8), osSupportsWebExtensions: true)
+        let items = try BetaAMOExtensionClient.parseSearchResponse(
+            from: Data(amoJSON.utf8),
+            osSupportsWebExtensions: true,
+            languageCode: "zh-Hans"
+        )
         XCTAssertEqual(items.count, 3)
 
         XCTAssertEqual(items[0].name, "干净阅读器")
         XCTAssertEqual(items[0].origin, .amo)
         XCTAssertEqual(items[0].evaluation.verdict, .compatible)
         XCTAssertEqual(items[0].ratingText, "4.8")
+        XCTAssertEqual(items[0].usersCountText, "12.5万+")
         XCTAssertNotNil(items[0].downloadURL)
         XCTAssertEqual(items[0].iconImageURL, "https://addons.mozilla.org/user-media/addon_icons/1/1001-64.png")
+
+        let enItems = try BetaAMOExtensionClient.parseSearchResponse(
+            from: Data(amoJSON.utf8),
+            osSupportsWebExtensions: true,
+            languageCode: "en"
+        )
+        XCTAssertEqual(enItems[0].name, "Clean Reader")
+        XCTAssertEqual(enItems[0].usersCountText, "125K+")
+
+        // AMO searchURL 按语言动态生成 lang 参数
+        XCTAssertTrue(BetaAMOExtensionClient.searchURL(query: "dark", languageCode: "en")?.absoluteString.contains("lang=en-US") == true)
+        XCTAssertTrue(BetaAMOExtensionClient.searchURL(query: "dark", languageCode: "ru")?.absoluteString.contains("lang=ru") == true)
+        XCTAssertTrue(BetaAMOExtensionClient.searchURL(query: "dark", languageCode: "zh-Hans")?.absoluteString.contains("lang=zh-CN") == true)
+
+        // AMO 远程预检 nativeMessaging 口径统一：Userscripts 放行、必选阻断、可选降级
+        let userscriptsNativeEval = BetaAMOExtensionClient.evaluateRemotePermissions(
+            requiredPermissions: ["nativeMessaging", "tabs"],
+            optionalPermissions: [],
+            extensionName: "Userscripts",
+            osSupportsWebExtensions: true
+        )
+        XCTAssertEqual(userscriptsNativeEval.verdict, .compatible)
+        let optionalNativeEval = BetaAMOExtensionClient.evaluateRemotePermissions(
+            requiredPermissions: ["storage"],
+            optionalPermissions: ["nativeMessaging"],
+            extensionName: "Helper",
+            osSupportsWebExtensions: true
+        )
+        XCTAssertEqual(optionalNativeEval.verdict, .partial)
+        XCTAssertTrue(optionalNativeEval.requiresNativeHost)
 
         XCTAssertEqual(items[1].evaluation.verdict, .partial)
         XCTAssertFalse(items[1].evaluation.degradedCapabilities.isEmpty)
@@ -483,7 +713,34 @@ final class BuildChannelAndBetaMarketplaceTests: XCTestCase {
         )
         XCTAssertNil(BetaUserscriptURLResolver.resolveScriptDownloadURL("https://github.com/org/repo/tree/main/demo.user.js"))
         XCTAssertNil(BetaUserscriptURLResolver.resolveScriptDownloadURL("http://scriptcat.org/scripts/code/522/script.user.js"))
-        XCTAssertNil(BetaUserscriptURLResolver.resolveScriptDownloadURL("https://evil.example/a.user.js"))
+        XCTAssertNil(BetaUserscriptURLResolver.resolveScriptDownloadURL("https://user:pass@scriptcat.org/scripts/code/522/script.user.js"))
+        XCTAssertNil(BetaUserscriptURLResolver.resolveScriptDownloadURL("https://evil.invalid/a.user.js"))
+
+        // ScriptCat 非白名单 / 私网图标必须被剥离为 nil
+        let evilIconScriptCatJSON = """
+        {
+          "code": 0,
+          "data": {
+            "list": [
+              {
+                "id": 901,
+                "name": "Third Party Icon Script",
+                "script": { "version": "1.0", "meta_json": { "icon": ["https://tracker.invalid/icon.png"] } }
+              },
+              {
+                "id": 902,
+                "name": "Private Icon Script",
+                "script": { "version": "1.0", "meta_json": { "icon": ["https://0177.0.0.1/icon.png"] } }
+              }
+            ]
+          }
+        }
+        """
+        let sanitizedScripts = try BetaScriptCatClient.parseListResponse(from: Data(evilIconScriptCatJSON.utf8), languageCode: "en")
+        XCTAssertEqual(sanitizedScripts.count, 2)
+        XCTAssertNil(sanitizedScripts[0].iconImageURL)
+        XCTAssertNil(sanitizedScripts[1].iconImageURL)
+        XCTAssertEqual(sanitizedScripts[0].author, L10n.text("社区作者"))
 
         // UserscriptsNativeHost 原子安装与非法脚本拦截
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("BetaUserscriptInstall-\(UUID().uuidString)", isDirectory: true)
@@ -493,7 +750,7 @@ final class BuildChannelAndBetaMarketplaceTests: XCTestCase {
         let validScript = """
         // ==UserScript==
         // @name         Demo Helper
-        // @namespace    https://safarier.test/demo
+        // @namespace    https://example.com/demo
         // @version      1.0.0
         // @description  Clean demo script
         // @match        https://example.com/*
@@ -513,6 +770,86 @@ final class BuildChannelAndBetaMarketplaceTests: XCTestCase {
 
         // 非法无头脚本必须拒绝
         XCTAssertThrowsError(try host.installUserscript(content: "alert('not a userscript');"))
+    }
+
+    func testLocalizedCompactCountsChannelGateAndSettingsStoreCorruptionProtection() throws {
+        // 1. 多语种用户数/安装量精确格式化（消除 10 倍量纲错位）
+        XCTAssertEqual(BetaAMOExtensionClient.formatCompactUsers(15_000, languageCode: "zh-Hans"), "1.5万+")
+        XCTAssertEqual(BetaAMOExtensionClient.formatCompactUsers(15_000, languageCode: "en"), "15K+")
+        XCTAssertEqual(BetaAMOExtensionClient.formatCompactUsers(15_000, languageCode: "ru"), "15 тыс.+")
+
+        XCTAssertEqual(BetaAMOExtensionClient.formatCompactUsers(1_800_000, languageCode: "zh-Hans"), "180万+")
+        XCTAssertEqual(BetaAMOExtensionClient.formatCompactUsers(1_800_000, languageCode: "en"), "1.8M+")
+        XCTAssertEqual(BetaAMOExtensionClient.formatCompactUsers(1_800_000, languageCode: "ru"), "1.8 млн+")
+
+        XCTAssertEqual(BetaScriptCatClient.formatInstallCount(15_000, languageCode: "zh-Hans"), "1.5万+")
+        XCTAssertEqual(BetaScriptCatClient.formatInstallCount(15_000, languageCode: "en"), "15K+")
+        XCTAssertEqual(BetaScriptCatClient.formatInstallCount(15_000, languageCode: "ru"), "15 тыс.+")
+
+        XCTAssertEqual(BetaScriptCatClient.formatInstallCount(1_800_000, languageCode: "zh-Hans"), "180万+")
+        XCTAssertEqual(BetaScriptCatClient.formatInstallCount(1_800_000, languageCode: "en"), "1.8M+")
+        XCTAssertEqual(BetaScriptCatClient.formatInstallCount(1_800_000, languageCode: "ru"), "1.8 млн+")
+        XCTAssertEqual(BetaAMOExtensionClient.formatCompactUsers(150_000_000, languageCode: "zh-Hans"), "1.5亿+")
+
+        // 2. 渠道统一判定门控（严格忽略 +build 构建元数据，与 SemanticVersion 语义一致）
+        XCTAssertTrue(BetaChannelGate.isBetaVersion("1.5.22-beta.2"))
+        XCTAssertTrue(BetaChannelGate.isBetaVersion("1.5.22-beta.2+build.1"))
+        XCTAssertTrue(BetaChannelGate.isBetaVersion("2.0.0-alpha.1"))
+        XCTAssertTrue(BetaChannelGate.isBetaVersion("1.6.0-rc.1"))
+        XCTAssertFalse(BetaChannelGate.isBetaVersion("1.5.22"))
+        XCTAssertFalse(BetaChannelGate.isBetaVersion("1.5.22+build-1"))
+        XCTAssertFalse(BetaChannelGate.isBetaVersion("1.5.22+beta"))
+        XCTAssertFalse(BetaChannelGate.isBetaVersion(""))
+
+        // 3. BetaMarketplaceSettings 缺字段解码容错与损坏文件防静默覆写
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("BetaSettingsStore-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = BetaMarketplaceSettingsStore(workspaceRoot: root)
+
+        // 首次不存在 → .notFound
+        if case .notFound(let def) = store.loadResult() {
+            XCTAssertFalse(def.isEnabled)
+            XCTAssertEqual(def.ruleBaselineVersion, BetaMarketplaceSettings.defaultRuleBaselineVersion)
+        } else {
+            XCTFail("首次不存在应返回 .notFound")
+        }
+
+        // 缺少部分字段的历史精简 JSON 应安全解码并补齐默认值
+        try FileSystemSecurity.writePrivateAtomically(Data(#"{"isEnabled":true}"#.utf8), to: store.fileURL)
+        if case .loaded(let partialSettings) = store.loadResult() {
+            XCTAssertTrue(partialSettings.isEnabled)
+            XCTAssertFalse(partialSettings.hasAcceptedBetaNotice)
+            XCTAssertTrue(partialSettings.authorizedLocalDirectories.isEmpty)
+            XCTAssertEqual(partialSettings.ruleBaselineVersion, BetaMarketplaceSettings.defaultRuleBaselineVersion)
+        } else {
+            XCTFail("缺字段 JSON 应兼容解码返回 .loaded")
+        }
+
+        // 损坏文件 → loadResult 返回 .corrupted 且原文件完好；默认 save 拒绝静默覆写；显式 forceOverwriteCorrupted 先备份 .corrupted 再覆盖
+        let corruptPayload = Data("{broken-json".utf8)
+        try FileSystemSecurity.writePrivateAtomically(corruptPayload, to: store.fileURL)
+        if case .corrupted(let fallback, _) = store.loadResult() {
+            XCTAssertFalse(fallback.isEnabled)
+        } else {
+            XCTFail("损坏文件应返回 .corrupted")
+        }
+        XCTAssertEqual(try Data(contentsOf: store.fileURL), corruptPayload, "读取损坏文件绝不得修改原文件")
+
+        XCTAssertThrowsError(try store.save(BetaMarketplaceSettings(isEnabled: true))) { error in
+            XCTAssertEqual(error as? BetaMarketplaceSettingsStoreError, .corruptedExistingFile)
+        }
+        XCTAssertEqual(try Data(contentsOf: store.fileURL), corruptPayload, "拒绝静默覆写后原损坏文件必须保持完整")
+
+        try store.save(BetaMarketplaceSettings(isEnabled: true, hasAcceptedBetaNotice: true), forceOverwriteCorrupted: true)
+        let backupURL = store.fileURL.appendingPathExtension("corrupted")
+        XCTAssertEqual(try Data(contentsOf: backupURL), corruptPayload)
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: backupURL.path)[.posixPermissions] as? Int, 0o600)
+        if case .loaded(let recovered) = store.loadResult() {
+            XCTAssertTrue(recovered.isEnabled)
+            XCTAssertTrue(recovered.hasAcceptedBetaNotice)
+        } else {
+            XCTFail("显式强制覆写后应可正常加载新配置")
+        }
     }
 
     private func writeManifest(to directory: URL, json: String) throws {

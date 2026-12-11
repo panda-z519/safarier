@@ -447,8 +447,10 @@ final class ExtensionVersionAndSecurityTests: XCTestCase {
     }
 
     func testWebExtensionUnsupportedAPISingleSourceOfTruth() {
-        XCTAssertEqual(WebExtensionUnsupportedAPI.runtimeAPINames.count, 17)
+        XCTAssertEqual(WebExtensionUnsupportedAPI.runtimeAPINames.count, 19)
         XCTAssertTrue(WebExtensionUnsupportedAPI.runtimeAPINames.contains("sidePanel"))
+        XCTAssertTrue(WebExtensionUnsupportedAPI.runtimeAPINames.contains("sidebarAction"))
+        XCTAssertTrue(WebExtensionUnsupportedAPI.runtimeAPINames.contains("userScripts"))
         XCTAssertTrue(WebExtensionUnsupportedAPI.runtimeAPINames.contains("proxy"))
         XCTAssertFalse(WebExtensionUnsupportedAPI.runtimeAPINames.contains("webRequestBlocking"), "webRequestBlocking 为权限声明而非 JS 命名空间")
         XCTAssertTrue(WebExtensionUnsupportedAPI.descriptors.contains(where: { $0.name == "webRequestBlocking" && $0.blockingWhenRequired }))
@@ -483,7 +485,269 @@ final class ExtensionVersionAndSecurityTests: XCTestCase {
         XCTAssertEqual(manifest.compatibility.warnings.count, 2, "同能力（side_panel + sidePanel）必须合并为 1 条说明，不得重复膨胀")
     }
 
+    func testCrossBrowserCRX2CRX3XPIGateSymlinkZipSlipAndZeroStagingLeak() throws {
+        let root = try makeTempDirectory("cross-browser-archive-security")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
+
+        let manifestBytes = Data(#"{"manifest_version":3,"name":"Cross Archive Ext","version":"1.0.0","action":{"default_popup":"p.html"}}"#.utf8)
+        let validZIP = makeStoredZIP([
+            .file("manifest.json", manifestBytes),
+            .file("p.html", Data("<html>ok</html>".utf8)),
+        ])
+
+        // 1. CRX2 正向解压入库（仅 allowCrossBrowserArchives: true 放行，正式版默认 false 拒绝）
+        let crx2Data = makeCRX2(zipPayload: validZIP)
+        let crx2URL = root.appendingPathComponent("valid-v2.crx")
+        try crx2Data.write(to: crx2URL)
+        XCTAssertThrowsError(try workspace.importOrUpgradeExtension(from: crx2URL, allowCrossBrowserArchives: false)) { error in
+            XCTAssertEqual(error as? WorkspaceError, .invalidExtensionManifest)
+        }
+        let importedCRX2 = try workspace.importOrUpgradeExtension(
+            from: crx2URL,
+            logicalID: "chromium:crx2test",
+            sourceKindOverride: "beta-market:chrome",
+            allowCrossBrowserArchives: true,
+            rejectBuiltInChromiumApps: true
+        )
+        XCTAssertEqual(importedCRX2.action, .installed)
+        XCTAssertEqual(importedCRX2.record.name, "Cross Archive Ext")
+        XCTAssertEqual(importedCRX2.record.version, "1.0.0")
+
+        // 2. CRX3 原地升级（流式剥头）
+        let manifestV2Bytes = Data(#"{"manifest_version":3,"name":"Cross Archive Ext","version":"1.1.0","action":{"default_popup":"p.html"}}"#.utf8)
+        let crx3Data = makeCRX3(zipPayload: makeStoredZIP([
+            .file("manifest.json", manifestV2Bytes),
+            .file("p.html", Data("<html>v2</html>".utf8)),
+        ]))
+        let crx3URL = root.appendingPathComponent("valid-v3.crx")
+        try crx3Data.write(to: crx3URL)
+        let upgradedCRX3 = try workspace.importOrUpgradeExtension(
+            from: crx3URL,
+            logicalID: "chromium:crx2test",
+            sourceKindOverride: "beta-market:chrome",
+            allowCrossBrowserArchives: true,
+            rejectBuiltInChromiumApps: true
+        )
+        XCTAssertEqual(upgradedCRX3.action, .upgraded(previousVersion: "1.0.0"))
+        XCTAssertEqual(upgradedCRX3.record.version, "1.1.0")
+
+        // 3. XPI 正向解压入库
+        let xpiManifest = Data(#"{"manifest_version":3,"name":"AMO Sample Ext","version":"2.0.0","action":{"default_popup":"popup.html"}}"#.utf8)
+        let xpiURL = root.appendingPathComponent("sample.xpi")
+        try makeStoredZIP([
+            .file("manifest.json", xpiManifest),
+            .file("popup.html", Data("<html>amo</html>".utf8)),
+        ]).write(to: xpiURL)
+        let importedXPI = try workspace.importOrUpgradeExtension(
+            from: xpiURL,
+            logicalID: "amo:sample-ext",
+            sourceKindOverride: "beta-market:amo",
+            allowCrossBrowserArchives: true,
+            rejectBuiltInChromiumApps: true
+        )
+        XCTAssertEqual(importedXPI.record.name, "AMO Sample Ext")
+
+        // 4. rejectBuiltInChromiumApps: true 透传生效（主题包被拒）
+        let themeZIPURL = root.appendingPathComponent("theme.zip")
+        try makeStoredZIP([
+            .file("manifest.json", Data(#"{"manifest_version":3,"name":"Theme Only","version":"1.0","theme":{"colors":{}}}"#.utf8)),
+        ]).write(to: themeZIPURL)
+        XCTAssertThrowsError(try workspace.importOrUpgradeExtension(
+            from: themeZIPURL,
+            allowCrossBrowserArchives: true,
+            rejectBuiltInChromiumApps: true
+        )) { error in
+            XCTAssertEqual(error as? WorkspaceError, .invalidExtensionManifest)
+        }
+
+        // 5. 损坏 CRX（魔数错误、版本错误、偏移越界、负载非 PK）均拒绝且不遗留 staging 目录
+        let beforeStaging = existingImportStagingDirs()
+        let corruptedCases: [(String, Data)] = [
+            ("bad-magic.crx", Data("XXXX\u{02}\0\0\0\0\0\0\0\0\0\0\0PK".utf8)),
+            ("bad-ver.crx", Data([0x43, 0x72, 0x32, 0x34, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x4B])),
+            ("oob-header.crx", Data([0x43, 0x72, 0x32, 0x34, 0x03, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x50, 0x4B])),
+            ("non-zip-payload.crx", makeCRX3(zipPayload: Data("NOT_A_ZIP_ARCHIVE".utf8))),
+        ]
+        for (name, bytes) in corruptedCases {
+            let url = root.appendingPathComponent(name)
+            try bytes.write(to: url)
+            XCTAssertThrowsError(try ExtensionArchiveExtractor.prepareResource(from: url, allowCrossBrowserArchives: true), "应拒绝损坏归档 \(name)") { error in
+                XCTAssertEqual(error as? WorkspaceError, .invalidExtensionManifest)
+            }
+        }
+
+        // 6. 两级链式 Symlink Zip Slip 恶意包（ZIP / CRX3 / XPI）及 FIFO/Socket 特殊文件必须全面拦截
+        let chainedSymlinkZIP = makeStoredZIP([
+            .file("manifest.json", manifestBytes),
+            .unixEntry("a/b/c/l1", Data("../../..".utf8), mode: 0o120777),
+            .unixEntry("a/b/c/l1/l2", Data("../..".utf8), mode: 0o120777),
+            .file("a/b/c/l1/l2/pwned.txt", Data("escaped".utf8)),
+        ])
+        for (name, payload) in [
+            ("chained-symlink.zip", chainedSymlinkZIP),
+            ("chained-symlink.xpi", chainedSymlinkZIP),
+            ("chained-symlink.crx", makeCRX3(zipPayload: chainedSymlinkZIP)),
+        ] {
+            let url = root.appendingPathComponent(name)
+            try payload.write(to: url)
+            XCTAssertThrowsError(try ExtensionArchiveExtractor.prepareResource(from: url, allowCrossBrowserArchives: true), "应拦截链式符号链接归档 \(name)") { error in
+                XCTAssertEqual(error as? WorkspaceError, .invalidExtensionManifest)
+            }
+        }
+
+        // 单层目录内相对符号链接、FIFO、Socket 在 ZIP32 路径均被拒绝（对齐 ZIP64 Fail-Closed）
+        let specialEntries: [(String, UInt32)] = [
+            ("internal-symlink.zip", 0o120777),
+            ("fifo-entry.zip", 0o010644),
+            ("socket-entry.zip", 0o140755),
+            ("char-dev-entry.zip", 0o020600),
+        ]
+        for (name, mode) in specialEntries {
+            let url = root.appendingPathComponent(name)
+            try makeStoredZIP([
+                .file("manifest.json", manifestBytes),
+                .unixEntry("special", Data("manifest.json".utf8), mode: mode),
+            ]).write(to: url)
+            XCTAssertThrowsError(try ExtensionArchiveExtractor.prepareResource(from: url, allowCrossBrowserArchives: true), "应拦截特殊条目 \(name)") { error in
+                XCTAssertEqual(error as? WorkspaceError, .invalidExtensionManifest)
+            }
+        }
+
+        let afterStaging = existingImportStagingDirs()
+        XCTAssertEqual(afterStaging.subtracting(beforeStaging), [], "所有失败解压路径必须彻底清理 stagingRoot，零残留")
+    }
+
     // MARK: - 辅助
+
+    private enum StoredZIPEntrySpec {
+        case file(String, Data)
+        case unixEntry(String, Data, mode: UInt32)
+    }
+
+    private func existingImportStagingDirs() -> Set<String> {
+        let tmp = FileManager.default.temporaryDirectory
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: tmp.path)) ?? []
+        return Set(names.filter { $0.hasPrefix("safarier-extension-import-") })
+    }
+
+    private func makeCRX2(zipPayload: Data) -> Data {
+        let fakeKey = Data(repeating: 0x11, count: 16)
+        let fakeSig = Data(repeating: 0x22, count: 12)
+        var out = Data([0x43, 0x72, 0x32, 0x34]) // "Cr24"
+        appendLE32(&out, 2)
+        appendLE32(&out, UInt32(fakeKey.count))
+        appendLE32(&out, UInt32(fakeSig.count))
+        out.append(fakeKey)
+        out.append(fakeSig)
+        out.append(zipPayload)
+        return out
+    }
+
+    private func makeCRX3(zipPayload: Data) -> Data {
+        let fakeHeader = Data(repeating: 0x33, count: 24)
+        var out = Data([0x43, 0x72, 0x32, 0x34]) // "Cr24"
+        appendLE32(&out, 3)
+        appendLE32(&out, UInt32(fakeHeader.count))
+        out.append(fakeHeader)
+        out.append(zipPayload)
+        return out
+    }
+
+    private func makeStoredZIP(_ entries: [StoredZIPEntrySpec]) -> Data {
+        var localData = Data()
+        var centralData = Data()
+        for entry in entries {
+            let name: String
+            let payload: Data
+            let externalAttrs: UInt32
+            switch entry {
+            case .file(let n, let d):
+                name = n
+                payload = d
+                externalAttrs = 0o100644 << 16
+            case .unixEntry(let n, let d, let mode):
+                name = n
+                payload = d
+                externalAttrs = mode << 16
+            }
+            let nameBytes = Data(name.utf8)
+            let crc = crc32(payload)
+            let localOffset = UInt32(localData.count)
+
+            appendLE32(&localData, 0x04034b50)
+            appendLE16(&localData, 20)
+            appendLE16(&localData, 0)
+            appendLE16(&localData, 0)
+            appendLE16(&localData, 0)
+            appendLE16(&localData, 0)
+            appendLE32(&localData, crc)
+            appendLE32(&localData, UInt32(payload.count))
+            appendLE32(&localData, UInt32(payload.count))
+            appendLE16(&localData, UInt16(nameBytes.count))
+            appendLE16(&localData, 0)
+            localData.append(nameBytes)
+            localData.append(payload)
+
+            appendLE32(&centralData, 0x02014b50)
+            appendLE16(&centralData, (3 << 8) | 20)
+            appendLE16(&centralData, 20)
+            appendLE16(&centralData, 0)
+            appendLE16(&centralData, 0)
+            appendLE16(&centralData, 0)
+            appendLE16(&centralData, 0)
+            appendLE32(&centralData, crc)
+            appendLE32(&centralData, UInt32(payload.count))
+            appendLE32(&centralData, UInt32(payload.count))
+            appendLE16(&centralData, UInt16(nameBytes.count))
+            appendLE16(&centralData, 0)
+            appendLE16(&centralData, 0)
+            appendLE16(&centralData, 0)
+            appendLE16(&centralData, 0)
+            appendLE32(&centralData, externalAttrs)
+            appendLE32(&centralData, localOffset)
+            centralData.append(nameBytes)
+        }
+
+        var eocd = Data()
+        appendLE32(&eocd, 0x06054b50)
+        appendLE16(&eocd, 0)
+        appendLE16(&eocd, 0)
+        appendLE16(&eocd, UInt16(entries.count))
+        appendLE16(&eocd, UInt16(entries.count))
+        appendLE32(&eocd, UInt32(centralData.count))
+        appendLE32(&eocd, UInt32(localData.count))
+        appendLE16(&eocd, 0)
+
+        var archive = Data()
+        archive.append(localData)
+        archive.append(centralData)
+        archive.append(eocd)
+        return archive
+    }
+
+    private func appendLE16(_ data: inout Data, _ value: UInt16) {
+        data.append(UInt8(value & 0xFF))
+        data.append(UInt8((value >> 8) & 0xFF))
+    }
+
+    private func appendLE32(_ data: inout Data, _ value: UInt32) {
+        data.append(UInt8(value & 0xFF))
+        data.append(UInt8((value >> 8) & 0xFF))
+        data.append(UInt8((value >> 16) & 0xFF))
+        data.append(UInt8((value >> 24) & 0xFF))
+    }
+
+    private func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFFFFFF
+        for byte in data {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                crc = (crc & 1) != 0 ? ((crc >> 1) ^ 0xEDB88320) : (crc >> 1)
+            }
+        }
+        return ~crc
+    }
 
     private func makeTempDirectory(_ prefix: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory

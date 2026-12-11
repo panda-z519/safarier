@@ -242,7 +242,8 @@ final class BrowserExtensionsSheetController: NSObject, NSSearchFieldDelegate {
             warningBadgeTitle: presentation.warningBadgeTitle,
             diagnosticMessages: presentation.diagnosticMessages,
             isDiagnosticsExpanded: expandedDiagnosticsIDs.contains(record.id),
-            hasRuntimeIssue: presentation.hasRuntimeIssue
+            hasRuntimeIssue: presentation.hasRuntimeIssue,
+            isBetaExternal: record.sourceKind?.hasPrefix("beta-market:") == true
         )
         row.onToggle = { [weak self] newValue in
             Task { @MainActor [weak self] in await self?.toggleExtension(id: record.id, enabled: newValue) }
@@ -481,10 +482,32 @@ final class BrowserExtensionsSheetController: NSObject, NSSearchFieldDelegate {
         }
         for error in runtimeErrors { appendUnique(error) }
         if let compatibility = record.compatibility {
-            if !compatibility.warnings.isEmpty {
-                for warning in compatibility.warnings { appendUnique(warning) }
-            } else if !compatibility.unsupportedFeatures.isEmpty {
-                appendUnique(L10n.text("不支持的接口：%@", compatibility.unsupportedFeatures.joined(separator: ", ")))
+            for warning in compatibility.warnings { appendUnique(warning) }
+            if !compatibility.unsupportedFeatures.isEmpty {
+                let warningSet = Set(compatibility.warnings)
+                let compactWarnings = compatibility.warnings.map {
+                    $0.lowercased().replacingOccurrences(of: "_", with: "")
+                }
+                let coveredByDescriptorTokens: Set<String> = Set(
+                    WebExtensionUnsupportedAPI.descriptors
+                        .filter { warningSet.contains($0.warning) || warningSet.contains($0.warningKey) }
+                        .map { $0.name.lowercased().replacingOccurrences(of: "_", with: "") }
+                )
+                let uncoveredFeatures = compatibility.unsupportedFeatures.filter { feature in
+                    let trimmed = feature.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return false }
+                    let compact = trimmed.lowercased().replacingOccurrences(of: "_", with: "")
+                    if compactWarnings.contains(where: { $0.contains(compact) }) {
+                        return false
+                    }
+                    if coveredByDescriptorTokens.contains(where: { compact == $0 || compact.hasPrefix($0) || $0.hasPrefix(compact) }) {
+                        return false
+                    }
+                    return true
+                }
+                if !uncoveredFeatures.isEmpty {
+                    appendUnique(L10n.text("不支持的接口：%@", uncoveredFeatures.joined(separator: ", ")))
+                }
             }
         }
 

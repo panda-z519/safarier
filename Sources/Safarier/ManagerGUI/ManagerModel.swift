@@ -105,6 +105,8 @@ final class ManagerModel: ObservableObject {
     @Published var importingExtensionIDs: Set<String> = []
     @Published var extensionBanner: ExtensionActionBanner?
     @Published var betaMarketplaceSettings: BetaMarketplaceSettings = BetaMarketplaceSettings()
+    @Published var isBetaMarketplaceSettingsCorrupted = false
+    @Published var betaMarketplaceSettingsCorruptedDetail: String?
     @Published var betaMarketplaceItems: [BetaMarketExtensionItem] = []
     @Published var betaOnlineExtensionItems: [BetaMarketExtensionItem] = []
     @Published var isSearchingBetaOnlineExtensions = false
@@ -117,6 +119,7 @@ final class ManagerModel: ObservableObject {
     @Published var betaUserscriptError: String?
     @Published var installingBetaUserscriptIDs: Set<String> = []
     @Published var betaInstalledUserscriptFilenamesByItemID: [String: String] = [:]
+    @Published var pendingBetaUserscriptConfirmation: PendingBetaUserscriptConfirmation?
     @Published var betaLocalDiscoveredItems: [BetaMarketExtensionItem] = []
     @Published var betaLocalInaccessibleDirectories: [String] = []
     @Published var isScanningBetaLocalExtensions = false
@@ -201,18 +204,30 @@ final class ManagerModel: ObservableObject {
     var hasLoadedUserscriptsState = false
     var extensionBannerDismissTask: Task<Void, Never>?
     let betaMarketplaceSettingsStore: BetaMarketplaceSettingsStore
+    let betaStagingTracker = BetaStagingDirectoryTracker()
+    var hasLoadedBetaMarketplaceSettings = false
+    var hasLoadedBetaCatalogs = false
+    var betaSettingsLoadTask: Task<Void, Never>?
+    var betaSettingsLoadGeneration: UInt64 = 0
+    var betaTerminationObserver: NSObjectProtocol?
     var betaLocalScanTask: Task<Void, Never>?
     var betaLocalScanGeneration: UInt64 = 0
     var betaPackageCheckTask: Task<Void, Never>?
-    var betaPackageLoadTask: Task<Void, Never>?
-    var betaMarketLoadTasks: [String: Task<Void, Never>] = [:]
+    var betaPackageCheckGeneration: UInt64 = 0
+    var betaPackageLoadTask: BetaTrackedTask?
+    var betaMarketLoadTasks: [String: BetaTrackedTask] = [:]
     var betaOnlineSearchTask: Task<Void, Never>?
     var betaOnlineSearchGeneration: UInt64 = 0
     var betaUserscriptFetchTask: Task<Void, Never>?
     var betaUserscriptFetchGeneration: UInt64 = 0
-    var betaUserscriptInstallTasks: [String: Task<Void, Never>] = [:]
-    var betaEnginePreflight: @Sendable (URL) async -> String? = { url in
-        await WebExtensionPreflightValidator.validate(resourceRoot: url)
+    var betaUserscriptInstallTasks: [String: BetaTrackedTask] = [:]
+    /// 供测试注入自定义 `URLProtocol` 的流式下载会话配置；为 `nil` 时默认走安全 `.ephemeral` 配置与 DNS 校验。
+    var betaDownloadSessionConfiguration: URLSessionConfiguration?
+    /// 兼容旧测试注入的单字符串第 4 层预检钩子；非 `nil` 时优先使用。
+    var betaEnginePreflight: (@Sendable (URL) async -> String?)?
+    /// 第 4 层结构化 Safari 引擎预检（区分阻断错误与非致命降级告警，均已脱敏）。
+    var betaEnginePreflightDetailed: @Sendable (URL) async -> WebExtensionPreflightReport = { url in
+        await WebExtensionPreflightValidator.validateDetailed(resourceRoot: url)
     }
 
     init(workspace: SafarierWorkspace, credentials: any CredentialStore = KeychainCredentialStore(),
@@ -229,9 +244,14 @@ final class ManagerModel: ObservableObject {
         self.workspace = workspace
         self.userscriptsHost = UserscriptsNativeHost(workspaceRoot: workspace.root)
         self.betaMarketplaceSettingsStore = BetaMarketplaceSettingsStore(workspaceRoot: workspace.root)
-        self.betaMarketplaceSettings = betaMarketplaceSettingsStore.load()
-        self.betaMarketplaceItems = BetaExtensionCatalog.builtInItems()
-        self.betaUserscriptItems = BetaScriptCatClient.builtInFeaturedScripts()
+        let stagingTracker = self.betaStagingTracker
+        self.betaTerminationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            stagingTracker.cleanupAll()
+        }
         self.credentials = credentials
         self.proxyTester = proxyTester
         self.updateDefaults = updateDefaults
@@ -285,16 +305,19 @@ final class ManagerModel: ObservableObject {
         userscriptsListTask?.cancel()
         userscriptsMutationTask?.cancel()
         extensionBannerDismissTask?.cancel()
+        betaSettingsLoadTask?.cancel()
         betaLocalScanTask?.cancel()
         betaPackageCheckTask?.cancel()
-        betaPackageLoadTask?.cancel()
+        betaPackageLoadTask?.task.cancel()
         betaOnlineSearchTask?.cancel()
         betaUserscriptFetchTask?.cancel()
-        for task in betaMarketLoadTasks.values { task.cancel() }
-        for task in betaUserscriptInstallTasks.values { task.cancel() }
+        for entry in betaMarketLoadTasks.values { entry.task.cancel() }
+        for entry in betaUserscriptInstallTasks.values { entry.task.cancel() }
+        betaStagingTracker.cleanupAll()
         for task in proxyTestTasks.values { task.cancel() }
         for task in nodeTestTasks.values { task.cancel() }
         monitor?.invalidate()
+        if let betaTerminationObserver { NotificationCenter.default.removeObserver(betaTerminationObserver) }
         if let activationObserver { NotificationCenter.default.removeObserver(activationObserver) }
         if let profilesSyncObserver { DistributedNotificationCenter.default().removeObserver(profilesSyncObserver) }
         if let extensionsSyncObserver { DistributedNotificationCenter.default().removeObserver(extensionsSyncObserver) }

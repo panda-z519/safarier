@@ -277,35 +277,36 @@ enum ExtensionArchiveExtractor {
 
         // 先将原始归档快照到 0700 临时目录内（0600 权限），后续所有校验与 unzip 仅操作该隔离副本。
         let stagedSourceURL = stagingRoot.appendingPathComponent("source.\(fileExtension)", isDirectory: false)
+        let stagedByteCount: UInt64
         do {
-            try copyRegularFileBounded(from: sourceURL, to: stagedSourceURL, maxBytes: maxArchiveFileBytes)
+            stagedByteCount = try copyRegularFileBounded(from: sourceURL, to: stagedSourceURL, maxBytes: maxArchiveFileBytes)
         } catch {
             throw WorkspaceError.invalidExtensionManifest
         }
 
-        let stagedData: Data
-        do {
-            stagedData = try Data(contentsOf: stagedSourceURL)
-        } catch {
-            throw WorkspaceError.invalidExtensionManifest
-        }
-        guard UInt64(stagedData.count) <= maxArchiveFileBytes else {
-            throw WorkspaceError.invalidExtensionManifest
+        let zipArchiveURL: URL
+        if fileExtension == "crx" {
+            // 流式剥离 CRX 头部并按 256 KB 分块写入 payload.zip，避免整包读入 + Data 切片导致 2x 峰值内存。
+            zipArchiveURL = stagingRoot.appendingPathComponent("payload.zip", isDirectory: false)
+            try extractCRXPayloadStreaming(
+                from: stagedSourceURL,
+                totalBytes: stagedByteCount,
+                to: zipArchiveURL,
+                maxBytes: maxArchiveFileBytes
+            )
+            try? fm.removeItem(at: stagedSourceURL)
+        } else {
+            zipArchiveURL = stagedSourceURL
         }
 
         let zipData: Data
-        let zipArchiveURL: URL
-        if fileExtension == "crx" {
-            zipData = try ExtensionArchiveZIPValidator.extractZIPPayload(fromCRXData: stagedData)
-            guard UInt64(zipData.count) <= maxArchiveFileBytes else {
-                throw WorkspaceError.invalidExtensionManifest
-            }
-            zipArchiveURL = stagingRoot.appendingPathComponent("payload.zip", isDirectory: false)
-            try FileSystemSecurity.writePrivateAtomically(zipData, to: zipArchiveURL, fileManager: fm)
-            try? fm.removeItem(at: stagedSourceURL)
-        } else {
-            zipData = stagedData
-            zipArchiveURL = stagedSourceURL
+        do {
+            zipData = try Data(contentsOf: zipArchiveURL)
+        } catch {
+            throw WorkspaceError.invalidExtensionManifest
+        }
+        guard UInt64(zipData.count) <= maxArchiveFileBytes else {
+            throw WorkspaceError.invalidExtensionManifest
         }
 
         try ExtensionArchiveZIPValidator.validateZIPArchiveSafety(zipData, archiveURL: zipArchiveURL)
@@ -322,7 +323,8 @@ enum ExtensionArchiveExtractor {
     }
 
     /// 按字节上限流式复制源文件到私有临时文件（`0600`），避免超大文件或并发替换引发内存飙升或 TOCTOU。
-    private static func copyRegularFileBounded(from sourceURL: URL, to destinationURL: URL, maxBytes: UInt64) throws {
+    @discardableResult
+    private static func copyRegularFileBounded(from sourceURL: URL, to destinationURL: URL, maxBytes: UInt64) throws -> UInt64 {
         let reader = try FileHandle(forReadingFrom: sourceURL)
         defer { try? reader.close() }
 
@@ -340,6 +342,54 @@ enum ExtensionArchiveExtractor {
             }
             copied += UInt64(chunk.count)
             guard copied <= maxBytes else {
+                throw WorkspaceError.invalidExtensionManifest
+            }
+            try writer.write(contentsOf: chunk)
+        }
+        return copied
+    }
+
+    /// 仅读取 CRX2/CRX3 头部前 16 字节解析偏移，再按 256 KB 分块流式拷贝内嵌 ZIP 负载至 `0600` 目标文件。
+    private static func extractCRXPayloadStreaming(
+        from crxURL: URL,
+        totalBytes: UInt64,
+        to destinationURL: URL,
+        maxBytes: UInt64
+    ) throws {
+        let reader = try FileHandle(forReadingFrom: crxURL)
+        defer { try? reader.close() }
+
+        guard let headerPrefix = try reader.read(upToCount: 16), !headerPrefix.isEmpty else {
+            throw WorkspaceError.invalidExtensionManifest
+        }
+        let payloadOffset = try ExtensionArchiveZIPValidator.crxZIPPayloadOffset(
+            fromHeaderPrefix: headerPrefix,
+            totalFileBytes: totalBytes
+        )
+        try reader.seek(toOffset: payloadOffset)
+
+        guard let magic = try reader.read(upToCount: 2),
+              magic.count == 2,
+              magic[magic.startIndex] == 0x50,
+              magic[magic.startIndex + 1] == 0x4B else {
+            throw WorkspaceError.invalidExtensionManifest
+        }
+
+        guard FileManager.default.createFile(atPath: destinationURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            throw WorkspaceError.invalidExtensionManifest
+        }
+        let writer = try FileHandle(forWritingTo: destinationURL)
+        defer { try? writer.close() }
+
+        try writer.write(contentsOf: magic)
+        var written: UInt64 = UInt64(magic.count)
+        let chunkSize = 256 * 1024
+        while true {
+            guard let chunk = try reader.read(upToCount: chunkSize), !chunk.isEmpty else {
+                break
+            }
+            written += UInt64(chunk.count)
+            guard written <= maxBytes else {
                 throw WorkspaceError.invalidExtensionManifest
             }
             try writer.write(contentsOf: chunk)

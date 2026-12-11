@@ -26,7 +26,10 @@ struct InstalledExtensionDetailDrawer: View {
     }
 
     var body: some View {
-        let isUserscripts = UserscriptsNativeHost.isUserscriptsExtensionName(record.name)
+        let isUserscripts = UserscriptsNativeHost.isBuiltInUserscriptsHostExtension(
+            logicalID: record.logicalID,
+            name: record.name
+        )
         VStack(alignment: .leading, spacing: 14) {
             identityAndActionsCard
             compatibilityAndPermissionsSection
@@ -214,7 +217,10 @@ struct InstalledExtensionDetailDrawer: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 if effectiveRequiresNativeHost {
-                    let builtIn = UserscriptsNativeHost.isUserscriptsExtensionName(record.name)
+                    let builtIn = UserscriptsNativeHost.isBuiltInUserscriptsHostExtension(
+                        logicalID: record.logicalID,
+                        name: record.name
+                    )
                     SemanticStatusBadge(
                         title: builtIn
                             ? L10n.text("已内置 Userscripts 原生宿主")

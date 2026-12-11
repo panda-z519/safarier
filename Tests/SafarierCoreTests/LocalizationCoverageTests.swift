@@ -1,14 +1,16 @@
 import XCTest
+import SafarierCore
 
-/// 本地化覆盖率：英文表（键 = 源码中文原文）、源码里的调用点、以及打包用的简体中文表必须对得上。
-/// 这些检查都跑真实文件 / 真实脚本，翻译时漏键、占位符顺序写错、中文表过期都会让测试变红。
+/// 本地化覆盖率：英文表与俄文表（键 = 源码中文原文）、源码里的调用点、以及打包用的简体中文表必须对得上。
+/// 这些检查都跑真实文件 / 真实脚本，翻译时漏键、重复键、俄英表漂移、占位符写错、中文表过期都会让测试变红。
 final class LocalizationCoverageTests: XCTestCase {
     private static let repositoryRoot = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     private static let englishTableURL = repositoryRoot.appendingPathComponent("Resources/en.lproj/Localizable.strings")
+    private static let russianTableURL = repositoryRoot.appendingPathComponent("Resources/ru.lproj/Localizable.strings")
     private static let sourcesURL = repositoryRoot.appendingPathComponent("Sources")
 
-    // MARK: - 英文表
+    // MARK: - 英文表与俄文表
 
     func testEnglishTableIsNotEmptyAndHasNoEmptyKeys() throws {
         let table = try englishTable()
@@ -16,28 +18,48 @@ final class LocalizationCoverageTests: XCTestCase {
         XCTAssertTrue(table.keys.allSatisfy { !$0.isEmpty }, "英文文案表里不能有空键")
     }
 
-    /// 漏译（空值）和占位符被吞掉 / 换序 / 改成别的类型，都会让插值在运行时错位。
-    func testEnglishTableKeepsValuesAndFormatPlaceholders() throws {
-        let table = try englishTable()
+    func testRussianTableMatchesEnglishTableKeysAndHasNoEmptyKeys() throws {
+        let english = try englishTable()
+        let russian = try russianTable()
+        XCTAssertFalse(russian.isEmpty, "俄文文案表不能为空")
+        XCTAssertTrue(russian.keys.allSatisfy { !$0.isEmpty }, "俄文文案表里不能有空键")
+
+        let missingInRussian = Set(english.keys).subtracting(russian.keys).sorted()
+        let extraInRussian = Set(russian.keys).subtracting(english.keys).sorted()
         var failures: [String] = []
-        for key in table.keys.sorted() {
-            let value = try XCTUnwrap(table[key])
-            if value.isEmpty {
-                failures.append("译文为空：\(quoted(key))")
-            }
-            let keyFormat = scanFormatSpecifiers(key)
-            let valueFormat = scanFormatSpecifiers(value)
-            if !keyFormat.invalid.isEmpty {
-                failures.append("键里有不认识的占位符 \(keyFormat.invalid)：\(quoted(key))")
-            }
-            if !valueFormat.invalid.isEmpty {
-                failures.append("译文里有不认识的占位符 \(valueFormat.invalid)：\(quoted(key)) → \(quoted(value))")
-            }
-            if keyFormat.specifiers != valueFormat.specifiers {
-                failures.append("占位符不一致：\(quoted(key)) → \(quoted(value))（\(keyFormat.specifiers) · \(valueFormat.specifiers)）")
+        for key in missingInRussian {
+            failures.append("ru.lproj 缺少键：\(quoted(key))")
+        }
+        for key in extraInRussian {
+            failures.append("ru.lproj 多出 en.lproj 没有的键：\(quoted(key))")
+        }
+        XCTAssertTrue(failures.isEmpty, failures.joined(separator: "\n"))
+    }
+
+    /// `PropertyListSerialization` 遇到重复键会静默覆盖，必须直接扫描 `.strings` 源码防重复键漂移。
+    func testLocalizedTablesHaveNoDuplicateKeys() throws {
+        var failures: [String] = []
+        for (label, url) in [("en.lproj", Self.englishTableURL), ("ru.lproj", Self.russianTableURL)] {
+            let entries = try scanStringsEntries(at: url)
+            var firstLineByKey: [String: Int] = [:]
+            for entry in entries {
+                if let firstLine = firstLineByKey[entry.key] {
+                    failures.append("\(label) 存在重复键（L\(firstLine) 与 L\(entry.line)）：\(quoted(entry.key))")
+                } else {
+                    firstLineByKey[entry.key] = entry.line
+                }
             }
         }
         XCTAssertTrue(failures.isEmpty, failures.joined(separator: "\n"))
+    }
+
+    /// 漏译（空值）和占位符被吞掉 / 换序 / 改成别的类型，都会让插值在运行时错位。
+    func testEnglishTableKeepsValuesAndFormatPlaceholders() throws {
+        try assertTableKeepsValuesAndFormatPlaceholders(try englishTable(), label: "en.lproj")
+    }
+
+    func testRussianTableKeepsValuesAndFormatPlaceholders() throws {
+        try assertTableKeepsValuesAndFormatPlaceholders(try russianTable(), label: "ru.lproj")
     }
 
     func testEnglishTableKeepsKnownTranslation() throws {
@@ -45,11 +67,17 @@ final class LocalizationCoverageTests: XCTestCase {
         XCTAssertEqual(table["启动浏览器"], "Launch Browser", "英文表不能只剩空壳")
     }
 
+    func testRussianTableKeepsKnownTranslation() throws {
+        let table = try russianTable()
+        XCTAssertEqual(table["GitHub 中文化插件"], "Китайская локализация GitHub", "俄文表关键译文应保持准确")
+    }
+
     // MARK: - 源码调用点
 
-    /// `L10n.text("中文…")` 的第一个参数是纯字面量（含相邻字面量拼接）且在表里必须找得到。
+    /// `L10n.text("中文…")` 的第一个参数是纯字面量（含相邻字面量拼接）且在英/俄双语表里必须找得到。
     func testEveryL10nTextLiteralExistsInEnglishTable() throws {
-        let table = try englishTable()
+        let english = try englishTable()
+        let russian = try russianTable()
         let sources = try swiftSources()
         XCTAssertFalse(sources.isEmpty, "没有扫到 Sources 下的 Swift 源码")
 
@@ -58,8 +86,11 @@ final class LocalizationCoverageTests: XCTestCase {
         for source in sources {
             for site in source.tokens.l10nTextSites where containsHan(site.key) {
                 checked += 1
-                if table[site.key] == nil {
-                    missing.append("\(source.path):\(site.line) 缺少 L10n 键 \(quoted(site.key))")
+                if english[site.key] == nil {
+                    missing.append("\(source.path):\(site.line) en.lproj 缺少 L10n 键 \(quoted(site.key))")
+                }
+                if russian[site.key] == nil {
+                    missing.append("\(source.path):\(site.line) ru.lproj 缺少 L10n 键 \(quoted(site.key))")
                 }
             }
         }
@@ -67,9 +98,10 @@ final class LocalizationCoverageTests: XCTestCase {
         XCTAssertTrue(missing.isEmpty, missing.joined(separator: "\n"))
     }
 
-    /// SwiftUI 自己按字面量查表：`Text("中文…")`、`Button("中文…")`、`.help("中文…")` 等也必须在表里。
+    /// SwiftUI 自己按字面量查表：`Text("中文…")`、`Button("中文…")`、`TextField("中文…")`、`.help("中文…")` 等在英/俄双语表里都必须找得到。
     func testEverySwiftUITextLiteralExistsInEnglishTable() throws {
-        let table = try englishTable()
+        let english = try englishTable()
+        let russian = try russianTable()
         let sources = try swiftSources()
         XCTAssertFalse(sources.isEmpty, "没有扫到 Sources 下的 Swift 源码")
 
@@ -78,12 +110,34 @@ final class LocalizationCoverageTests: XCTestCase {
         for source in sources {
             for site in source.tokens.swiftUITextSites where containsHan(site.key) {
                 checked += 1
-                if table[site.key] == nil {
-                    missing.append("\(source.path):\(site.line) 缺少 SwiftUI 键 \(quoted(site.key))")
+                if english[site.key] == nil {
+                    missing.append("\(source.path):\(site.line) en.lproj 缺少 SwiftUI 键 \(quoted(site.key))")
+                }
+                if russian[site.key] == nil {
+                    missing.append("\(source.path):\(site.line) ru.lproj 缺少 SwiftUI 键 \(quoted(site.key))")
                 }
             }
         }
         XCTAssertGreaterThan(checked, 0, "没有扫到任何 SwiftUI 中文字面量")
+        XCTAssertTrue(missing.isEmpty, missing.joined(separator: "\n"))
+    }
+
+    /// `WebExtensionUnsupportedAPI.descriptors` 通过 `warningKey` 动态查表，需直接校验全部键在双语表中覆盖完整。
+    func testEveryUnsupportedAPIWarningKeyExistsInAllTables() throws {
+        let english = try englishTable()
+        let russian = try russianTable()
+        XCTAssertFalse(WebExtensionUnsupportedAPI.descriptors.isEmpty, "不支持能力规则表不能为空")
+
+        var missing: [String] = []
+        for descriptor in WebExtensionUnsupportedAPI.descriptors {
+            let key = descriptor.warningKey
+            if english[key]?.isEmpty != false {
+                missing.append("en.lproj 缺少 WebExtensionUnsupportedAPI(\(descriptor.name)) 告警键：\(quoted(key))")
+            }
+            if russian[key]?.isEmpty != false {
+                missing.append("ru.lproj 缺少 WebExtensionUnsupportedAPI(\(descriptor.name)) 告警键：\(quoted(key))")
+            }
+        }
         XCTAssertTrue(missing.isEmpty, missing.joined(separator: "\n"))
     }
 
@@ -104,9 +158,130 @@ final class LocalizationCoverageTests: XCTestCase {
     // MARK: - 文件
 
     private func englishTable() throws -> [String: String] {
-        let data = try Data(contentsOf: Self.englishTableURL)
+        try loadStringsTable(at: Self.englishTableURL)
+    }
+
+    private func russianTable() throws -> [String: String] {
+        try loadStringsTable(at: Self.russianTableURL)
+    }
+
+    private func loadStringsTable(at url: URL) throws -> [String: String] {
+        let data = try Data(contentsOf: url)
         let plist = try PropertyListSerialization.propertyList(from: data, format: nil)
-        return try XCTUnwrap(plist as? [String: String], "\(Self.englishTableURL.path) 不是字符串表")
+        return try XCTUnwrap(plist as? [String: String], "\(url.path) 不是字符串表")
+    }
+
+    private func assertTableKeepsValuesAndFormatPlaceholders(_ table: [String: String], label: String) throws {
+        var failures: [String] = []
+        for key in table.keys.sorted() {
+            let value = try XCTUnwrap(table[key])
+            if value.isEmpty {
+                failures.append("\(label) 译文为空：\(quoted(key))")
+            }
+            let keyFormat = scanFormatSpecifiers(key)
+            let valueFormat = scanFormatSpecifiers(value)
+            if !keyFormat.invalid.isEmpty {
+                failures.append("\(label) 键里有不认识的占位符 \(keyFormat.invalid)：\(quoted(key))")
+            }
+            if !valueFormat.invalid.isEmpty {
+                failures.append("\(label) 译文里有不认识的占位符 \(valueFormat.invalid)：\(quoted(key)) → \(quoted(value))")
+            }
+            if keyFormat.specifiers != valueFormat.specifiers {
+                failures.append("\(label) 占位符不一致：\(quoted(key)) → \(quoted(value))（\(keyFormat.specifiers) · \(valueFormat.specifiers)）")
+            }
+        }
+        XCTAssertTrue(failures.isEmpty, failures.joined(separator: "\n"))
+    }
+
+    private struct StringsKeyEntry {
+        let key: String
+        let line: Int
+    }
+
+    /// 逐条扫描 `.strings` 文本提取键与行号，避免 `PropertyListSerialization` 静默吞掉重复键。
+    private func scanStringsEntries(at url: URL) throws -> [StringsKeyEntry] {
+        let characters = Array(try String(contentsOf: url, encoding: .utf8))
+        var entries: [StringsKeyEntry] = []
+        var index = 0
+        var line = 1
+
+        func skipWhitespaceAndComments() {
+            while index < characters.count {
+                let c = characters[index]
+                if c == "\n" {
+                    line += 1
+                    index += 1
+                } else if c.isWhitespace {
+                    index += 1
+                } else if c == "/", index + 1 < characters.count, characters[index + 1] == "/" {
+                    index += 2
+                    while index < characters.count, characters[index] != "\n" {
+                        index += 1
+                    }
+                } else if c == "/", index + 1 < characters.count, characters[index + 1] == "*" {
+                    index += 2
+                    while index + 1 < characters.count, !(characters[index] == "*" && characters[index + 1] == "/") {
+                        if characters[index] == "\n" { line += 1 }
+                        index += 1
+                    }
+                    index = min(index + 2, characters.count)
+                } else {
+                    break
+                }
+            }
+        }
+
+        func readQuotedString() throws -> (String, Int) {
+            guard index < characters.count, characters[index] == "\"" else {
+                throw NSError(domain: "LocalizationCoverageTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "\(url.lastPathComponent):\(line) 缺少起始引号"])
+            }
+            let startLine = line
+            index += 1
+            var result = ""
+            while index < characters.count {
+                let c = characters[index]
+                if c == "\\" {
+                    index += 1
+                    guard index < characters.count else { break }
+                    let esc = characters[index]
+                    switch esc {
+                    case "n": result.append("\n")
+                    case "r": result.append("\r")
+                    case "t": result.append("\t")
+                    case "\"": result.append("\"")
+                    case "\\": result.append("\\")
+                    default: result.append(esc)
+                    }
+                    index += 1
+                } else if c == "\"" {
+                    index += 1
+                    return (result, startLine)
+                } else {
+                    if c == "\n" { line += 1 }
+                    result.append(c)
+                    index += 1
+                }
+            }
+            throw NSError(domain: "LocalizationCoverageTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "\(url.lastPathComponent):\(startLine) 字符串未闭合"])
+        }
+
+        while index < characters.count {
+            skipWhitespaceAndComments()
+            if index >= characters.count { break }
+            let (key, keyLine) = try readQuotedString()
+            skipWhitespaceAndComments()
+            if index < characters.count, characters[index] == "=" {
+                index += 1
+            }
+            skipWhitespaceAndComments()
+            _ = try readQuotedString()
+            skipWhitespaceAndComments()
+            if index < characters.count, characters[index] == ";" {
+                index += 1
+            }
+            entries.append(StringsKeyEntry(key: key, line: keyLine))
+        }
+        return entries
     }
 
     private func generatedChineseTable() throws -> [String: String] {
@@ -278,8 +453,13 @@ private extension Array where Element == SwiftToken {
 
     /// SwiftUI 按 `LocalizedStringKey` 字面量查表的入口。只收单个字面量；插值和非字面量不在这里管。
     var swiftUITextSites: [LocalizationSite] {
-        let initializers: Set<String> = ["Text", "Button", "Label", "Section", "Toggle", "Picker", "ContentUnavailableView"]
-        let modifiers: Set<String> = ["help", "navigationTitle"]
+        let initializers: Set<String> = [
+            "Text", "Button", "Label", "Section", "Toggle", "Picker",
+            "ContentUnavailableView", "TextField", "SecureField", "Menu", "DisclosureGroup",
+        ]
+        let modifiers: Set<String> = [
+            "help", "navigationTitle", "accessibilityLabel", "alert", "confirmationDialog",
+        ]
         var sites: [LocalizationSite] = []
         for index in indices {
             if case .identifier(let name) = self[index].kind,

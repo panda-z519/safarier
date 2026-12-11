@@ -66,7 +66,7 @@ struct SafarierAppView: View {
             message: { Text($0.detail) }
         )
         .toolbar {
-            if SemanticVersion(AboutAndUpdateController.currentVersion)?.isPrerelease == true {
+            if AboutAndUpdateController.isPrereleaseBuild {
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         model.openBetaMarketplaceTab()

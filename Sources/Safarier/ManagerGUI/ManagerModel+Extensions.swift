@@ -44,9 +44,12 @@ extension ManagerModel {
 
     var isViewingExtensions: Bool { selection == .extensions }
 
-    /// 打开独立「扩展工作台」并定位到指定分页（已安装 / 发现本机扩展）及可选目标扩展。
+    /// 打开独立「扩展工作台」并定位到指定分页（已安装 / 发现本机扩展 / 测试版外接市场）及可选目标扩展。
     func openExtensionsWorkspace(tab: ExtensionsWorkspaceTab = .installed, selecting extensionID: UUID? = nil) {
-        extensionsWorkspaceTab = tab
+        let effectiveTab: ExtensionsWorkspaceTab = (tab == .betaMarketplace && !AboutAndUpdateController.isPrereleaseBuild)
+            ? .installed
+            : tab
+        extensionsWorkspaceTab = effectiveTab
         if let extensionID, extensions.contains(where: { $0.id == extensionID }) {
             selectedExtensionID = extensionID
         } else if selectedExtensionID == nil || !extensions.contains(where: { $0.id == selectedExtensionID }) {
@@ -86,6 +89,9 @@ extension ManagerModel {
     // MARK: - 扩展库读写与作用域管理
 
     func reloadExtensions() {
+        let previousSelectedIndex = selectedExtensionID.flatMap { currentID in
+            extensions.firstIndex(where: { $0.id == currentID })
+        }
         do {
             let loaded = try workspace.extensionRecords()
             if loaded != extensions { extensions = loaded }
@@ -94,15 +100,23 @@ extension ManagerModel {
             if message == nil { report(L10n.text("读取扩展列表失败"), error) }
         }
         if let currentID = selectedExtensionID, !extensions.contains(where: { $0.id == currentID }) {
-            selectedExtensionID = extensions.first?.id
+            if !extensions.isEmpty {
+                let targetIndex = min(previousSelectedIndex ?? 0, extensions.count - 1)
+                selectedExtensionID = extensions[targetIndex].id
+            } else {
+                selectedExtensionID = nil
+            }
         } else if selectedExtensionID == nil {
             selectedExtensionID = extensions.first?.id
         }
-        refreshUserscriptsDirectoryStatus()
-        if !hasInstalledUserscriptsExtension {
+        let allowWithoutExtension = AboutAndUpdateController.isPrereleaseBuild
+            && betaMarketplaceSettings.isEnabled
+            && extensionsWorkspaceTab == .betaMarketplace
+        refreshUserscriptsDirectoryStatus(allowWithoutExtension: allowWithoutExtension)
+        if !hasInstalledUserscriptsExtension && !allowWithoutExtension {
             clearUserscriptsState()
-        } else if hasLoadedUserscriptsState {
-            refreshUserscriptsState()
+        } else if hasLoadedUserscriptsState || allowWithoutExtension {
+            refreshUserscriptsState(allowWithoutExtension: allowWithoutExtension)
         }
     }
 
@@ -198,7 +212,7 @@ extension ManagerModel {
         extensionBanner = nil
     }
 
-    private func showExtensionBanner(_ banner: ExtensionActionBanner) {
+    func showExtensionBanner(_ banner: ExtensionActionBanner) {
         extensionBannerDismissTask?.cancel()
         extensionBanner = banner
         let bannerID = banner.id

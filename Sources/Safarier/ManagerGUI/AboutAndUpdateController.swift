@@ -7,7 +7,7 @@ import SafarierCore
 /// 浏览器（Runner）进程仅使用无状态入口且绝不直连 GitHub API（防止绕过环境代理泄露真实 IP）。
 @MainActor
 enum AboutAndUpdateController {
-    nonisolated static let fallbackVersion = "1.5.22-beta.2"
+    nonisolated static let fallbackVersion = "1.5.22-beta.3"
     static let notesLimit = 600
 
     /// 当前进程是否从正式 `.app` 应用包启动；开发构建与单元测试运行态返回 `false`。
@@ -17,6 +17,17 @@ enum AboutAndUpdateController {
 
     static var currentVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? fallbackVersion
+    }
+
+    /// 测试用预发布渠道覆写钩子；生产环境恒为 `nil`，直接按当前版本号经 `BetaChannelGate` 判定。
+    static var prereleaseOverrideForTesting: Bool?
+
+    /// 当前构建是否属于测试版（预发布）渠道，作为主窗口与扩展工作台全部 Beta 入口的唯一门控真源。
+    static var isPrereleaseBuild: Bool {
+        if let override = prereleaseOverrideForTesting {
+            return override
+        }
+        return BetaChannelGate.isBetaVersion(currentVersion)
     }
 
     static var buildNumber: String? {

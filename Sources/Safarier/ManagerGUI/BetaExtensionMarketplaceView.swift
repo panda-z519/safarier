@@ -3,11 +3,11 @@ import SwiftUI
 import UniformTypeIdentifiers
 import SafarierCore
 
-/// 测试版外接扩展市场与油猴脚本平台工作台（V2 精修版）：
-/// - 两层极简顶部控制区（浏览器扩展 / 油猴脚本 / 本机发现 + 统一在线搜与链接体检）
-/// - 接入开放扩展库（AMO v5，12.7 万+）实时在线检索与静态 Safari 权限预检
-/// - 新增「油猴脚本」平台分页，直连 ScriptCat 热门与搜索并原子写入现有 Userscripts 引擎
-/// - 高质感方卡：微渐变/真实图标、极简状态微点、左竖线 1 行降级说明、悬停完整描述与胶囊主按钮
+/// 测试版外接扩展市场与油猴脚本平台工作台：
+/// - 两层极简响应式顶部控制区（浏览器扩展 / 油猴脚本 / 本机发现 + 统一在线搜与链接体检，窄窗口自动折行）
+/// - 接入开放扩展库（AMO v5）实时在线检索与四层 Safari 兼容预检
+/// - 油猴脚本平台直连 ScriptCat 热门/搜索，安装前审阅高危权限/覆盖状态并串行写入 Userscripts 引擎
+/// - 高质感方卡：受控白名单缓存图标、极简状态微点、左竖线单行说明、高对比度置灰态与胶囊主按钮
 struct BetaExtensionMarketplaceView: View {
     enum Channel: Hashable {
         case extensions
@@ -22,8 +22,19 @@ struct BetaExtensionMarketplaceView: View {
         case all
     }
 
+    private struct ExtensionListingSnapshot {
+        let baseFiltered: [BetaMarketExtensionItem]
+        let compatibleCount: Int
+        let partialCount: Int
+        let blockedCount: Int
+        let visibleItems: [BetaMarketExtensionItem]
+        let hiddenSearchHitCount: Int
+    }
+
     @ObservedObject var model: ManagerModel
     @Environment(\.managerAppearancePalette) private var palette
+    @AppStorage(ManagerSidebarStyle.defaultsKey) private var sidebarStyleRawValue = ManagerSidebarStyle.defaultStyle.rawValue
+    @AppStorage(ManagerColorTheme.defaultsKey) private var colorThemeRawValue = ManagerColorTheme.defaultTheme.rawValue
 
     @State private var activeChannel: Channel = .extensions
     @State private var compatibilityFilter: CompatibilityFilter = .compatibleOnly
@@ -34,6 +45,19 @@ struct BetaExtensionMarketplaceView: View {
     @State private var localDiscoverySearchQuery = ""
     @State private var selectedUserscriptScene: BetaUserscriptScene?
     @State private var selectedUserscriptSort: BetaUserscriptSort = .todayDownload
+
+    @State private var inspectedItem: BetaMarketExtensionItem?
+    @State private var inspectedUserscript: BetaUserscriptMarketItem?
+    @State private var showingImportSheet = false
+    @State private var importLinkInput = ""
+
+    private var currentSidebarStyle: ManagerSidebarStyle {
+        ManagerSidebarStyle.resolve(sidebarStyleRawValue)
+    }
+
+    private var currentColorTheme: ManagerColorTheme {
+        ManagerColorTheme.resolve(colorThemeRawValue)
+    }
 
     private var currentSearchQuery: String {
         switch activeChannel {
@@ -67,78 +91,85 @@ struct BetaExtensionMarketplaceView: View {
         }
     }
 
-    @State private var inspectedItem: BetaMarketExtensionItem?
-    @State private var inspectedUserscript: BetaUserscriptMarketItem?
-    @State private var showingImportSheet = false
-    @State private var importLinkInput = ""
-
     private var gridColumns: [GridItem] {
         [GridItem(.adaptive(minimum: 224, maximum: 280), spacing: 14, alignment: .top)]
     }
 
-    private var combinedExtensionItems: [BetaMarketExtensionItem] {
-        guard !model.betaOnlineExtensionItems.isEmpty else {
-            return model.betaMarketplaceItems
+    private func computeExtensionListingSnapshot() -> ExtensionListingSnapshot {
+        let combined: [BetaMarketExtensionItem]
+        if model.betaOnlineExtensionItems.isEmpty {
+            combined = model.betaMarketplaceItems
+        } else {
+            var seenIDs = Set<String>()
+            var merged: [BetaMarketExtensionItem] = []
+            merged.reserveCapacity(model.betaOnlineExtensionItems.count + model.betaMarketplaceItems.count)
+            for item in model.betaOnlineExtensionItems where seenIDs.insert(item.id).inserted {
+                merged.append(item)
+            }
+            for item in model.betaMarketplaceItems where seenIDs.insert(item.id).inserted {
+                merged.append(item)
+            }
+            combined = merged
         }
-        var seenIDs = Set<String>()
-        var merged: [BetaMarketExtensionItem] = []
-        for item in model.betaOnlineExtensionItems where seenIDs.insert(item.id).inserted {
-            merged.append(item)
-        }
-        for item in model.betaMarketplaceItems where seenIDs.insert(item.id).inserted {
-            merged.append(item)
-        }
-        return merged
-    }
 
-    private var baseFilteredExtensions: [BetaMarketExtensionItem] {
         let query = extensionSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasMatchingLiveQuery = !model.betaOnlineExtensionItems.isEmpty
             && query.caseInsensitiveCompare(model.betaOnlineSearchQuery) == .orderedSame
-        let onlineIDs = Set(model.betaOnlineExtensionItems.map(\.id))
+        let onlineIDs = hasMatchingLiveQuery ? Set(model.betaOnlineExtensionItems.map(\.id)) : []
 
-        return combinedExtensionItems.filter { item in
-            if let origin = selectedOrigin, item.origin != origin {
-                return false
-            }
-            if let category = selectedCategory, item.category != category {
-                return false
-            }
+        var baseFiltered: [BetaMarketExtensionItem] = []
+        baseFiltered.reserveCapacity(combined.count)
+        var compatibleCount = 0
+        var partialCount = 0
+        var blockedCount = 0
+
+        for item in combined {
+            if let origin = selectedOrigin, item.origin != origin { continue }
+            if let category = selectedCategory, item.category != category { continue }
             if !query.isEmpty {
-                // 在线检索命中的当前查询结果直接展示；其余本地精选条目严格按关键词过滤，不把无关精选混进搜索结果。
-                if hasMatchingLiveQuery && onlineIDs.contains(item.id) {
-                    return true
+                if !(hasMatchingLiveQuery && onlineIDs.contains(item.id)) {
+                    let matched = item.name.localizedCaseInsensitiveContains(query)
+                        || item.descriptionText.localizedCaseInsensitiveContains(query)
+                        || item.sourceLabel.localizedCaseInsensitiveContains(query)
+                        || item.category.title.localizedCaseInsensitiveContains(query)
+                    if !matched { continue }
                 }
-                let matched = item.name.localizedCaseInsensitiveContains(query)
-                    || item.descriptionText.localizedCaseInsensitiveContains(query)
-                    || item.sourceLabel.localizedCaseInsensitiveContains(query)
-                    || item.category.title.localizedCaseInsensitiveContains(query)
-                if !matched { return false }
             }
-            return true
+            baseFiltered.append(item)
+            switch item.evaluation.verdict {
+            case .compatible: compatibleCount += 1
+            case .partial: partialCount += 1
+            case .incompatible: blockedCount += 1
+            }
         }
-    }
 
-    private var visibleExtensions: [BetaMarketExtensionItem] {
+        let visibleItems: [BetaMarketExtensionItem]
         switch compatibilityFilter {
         case .compatibleOnly:
-            return baseFilteredExtensions.filter { $0.evaluation.verdict == .compatible }
+            visibleItems = baseFiltered.filter { $0.evaluation.verdict == .compatible }
         case .partial:
-            return baseFilteredExtensions.filter { $0.evaluation.verdict == .partial }
+            visibleItems = baseFiltered.filter { $0.evaluation.verdict == .partial }
         case .incompatible:
-            return baseFilteredExtensions.filter { $0.evaluation.verdict == .incompatible }
+            visibleItems = baseFiltered.filter { $0.evaluation.verdict == .incompatible }
         case .all:
-            return baseFilteredExtensions
+            visibleItems = baseFiltered
         }
+
+        let hiddenCount = (compatibilityFilter == .compatibleOnly && !query.isEmpty)
+            ? (partialCount + blockedCount)
+            : 0
+
+        return ExtensionListingSnapshot(
+            baseFiltered: baseFiltered,
+            compatibleCount: compatibleCount,
+            partialCount: partialCount,
+            blockedCount: blockedCount,
+            visibleItems: visibleItems,
+            hiddenSearchHitCount: hiddenCount
+        )
     }
 
-    private var hiddenSearchHitCount: Int {
-        let query = extensionSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard compatibilityFilter == .compatibleOnly, !query.isEmpty else { return 0 }
-        return baseFilteredExtensions.filter { $0.evaluation.verdict != .compatible }.count
-    }
-
-    private var visibleUserscripts: [BetaUserscriptMarketItem] {
+    private func computeVisibleUserscripts() -> [BetaUserscriptMarketItem] {
         let query = userscriptSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let matchesServerQuery = model.hasLoadedLiveBetaUserscripts
             && query.caseInsensitiveCompare(model.betaUserscriptLoadedQuery) == .orderedSame
@@ -156,7 +187,7 @@ struct BetaExtensionMarketplaceView: View {
         }
     }
 
-    private var visibleLocalDiscoveredItems: [BetaMarketExtensionItem] {
+    private func computeVisibleLocalDiscoveredItems() -> [BetaMarketExtensionItem] {
         let query = localDiscoverySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return model.betaLocalDiscoveredItems }
         return model.betaLocalDiscoveredItems.filter { item in
@@ -167,18 +198,36 @@ struct BetaExtensionMarketplaceView: View {
         }
     }
 
+    private func latestItem(matching fallback: BetaMarketExtensionItem) -> BetaMarketExtensionItem {
+        if let found = model.betaOnlineExtensionItems.first(where: { $0.id == fallback.id }) { return found }
+        if let found = model.betaMarketplaceItems.first(where: { $0.id == fallback.id }) { return found }
+        if let found = model.betaLocalDiscoveredItems.first(where: { $0.id == fallback.id }) { return found }
+        return fallback
+    }
+
     var body: some View {
+        // 单次派生计算当前频道所需的列表与计数，避免单帧内重复 O(N) 过滤。
+        let extSnapshot: ExtensionListingSnapshot? = activeChannel == .extensions ? computeExtensionListingSnapshot() : nil
+
         VStack(spacing: 0) {
-            slimTwoRowHeader
+            slimTwoRowHeader(extensionSnapshot: extSnapshot)
             Rectangle()
                 .fill(palette.borderColor)
                 .frame(height: 0.5)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    if model.isBetaMarketplaceSettingsCorrupted {
+                        corruptedSettingsBanner
+                    }
+
+                    systemNetworkTransparencyNotice
+
                     switch activeChannel {
                     case .extensions:
-                        extensionsContent
+                        if let extSnapshot {
+                            extensionsContent(snapshot: extSnapshot)
+                        }
                     case .userscripts:
                         userscriptsContent
                     case .localDiscovery:
@@ -191,8 +240,9 @@ struct BetaExtensionMarketplaceView: View {
             .background(palette.canvasBackground)
         }
         .onAppear {
-            model.refreshUserscriptsDirectoryStatus()
-            model.refreshUserscriptsState()
+            model.ensureBetaMarketplaceReady()
+            model.refreshUserscriptsDirectoryStatus(allowWithoutExtension: true)
+            model.refreshUserscriptsState(allowWithoutExtension: true)
             if extensionSearchQuery.isEmpty && !model.betaOnlineSearchQuery.isEmpty {
                 extensionSearchQuery = model.betaOnlineSearchQuery
             }
@@ -201,156 +251,254 @@ struct BetaExtensionMarketplaceView: View {
             }
         }
         .onChange(of: activeChannel) { _, newChannel in
-            if newChannel == .userscripts && !model.hasLoadedLiveBetaUserscripts && !model.isLoadingBetaUserscripts {
-                model.loadBetaUserscripts(query: "", sort: selectedUserscriptSort)
+            if newChannel == .userscripts {
+                model.refreshUserscriptsDirectoryStatus(allowWithoutExtension: true)
+                model.refreshUserscriptsState(allowWithoutExtension: true)
+                if !model.hasLoadedLiveBetaUserscripts && !model.isLoadingBetaUserscripts {
+                    model.loadBetaUserscripts(query: "", sort: selectedUserscriptSort)
+                }
             }
         }
-        .sheet(item: $inspectedItem) { item in
-            BetaCompatibilityReportSheet(
-                item: item,
-                installState: model.betaMarketInstallState(for: item),
-                onConfirmInstall: {
-                    inspectedItem = nil
-                    model.startLoadBetaMarketItem(item, allowPartialConfirmed: item.evaluation.verdict == .partial)
-                }
-            )
+        .sheet(item: $inspectedItem) { snapshotItem in
+            let current = latestItem(matching: snapshotItem)
+            ManagerAppearanceProvider(sidebarStyle: currentSidebarStyle, colorTheme: currentColorTheme) {
+                BetaCompatibilityReportSheet(
+                    item: current,
+                    installState: model.betaMarketInstallState(for: current),
+                    isLoading: model.loadingBetaMarketItemIDs.contains(current.id),
+                    onOpenStorePage: {
+                        _ = model.openSafeHTTPSURL(current.storePageURL)
+                    },
+                    onConfirmInstall: {
+                        inspectedItem = nil
+                        model.startLoadBetaMarketItem(current, allowPartialConfirmed: current.evaluation.verdict == .partial)
+                    }
+                )
+            }
         }
         .sheet(item: $inspectedUserscript) { script in
-            BetaUserscriptDetailSheet(
-                script: script,
-                isInstalled: model.isBetaUserscriptInstalled(script),
-                onInstall: {
-                    inspectedUserscript = nil
-                    model.startInstallBetaUserscript(script)
-                }
-            )
+            ManagerAppearanceProvider(sidebarStyle: currentSidebarStyle, colorTheme: currentColorTheme) {
+                BetaUserscriptDetailSheet(
+                    script: script,
+                    isInstalled: model.isBetaUserscriptInstalled(script),
+                    isInstalling: model.installingBetaUserscriptIDs.contains(script.id),
+                    onOpenDetailPage: {
+                        _ = model.openSafeHTTPSURL(script.detailPageURL)
+                    },
+                    onInstall: {
+                        inspectedUserscript = nil
+                        model.startInstallBetaUserscript(script)
+                    }
+                )
+            }
         }
         .sheet(item: $model.pendingBetaPartialConfirmationItem) { item in
-            BetaPartialConfirmationSheet(
-                item: item,
-                onConfirm: {
-                    model.pendingBetaPartialConfirmationItem = nil
-                    model.startLoadBetaMarketItem(item, allowPartialConfirmed: true)
-                },
-                onCancel: {
-                    model.pendingBetaPartialConfirmationItem = nil
-                }
-            )
+            ManagerAppearanceProvider(sidebarStyle: currentSidebarStyle, colorTheme: currentColorTheme) {
+                BetaPartialConfirmationSheet(
+                    item: item,
+                    onConfirm: {
+                        model.pendingBetaPartialConfirmationItem = nil
+                        model.startLoadBetaMarketItem(item, allowPartialConfirmed: true)
+                    },
+                    onCancel: {
+                        model.pendingBetaPartialConfirmationItem = nil
+                    }
+                )
+            }
+        }
+        .sheet(item: $model.pendingBetaUserscriptConfirmation) { pending in
+            ManagerAppearanceProvider(sidebarStyle: currentSidebarStyle, colorTheme: currentColorTheme) {
+                BetaUserscriptInstallConfirmSheet(
+                    pending: pending,
+                    onConfirm: {
+                        Task { _ = await model.confirmPendingBetaUserscriptInstall() }
+                    },
+                    onCancel: {
+                        model.cancelPendingBetaUserscriptInstall()
+                    }
+                )
+            }
         }
         .sheet(isPresented: $showingImportSheet) {
-            BetaImportAndCheckSheet(
-                model: model,
-                linkInput: $importLinkInput
-            )
+            ManagerAppearanceProvider(sidebarStyle: currentSidebarStyle, colorTheme: currentColorTheme) {
+                BetaImportAndCheckSheet(
+                    model: model,
+                    linkInput: $importLinkInput
+                )
+            }
         }
     }
 
-    // MARK: - 两层极简顶部控制区
+    // MARK: - 顶部提示条（配置损坏告警 + 系统网络透明提示）
 
-    private var slimTwoRowHeader: some View {
-        VStack(spacing: 10) {
-            // 第 1 行：主频道切换 + 统一智能搜索（搜全网/粘链接回车直检）+ 本地包/链接 + 设置
-            HStack(spacing: 10) {
-                HStack(spacing: 3) {
-                    channelSegmentButton(.extensions, title: L10n.text("浏览器扩展"), badge: nil)
-                    channelSegmentButton(.userscripts, title: L10n.text("油猴脚本"), badge: L10n.text("平台"))
-                    channelSegmentButton(.localDiscovery, title: L10n.text("本机发现"), badge: nil)
+    private var corruptedSettingsBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.shield.fill")
+                .foregroundStyle(palette.dangerBadgeText)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("测试版外接市场配置文件损坏，已保护原文件未覆写")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.dangerBadgeText)
+                if let detail = model.betaMarketplaceSettingsCorruptedDetail, !detail.isEmpty {
+                    Text(detail)
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.secondaryText)
+                        .lineLimit(2)
                 }
-                .padding(3)
-                .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardSecondaryBackground))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 0.5))
+            }
+            Spacer(minLength: 8)
+            Button("备份并重置配置") {
+                model.resetCorruptedBetaMarketplaceSettings()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .fixedSize()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(RoundedRectangle(cornerRadius: 10).fill(palette.dangerBadgeFill))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.dangerBadgeStroke, lineWidth: 0.75))
+    }
 
-                // 统一智能搜索框
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 12))
-                        .foregroundStyle(palette.tertiaryText)
-                    TextField(currentSearchPlaceholder, text: currentSearchQueryBinding)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
-                    .onSubmit {
-                        handleOmniSearchSubmit()
-                    }
-                    if !currentSearchQuery.isEmpty {
-                        Button {
-                            currentSearchQueryBinding.wrappedValue = ""
-                            if activeChannel == .extensions {
-                                model.clearBetaOnlineSearch()
-                            } else if activeChannel == .userscripts {
-                                model.loadBetaUserscripts(query: "", sort: selectedUserscriptSort)
-                            }
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(palette.tertiaryText)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    if activeChannel != .localDiscovery {
-                        Button {
-                            handleOmniSearchSubmit()
-                        } label: {
-                            HStack(spacing: 4) {
-                                if (activeChannel == .extensions && model.isSearchingBetaOnlineExtensions)
-                                    || (activeChannel == .userscripts && model.isLoadingBetaUserscripts) {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                        .scaleEffect(0.75)
-                                }
-                                Text("在线搜")
-                                    .font(.system(size: 11, weight: .semibold))
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(RoundedRectangle(cornerRadius: 7).fill(palette.accentColor))
-                        }
-                        .buttonStyle(.plain)
-                    }
+    private var systemNetworkTransparencyNotice: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "network")
+                .font(.system(size: 11))
+                .foregroundStyle(palette.tertiaryText)
+            Text("在线检索与下载走系统网络（不经单环境代理）")
+                .font(.system(size: 11))
+                .foregroundStyle(palette.secondaryText)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 2)
+    }
+
+    // MARK: - 两层极简顶部控制区（窄窗口自动折行防压瘪）
+
+    private func slimTwoRowHeader(extensionSnapshot: ExtensionListingSnapshot?) -> some View {
+        let channelSwitcher = HStack(spacing: 3) {
+            channelSegmentButton(.extensions, title: L10n.text("浏览器扩展"), badge: nil)
+            channelSegmentButton(.userscripts, title: L10n.text("油猴脚本"), badge: L10n.text("平台"))
+            channelSegmentButton(.localDiscovery, title: L10n.text("本机发现"), badge: nil)
+        }
+        .padding(3)
+        .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardSecondaryBackground))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 0.5))
+        .fixedSize()
+
+        let searchBar = HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12))
+                .foregroundStyle(palette.tertiaryText)
+            TextField(currentSearchPlaceholder, text: currentSearchQueryBinding)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .onSubmit {
+                    handleOmniSearchSubmit()
                 }
-                .padding(.leading, 10)
-                .padding(.trailing, 5)
-                .frame(height: 32)
-                .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardSecondaryBackground))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 0.5))
-
-                // 统一本地包 / 链接入口按钮
+            if !currentSearchQuery.isEmpty {
                 Button {
-                    showingImportSheet = true
+                    currentSearchQueryBinding.wrappedValue = ""
+                    if activeChannel == .extensions {
+                        model.clearBetaOnlineSearch()
+                    } else if activeChannel == .userscripts {
+                        model.loadBetaUserscripts(query: "", sort: selectedUserscriptSort)
+                    }
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.tertiaryText)
+                }
+                .buttonStyle(.plain)
+            }
+            if activeChannel != .localDiscovery {
+                Button {
+                    handleOmniSearchSubmit()
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: "plus")
+                        if (activeChannel == .extensions && model.isSearchingBetaOnlineExtensions)
+                            || (activeChannel == .userscripts && model.isLoadingBetaUserscripts) {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.75)
+                        }
+                        Text("在线搜")
                             .font(.system(size: 11, weight: .semibold))
-                        Text("本地包 / 链接")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
                     }
-                    .foregroundStyle(palette.primaryText)
+                    .foregroundStyle(palette.accentForeground)
                     .padding(.horizontal, 10)
-                    .frame(height: 32)
+                    .padding(.vertical, 4)
+                    .background(RoundedRectangle(cornerRadius: 7).fill(palette.accentColor))
+                    .fixedSize()
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.leading, 10)
+        .padding(.trailing, 5)
+        .frame(minWidth: 240, maxWidth: .infinity)
+        .frame(height: 32)
+        .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardSecondaryBackground))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 0.5))
+
+        let trailingActions = HStack(spacing: 8) {
+            Button {
+                showingImportSheet = true
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("本地包 / 链接")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(palette.primaryText)
+                .padding(.horizontal, 10)
+                .frame(height: 32)
+                .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardBackground))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 0.5))
+                .fixedSize()
+            }
+            .buttonStyle(.plain)
+            .help("导入本地扩展包（.crx / .zip / .xpi / 目录）、.user.js 脚本或粘贴链接体检")
+
+            Button {
+                model.showingBetaModuleSheet = true
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(palette.secondaryText)
+                    .frame(width: 32, height: 32)
                     .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardBackground))
                     .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 0.5))
-                }
-                .buttonStyle(.plain)
-                .help("导入本地扩展包（.crx / .zip / .xpi / 目录）、.user.js 脚本或粘贴链接体检")
+            }
+            .buttonStyle(.plain)
+            .help("测试版外接市场设置、规则基线与模块开关")
+        }
+        .fixedSize()
 
-                // 测试版设置按钮
-                Button {
-                    model.showingBetaModuleSheet = true
-                } label: {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(palette.secondaryText)
-                        .frame(width: 32, height: 32)
-                        .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardBackground))
-                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 0.5))
+        return VStack(spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    channelSwitcher
+                    searchBar
+                    trailingActions
                 }
-                .buttonStyle(.plain)
-                .help("测试版外接市场设置、规则基线与模块开关")
+
+                VStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            channelSwitcher
+                        }
+                        trailingActions
+                    }
+                    searchBar
+                }
             }
 
-            // 第 2 行：按频道切换的轻量化单行过滤轨
-            if activeChannel == .extensions {
-                extensionsFilterRow
+            if activeChannel == .extensions, let extensionSnapshot {
+                extensionsFilterRow(snapshot: extensionSnapshot)
             } else if activeChannel == .userscripts {
                 userscriptsFilterRow
             }
@@ -369,10 +517,12 @@ struct BetaExtensionMarketplaceView: View {
                 Text(title)
                     .font(.system(size: 12, weight: isActive ? .semibold : .medium))
                     .foregroundStyle(isActive ? palette.primaryText : palette.secondaryText)
+                    .lineLimit(1)
                 if let badge {
                     Text(badge)
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(palette.positiveBadgeText)
+                        .lineLimit(1)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(Capsule().fill(palette.positiveBadgeBackground))
@@ -385,27 +535,22 @@ struct BetaExtensionMarketplaceView: View {
                     .fill(isActive ? palette.cardBackground : .clear)
                     .shadow(color: isActive ? palette.floatingShadowColor.opacity(0.35) : .clear, radius: 2, y: 1)
             )
+            .fixedSize()
         }
         .buttonStyle(.plain)
     }
 
-    private var extensionsFilterRow: some View {
-        let compatibleCount = baseFilteredExtensions.filter { $0.evaluation.verdict == .compatible }.count
-        let partialCount = baseFilteredExtensions.filter { $0.evaluation.verdict == .partial }.count
-        let blockedCount = baseFilteredExtensions.filter { $0.evaluation.verdict == .incompatible }.count
-        let totalCount = baseFilteredExtensions.count
-
-        return HStack(spacing: 8) {
-            HStack(spacing: 4) {
-                compatFilterButton(.compatibleOnly, title: L10n.text("仅看可用 (%lld)", compatibleCount))
-                compatFilterButton(.partial, title: L10n.text("部分受限 (%lld)", partialCount))
-                compatFilterButton(.incompatible, title: L10n.text("已置灰 (%lld)", blockedCount))
-                compatFilterButton(.all, title: L10n.text("全部 (%lld)", totalCount))
+    private func extensionsFilterRow(snapshot: ExtensionListingSnapshot) -> some View {
+        HStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    compatFilterButton(.compatibleOnly, title: L10n.text("仅看可用 (%lld)", snapshot.compatibleCount))
+                    compatFilterButton(.partial, title: L10n.text("部分受限 (%lld)", snapshot.partialCount))
+                    compatFilterButton(.incompatible, title: L10n.text("已置灰 (%lld)", snapshot.blockedCount))
+                    compatFilterButton(.all, title: L10n.text("全部 (%lld)", snapshot.baseFiltered.count))
+                }
             }
 
-            Spacer(minLength: 8)
-
-            // 干净的原生 Menu 下拉选择器（零滚动条、零双排胶囊拥挤）
             Menu {
                 Button(L10n.text("全部分类")) { selectedCategory = nil }
                 Divider()
@@ -444,6 +589,7 @@ struct BetaExtensionMarketplaceView: View {
             Text(title)
                 .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
                 .monospacedDigit()
+                .lineLimit(1)
                 .foregroundStyle(isActive ? palette.accentColor : palette.secondaryText)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 4.5)
@@ -451,20 +597,21 @@ struct BetaExtensionMarketplaceView: View {
                     RoundedRectangle(cornerRadius: 7)
                         .fill(isActive ? palette.accentSoftBackground : .clear)
                 )
+                .fixedSize()
         }
         .buttonStyle(.plain)
     }
 
     private var userscriptsFilterRow: some View {
         HStack(spacing: 8) {
-            HStack(spacing: 4) {
-                sceneFilterButton(nil, title: L10n.text("全部脚本"))
-                ForEach(BetaUserscriptScene.allCases, id: \.self) { scene in
-                    sceneFilterButton(scene, title: scene.title)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    sceneFilterButton(nil, title: L10n.text("全部脚本"))
+                    ForEach(BetaUserscriptScene.allCases, id: \.self) { scene in
+                        sceneFilterButton(scene, title: scene.title)
+                    }
                 }
             }
-
-            Spacer(minLength: 8)
 
             Menu {
                 ForEach(BetaUserscriptSort.allCases, id: \.self) { sort in
@@ -502,6 +649,7 @@ struct BetaExtensionMarketplaceView: View {
         } label: {
             Text(title)
                 .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
+                .lineLimit(1)
                 .foregroundStyle(isActive ? palette.accentColor : palette.secondaryText)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 4.5)
@@ -509,6 +657,7 @@ struct BetaExtensionMarketplaceView: View {
                     RoundedRectangle(cornerRadius: 7)
                         .fill(isActive ? palette.accentSoftBackground : .clear)
                 )
+                .fixedSize()
         }
         .buttonStyle(.plain)
     }
@@ -518,6 +667,7 @@ struct BetaExtensionMarketplaceView: View {
             Text(title)
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(palette.primaryText)
+                .lineLimit(1)
             Image(systemName: "chevron.down")
                 .font(.system(size: 9.5, weight: .semibold))
                 .foregroundStyle(palette.tertiaryText)
@@ -526,13 +676,13 @@ struct BetaExtensionMarketplaceView: View {
         .padding(.vertical, 4.5)
         .background(RoundedRectangle(cornerRadius: 7).fill(palette.cardSecondaryBackground))
         .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(palette.borderColor, lineWidth: 0.5))
+        .fixedSize()
     }
 
     // MARK: - 浏览器扩展视图
 
     @ViewBuilder
-    private var extensionsContent: some View {
-        // 在线联网检索结果提示条
+    private func extensionsContent(snapshot: ExtensionListingSnapshot) -> some View {
         if !model.betaOnlineExtensionItems.isEmpty {
             HStack(spacing: 10) {
                 Image(systemName: "globe")
@@ -553,6 +703,7 @@ struct BetaExtensionMarketplaceView: View {
                 .font(.system(size: 11.5, weight: .semibold))
                 .buttonStyle(.plain)
                 .foregroundStyle(palette.accentColor)
+                .fixedSize()
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
@@ -566,19 +717,29 @@ struct BetaExtensionMarketplaceView: View {
                 Text(L10n.text("在线扩展搜索暂不可用（%@），当前展示本地精选清单。", onlineError))
                     .font(.system(size: 11.5))
                     .foregroundStyle(palette.warningBadgeText)
-                Spacer()
+                Spacer(minLength: 8)
+                Button("重试") {
+                    model.searchBetaOnlineExtensions(query: extensionSearchQuery)
+                }
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(palette.warningBadgeText)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3.5)
+                .background(RoundedRectangle(cornerRadius: 6).fill(palette.cardBackground))
+                .buttonStyle(.plain)
+                .disabled(model.isSearchingBetaOnlineExtensions)
+                .fixedSize()
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .background(RoundedRectangle(cornerRadius: 10).fill(palette.warningBadgeBackground))
         }
 
-        // 默认「仅看可用」时搜索命中受限/置灰项的智能跳转提示
-        if hiddenSearchHitCount > 0 {
+        if snapshot.hiddenSearchHitCount > 0 {
             HStack(spacing: 10) {
                 Image(systemName: "sparkles")
                     .foregroundStyle(palette.warningBadgeText)
-                Text(L10n.text("「仅看可用」下隐藏了 %lld 款匹配「%@」的部分受限或已置灰扩展。", hiddenSearchHitCount, extensionSearchQuery))
+                Text(L10n.text("「仅看可用」下隐藏了 %lld 款匹配「%@」的部分受限或已置灰扩展。", snapshot.hiddenSearchHitCount, extensionSearchQuery))
                     .font(.system(size: 11.5))
                     .foregroundStyle(palette.warningBadgeText)
                 Spacer()
@@ -590,13 +751,19 @@ struct BetaExtensionMarketplaceView: View {
                 .padding(.vertical, 4)
                 .background(RoundedRectangle(cornerRadius: 7).fill(palette.cardBackground))
                 .buttonStyle(.plain)
+                .fixedSize()
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
             .background(RoundedRectangle(cornerRadius: 10).fill(palette.warningBadgeBackground))
         }
 
-        if visibleExtensions.isEmpty {
+        if snapshot.visibleItems.isEmpty && model.isSearchingBetaOnlineExtensions {
+            loadingPlaceholderView(
+                title: L10n.text("正在检索开放扩展库…"),
+                subtitle: L10n.text("正在联网查询匹配扩展并执行静态 Safari 权限预检，请稍候。")
+            )
+        } else if snapshot.visibleItems.isEmpty {
             VStack(spacing: 10) {
                 Image(systemName: "magnifyingglass.circle")
                     .font(.system(size: 28))
@@ -613,14 +780,15 @@ struct BetaExtensionMarketplaceView: View {
                         model.searchBetaOnlineExtensions(query: extensionSearchQuery)
                         compatibilityFilter = .all
                     } label: {
-                        Text("立即在线搜索全网扩展")
+                        Text(model.isSearchingBetaOnlineExtensions ? L10n.text("搜索中…") : L10n.text("立即在线搜索全网扩展"))
                             .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(palette.accentForeground)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 7)
                             .background(Capsule().fill(palette.accentColor))
                     }
                     .buttonStyle(.plain)
+                    .disabled(model.isSearchingBetaOnlineExtensions)
 
                     if compatibilityFilter != .all || selectedCategory != nil || selectedOrigin != nil {
                         Button("重置筛选") {
@@ -641,11 +809,14 @@ struct BetaExtensionMarketplaceView: View {
                     .strokeBorder(palette.borderColor, style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
             )
         } else {
+            let installStatesByID: [String: BetaMarketInstallState] = Dictionary(
+                uniqueKeysWithValues: snapshot.visibleItems.map { ($0.id, model.betaMarketInstallState(for: $0)) }
+            )
             LazyVGrid(columns: gridColumns, spacing: 14) {
-                ForEach(visibleExtensions) { item in
+                ForEach(snapshot.visibleItems) { item in
                     BetaMarketSquareCard(
                         item: item,
-                        installState: model.betaMarketInstallState(for: item),
+                        installState: installStatesByID[item.id] ?? .notInstalled,
                         isLoading: model.loadingBetaMarketItemIDs.contains(item.id),
                         onLoad: {
                             if item.evaluation.verdict == .partial {
@@ -669,7 +840,10 @@ struct BetaExtensionMarketplaceView: View {
 
     @ViewBuilder
     private var userscriptsContent: some View {
-        // 顶部自感知 Userscripts 宿主状态条
+        let visibleScripts = computeVisibleUserscripts()
+        let installedIndex = model.buildBetaInstalledUserscriptIndex()
+        let hostRecord = model.userscriptsExtensionRecord
+
         HStack(spacing: 10) {
             Circle()
                 .fill(model.isBetaUserscriptsHostInstalled ? palette.runningDotColor : palette.startingDotColor)
@@ -678,7 +852,7 @@ struct BetaExtensionMarketplaceView: View {
                 Text(
                     model.isBetaUserscriptsHostInstalled
                         ? L10n.text("Userscripts 原生宿主已就绪 · 已管理 %lld 个脚本", model.userscriptsList.count)
-                        : L10n.text("尚未启用 Userscripts 原生运行宿主")
+                        : L10n.text("尚未启用 Userscripts 原生运行宿主 · 已收藏 %lld 个脚本", model.userscriptsList.count)
                 )
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(palette.primaryText)
@@ -698,22 +872,34 @@ struct BetaExtensionMarketplaceView: View {
                     Text("去发现宿主")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(palette.warningBadgeText)
+                        .lineLimit(1)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(Capsule().fill(palette.warningBadgeBackground))
+                        .fixedSize()
                 }
                 .buttonStyle(.plain)
             }
             Button {
-                model.extensionsWorkspaceTab = .installed
+                if let hostRecord {
+                    model.openExtensionsWorkspace(tab: .installed, selecting: hostRecord.id)
+                } else {
+                    model.openUserscriptsDirectory()
+                }
             } label: {
-                Text(L10n.text("管理脚本 (%lld)", model.userscriptsList.count))
-                    .font(.system(size: 11.5, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(palette.accentColor)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Capsule().fill(palette.accentSoftBackground))
+                Text(
+                    hostRecord != nil
+                        ? L10n.text("管理脚本 (%lld)", model.userscriptsList.count)
+                        : L10n.text("打开脚本目录 (%lld)", model.userscriptsList.count)
+                )
+                .font(.system(size: 11.5, weight: .medium))
+                .monospacedDigit()
+                .lineLimit(1)
+                .foregroundStyle(palette.accentColor)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(palette.accentSoftBackground))
+                .fixedSize()
             }
             .buttonStyle(.plain)
         }
@@ -729,14 +915,30 @@ struct BetaExtensionMarketplaceView: View {
                 Text(L10n.text("ScriptCat 实时拉取失败（%@），当前展示内置精选脚本。", usError))
                     .font(.system(size: 11.5))
                     .foregroundStyle(palette.warningBadgeText)
-                Spacer()
+                Spacer(minLength: 8)
+                Button("重试") {
+                    model.loadBetaUserscripts(query: userscriptSearchQuery, sort: selectedUserscriptSort)
+                }
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(palette.warningBadgeText)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3.5)
+                .background(RoundedRectangle(cornerRadius: 6).fill(palette.cardBackground))
+                .buttonStyle(.plain)
+                .disabled(model.isLoadingBetaUserscripts)
+                .fixedSize()
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .background(RoundedRectangle(cornerRadius: 10).fill(palette.warningBadgeBackground))
         }
 
-        if visibleUserscripts.isEmpty {
+        if visibleScripts.isEmpty && model.isLoadingBetaUserscripts {
+            loadingPlaceholderView(
+                title: L10n.text("正在拉取油猴脚本列表…"),
+                subtitle: L10n.text("正在检索 ScriptCat 社区脚本并解析元信息，请稍候。")
+            )
+        } else if visibleScripts.isEmpty {
             VStack(spacing: 10) {
                 Image(systemName: "scroll")
                     .font(.system(size: 28))
@@ -757,10 +959,10 @@ struct BetaExtensionMarketplaceView: View {
             )
         } else {
             LazyVGrid(columns: gridColumns, spacing: 14) {
-                ForEach(visibleUserscripts) { script in
+                ForEach(visibleScripts) { script in
                     BetaUserscriptSquareCard(
                         script: script,
-                        isInstalled: model.isBetaUserscriptInstalled(script),
+                        isInstalled: installedIndex.contains(script),
                         isInstalling: model.installingBetaUserscriptIDs.contains(script.id),
                         onInstall: { model.startInstallBetaUserscript(script) },
                         onInspect: { inspectedUserscript = script }
@@ -774,41 +976,98 @@ struct BetaExtensionMarketplaceView: View {
 
     @ViewBuilder
     private var localDiscoveryContent: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("本机 Chrome / Edge 扩展按需只读发现")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(palette.primaryText)
-                Text("绝不静默扫描；仅在你显式授权目录后读取清单、自动版本去重并执行四层 Safari 兼容性体检。")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(palette.secondaryText)
-            }
-            Spacer()
-            Button {
-                presentLocalBrowserDirectoryPicker()
-            } label: {
-                Text(model.betaMarketplaceSettings.authorizedLocalDirectories.isEmpty ? L10n.text("授权选择目录…") : L10n.text("添加目录…"))
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6.5)
-                    .background(Capsule().fill(palette.accentColor))
-            }
-            .buttonStyle(.plain)
+        let visibleLocal = computeVisibleLocalDiscoveredItems()
+        let inaccessibleSet = Set(model.betaLocalInaccessibleDirectories)
 
-            if !model.betaMarketplaceSettings.authorizedLocalDirectories.isEmpty {
-                Button {
-                    model.scanAuthorizedLocalChromiumDirectories()
-                } label: {
-                    Text(model.isScanningBetaLocalExtensions ? L10n.text("扫描中…") : L10n.text("重新扫描"))
-                        .font(.system(size: 12, weight: .medium))
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("本机 Chrome / Edge 扩展按需只读发现")
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(palette.primaryText)
+                    Text("绝不静默扫描；仅在你显式授权目录后读取清单、自动版本去重并执行四层 Safari 兼容性体检。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.secondaryText)
+                }
+                Spacer()
+                Button {
+                    presentLocalBrowserDirectoryPicker()
+                } label: {
+                    Text(model.betaMarketplaceSettings.authorizedLocalDirectories.isEmpty ? L10n.text("授权选择目录…") : L10n.text("添加目录…"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.accentForeground)
+                        .lineLimit(1)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6.5)
-                        .background(Capsule().fill(palette.cardSecondaryBackground))
+                        .background(Capsule().fill(palette.accentColor))
+                        .fixedSize()
                 }
                 .buttonStyle(.plain)
-                .disabled(model.isScanningBetaLocalExtensions)
+
+                if !model.betaMarketplaceSettings.authorizedLocalDirectories.isEmpty {
+                    Button {
+                        model.scanAuthorizedLocalChromiumDirectories()
+                    } label: {
+                        Text(model.isScanningBetaLocalExtensions ? L10n.text("扫描中…") : L10n.text("重新扫描"))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(palette.primaryText)
+                            .lineLimit(1)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6.5)
+                            .background(Capsule().fill(palette.cardSecondaryBackground))
+                            .fixedSize()
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.isScanningBetaLocalExtensions)
+                }
+            }
+
+            if !model.betaMarketplaceSettings.authorizedLocalDirectories.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(L10n.text("已授权目录（%lld）", model.betaMarketplaceSettings.authorizedLocalDirectories.count))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.secondaryText)
+
+                    ForEach(model.betaMarketplaceSettings.authorizedLocalDirectories, id: \.self) { dirPath in
+                        let isInaccessible = inaccessibleSet.contains(dirPath)
+                        let displayDir = (dirPath as NSString).abbreviatingWithTildeInPath
+                        HStack(spacing: 8) {
+                            Image(systemName: isInaccessible ? "exclamationmark.triangle.fill" : "folder")
+                                .font(.system(size: 11))
+                                .foregroundStyle(isInaccessible ? palette.warningBadgeText : palette.secondaryText)
+                            Text(verbatim: displayDir)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(isInaccessible ? palette.warningBadgeText : palette.primaryText)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            if isInaccessible {
+                                Text("无法读取")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(palette.warningBadgeText)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Capsule().fill(palette.warningBadgeBackground))
+                                    .fixedSize()
+                            }
+                            Spacer(minLength: 6)
+                            Button {
+                                model.removeAuthorizedLocalChromiumDirectory(dirPath)
+                            } label: {
+                                Text("移除")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(palette.dangerBadgeText)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(RoundedRectangle(cornerRadius: 6).fill(palette.dangerBadgeFill))
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize()
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(palette.cardSecondaryBackground))
+                    }
+                }
             }
         }
         .padding(14)
@@ -819,7 +1078,7 @@ struct BetaExtensionMarketplaceView: View {
             HStack(spacing: 8) {
                 Image(systemName: "lock.shield")
                     .foregroundStyle(palette.warningBadgeText)
-                Text(L10n.text("有 %lld 个已登记目录暂时无法读取，可重新选择目录授权。", model.betaLocalInaccessibleDirectories.count))
+                Text(L10n.text("有 %lld 个已登记目录暂时无法读取，可在上方直接移除失效目录或重新授权。", model.betaLocalInaccessibleDirectories.count))
                     .font(.system(size: 11.5))
                     .foregroundStyle(palette.warningBadgeText)
                 Spacer()
@@ -829,13 +1088,19 @@ struct BetaExtensionMarketplaceView: View {
                 .font(.system(size: 11.5, weight: .semibold))
                 .buttonStyle(.plain)
                 .foregroundStyle(palette.warningBadgeText)
+                .fixedSize()
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
             .background(RoundedRectangle(cornerRadius: 10).fill(palette.warningBadgeBackground))
         }
 
-        if visibleLocalDiscoveredItems.isEmpty {
+        if visibleLocal.isEmpty && model.isScanningBetaLocalExtensions {
+            loadingPlaceholderView(
+                title: L10n.text("正在扫描已授权本机扩展目录…"),
+                subtitle: L10n.text("正在读取扩展清单、执行版本去重与静态 Safari 兼容体检，请稍候。")
+            )
+        } else if visibleLocal.isEmpty {
             VStack(spacing: 8) {
                 Image(systemName: "folder.badge.questionmark")
                     .font(.system(size: 26))
@@ -853,11 +1118,14 @@ struct BetaExtensionMarketplaceView: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 44)
         } else {
+            let installStatesByID: [String: BetaMarketInstallState] = Dictionary(
+                uniqueKeysWithValues: visibleLocal.map { ($0.id, model.betaMarketInstallState(for: $0)) }
+            )
             LazyVGrid(columns: gridColumns, spacing: 14) {
-                ForEach(visibleLocalDiscoveredItems) { item in
+                ForEach(visibleLocal) { item in
                     BetaMarketSquareCard(
                         item: item,
-                        installState: model.betaMarketInstallState(for: item),
+                        installState: installStatesByID[item.id] ?? .notInstalled,
                         isLoading: model.loadingBetaMarketItemIDs.contains(item.id),
                         onLoad: {
                             if item.evaluation.verdict == .partial {
@@ -875,6 +1143,30 @@ struct BetaExtensionMarketplaceView: View {
                 }
             }
         }
+    }
+
+    private func loadingPlaceholderView(title: String, subtitle: String) -> some View {
+        VStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.regular)
+            Text(title)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(palette.primaryText)
+            Text(subtitle)
+                .font(.system(size: 12))
+                .foregroundStyle(palette.secondaryText)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 48)
+        .background(
+            RoundedRectangle(cornerRadius: 14)
+                .fill(palette.cardBackground.opacity(0.6))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14)
+                        .strokeBorder(palette.borderColor, lineWidth: 0.75)
+                )
+        )
     }
 
     // MARK: - 统一智能搜索与链接路由
@@ -921,6 +1213,7 @@ struct BetaExtensionMarketplaceView: View {
         }
     }
 
+    /// 非阻塞异步选择本机 Chrome / Edge 扩展目录（禁止模态 `runModal()` 阻塞主线程）。
     private func presentLocalBrowserDirectoryPicker() {
         let panel = NSOpenPanel()
         panel.title = L10n.text("选择本机 Chrome / Edge 扩展目录（仅只读发现）")
@@ -932,13 +1225,21 @@ struct BetaExtensionMarketplaceView: View {
         if FileManager.default.fileExists(atPath: chromeDefault.path) {
             panel.directoryURL = chromeDefault
         }
-        if panel.runModal() == .OK, let url = panel.url {
-            model.authorizeAndScanLocalChromiumDirectory(url)
+        let handleResponse: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                model.authorizeAndScanLocalChromiumDirectory(url)
+            }
+        }
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+            panel.beginSheetModal(for: window, completionHandler: handleResponse)
+        } else {
+            panel.begin(completionHandler: handleResponse)
         }
     }
 }
 
-// MARK: - V2 精修扩展方卡（柔光渐变/真实图标 + 极简状态微点 + 左竖线 1 行降级 + 胶囊按钮）
+// MARK: - 扩展方卡（受控缓存图标 + 极简状态微点 + 高对比度置灰态 + 胶囊主按钮）
 
 private struct BetaMarketSquareCard: View {
     let item: BetaMarketExtensionItem
@@ -960,6 +1261,10 @@ private struct BetaMarketSquareCard: View {
         item.evaluation.verdict == .partial && !isBlocked
     }
 
+    private var isStorePageOnly: Bool {
+        item.localPath == nil && item.downloadURL == nil && item.storePageURL != nil
+    }
+
     private var hoverTooltipText: String {
         var lines = ["\(item.name)  v\(item.version) · \(item.sourceLabel)", item.descriptionText]
         if let reason = item.evaluation.blockReason, !reason.isEmpty {
@@ -975,7 +1280,6 @@ private struct BetaMarketSquareCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // 顶部：精致图标 + 极简状态微点
             HStack(alignment: .top) {
                 BetaItemIconBadge(
                     symbol: item.iconSymbol,
@@ -987,7 +1291,6 @@ private struct BetaMarketSquareCard: View {
                 statusMicroBadge
             }
 
-            // 标题与元数据行
             Text(item.name)
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(isBlocked ? palette.secondaryText : palette.primaryText)
@@ -1007,11 +1310,10 @@ private struct BetaMarketSquareCard: View {
             }
             .font(.system(size: 11))
             .monospacedDigit()
-            .foregroundStyle(palette.tertiaryText)
+            .foregroundStyle(palette.secondaryText)
             .lineLimit(1)
             .padding(.top, 2)
 
-            // 2 行截断描述
             Text(item.descriptionText)
                 .font(.system(size: 12))
                 .foregroundStyle(palette.secondaryText)
@@ -1020,7 +1322,6 @@ private struct BetaMarketSquareCard: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, 7)
 
-            // 左侧 2px 语义竖线单行精炼说明（取代突兀大橙盒）
             if let note = compactSemanticNote {
                 HStack(spacing: 7) {
                     RoundedRectangle(cornerRadius: 1)
@@ -1041,7 +1342,6 @@ private struct BetaMarketSquareCard: View {
                 .frame(height: 0.5)
                 .padding(.bottom, 9)
 
-            // 底部操作栏：低噪详情按钮 + 胶囊主按钮
             HStack(spacing: 8) {
                 Button("体检详情", action: onInspect)
                     .font(.system(size: 11.5, weight: .medium))
@@ -1057,7 +1357,7 @@ private struct BetaMarketSquareCard: View {
         .frame(minHeight: 206, alignment: .topLeading)
         .background(
             RoundedRectangle(cornerRadius: 14)
-                .fill(palette.cardBackground)
+                .fill(isBlocked ? palette.cardSecondaryBackground : palette.cardBackground)
                 .shadow(
                     color: palette.floatingShadowColor.opacity(isHovering ? 0.55 : 0.16),
                     radius: isHovering ? 12 : 3,
@@ -1068,7 +1368,6 @@ private struct BetaMarketSquareCard: View {
             RoundedRectangle(cornerRadius: 14)
                 .strokeBorder(isHovering ? palette.strongBorderColor : palette.borderColor, lineWidth: 0.5)
         )
-        .opacity(isBlocked ? (isHovering ? 0.88 : 0.72) : 1.0)
         .offset(y: isHovering && !isBlocked ? -1.5 : 0)
         .animation(.easeOut(duration: 0.16), value: isHovering)
         .help(hoverTooltipText)
@@ -1090,7 +1389,7 @@ private struct BetaMarketSquareCard: View {
             microDot(color: palette.dangerBadgeText, text: L10n.text("升级受阻"), textColor: palette.dangerBadgeText)
         case .notInstalled:
             if isBlocked {
-                microDot(color: palette.tertiaryText, text: L10n.text("不支持"), textColor: palette.tertiaryText)
+                microDot(color: palette.secondaryText, text: L10n.text("不支持"), textColor: palette.secondaryText)
             } else if isPartial {
                 microDot(color: palette.startingDotColor, text: L10n.text("部分受限"), textColor: palette.warningBadgeText)
             } else {
@@ -1128,7 +1427,7 @@ private struct BetaMarketSquareCard: View {
             return (palette.dangerBadgeText, palette.dangerBadgeText, reason)
         default:
             if isBlocked, let reason = item.evaluation.blockReason {
-                return (palette.tertiaryText, palette.tertiaryText, reason)
+                return (palette.secondaryText, palette.secondaryText, reason)
             }
             if isPartial, let firstWarn = item.evaluation.degradedCapabilities.first {
                 return (palette.startingDotColor, palette.secondaryText, L10n.text("降级 · %@", firstWarn))
@@ -1164,17 +1463,18 @@ private struct BetaMarketSquareCard: View {
             Button(action: onInspect) {
                 Text("查看原因")
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(palette.tertiaryText)
+                    .foregroundStyle(palette.secondaryText)
                     .padding(.horizontal, 11)
                     .padding(.vertical, 4.5)
-                    .background(Capsule().fill(palette.cardSecondaryBackground))
+                    .background(Capsule().fill(palette.cardBackground))
+                    .overlay(Capsule().strokeBorder(palette.borderColor, lineWidth: 0.5))
             }
             .buttonStyle(.plain)
         case .upgradeAvailable:
             Button(action: onLoad) {
-                Text(isLoading ? L10n.text("升级中…") : L10n.text("升级"))
+                Text(isLoading ? L10n.text("升级中…") : (isStorePageOnly ? L10n.text("前往商店页") : L10n.text("升级")))
                     .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(palette.accentForeground)
                     .padding(.horizontal, 13)
                     .padding(.vertical, 4.5)
                     .background(Capsule().fill(palette.accentColor))
@@ -1186,12 +1486,25 @@ private struct BetaMarketSquareCard: View {
                 Button(action: onInspect) {
                     Text("查看原因")
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(palette.tertiaryText)
+                        .foregroundStyle(palette.secondaryText)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 4.5)
+                        .background(Capsule().fill(palette.cardBackground))
+                        .overlay(Capsule().strokeBorder(palette.borderColor, lineWidth: 0.5))
+                }
+                .buttonStyle(.plain)
+            } else if isStorePageOnly {
+                Button(action: onLoad) {
+                    Text("前往商店页")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.primaryText)
                         .padding(.horizontal, 11)
                         .padding(.vertical, 4.5)
                         .background(Capsule().fill(palette.cardSecondaryBackground))
+                        .overlay(Capsule().strokeBorder(palette.borderColor, lineWidth: 0.5))
                 }
                 .buttonStyle(.plain)
+                .disabled(isLoading)
             } else if isPartial {
                 Button(action: onLoad) {
                     Text(isLoading ? L10n.text("安装中…") : L10n.text("了解并安装"))
@@ -1208,7 +1521,7 @@ private struct BetaMarketSquareCard: View {
                 Button(action: onLoad) {
                     Text(isLoading ? L10n.text("安装中…") : L10n.text("安装"))
                         .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(palette.accentForeground)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 4.5)
                         .background(Capsule().fill(palette.accentColor))
@@ -1283,7 +1596,7 @@ private struct BetaUserscriptSquareCard: View {
             }
             .font(.system(size: 11))
             .monospacedDigit()
-            .foregroundStyle(palette.tertiaryText)
+            .foregroundStyle(palette.secondaryText)
             .lineLimit(1)
             .padding(.top, 2)
 
@@ -1348,7 +1661,7 @@ private struct BetaUserscriptSquareCard: View {
                     Button(action: onInstall) {
                         Text(isInstalling ? L10n.text("安装中…") : L10n.text("安装脚本"))
                             .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(palette.accentForeground)
                             .padding(.horizontal, 13)
                             .padding(.vertical, 4.5)
                             .background(Capsule().fill(palette.accentColor))
@@ -1382,7 +1695,7 @@ private struct BetaUserscriptSquareCard: View {
     }
 }
 
-// MARK: - 图标组件（优先真实高清图标，无图柔光渐变回退）
+// MARK: - 受控安全图标组件（NSCache + 白名单 + .ephemeral 有界流式，零裸 AsyncImage）
 
 private struct BetaItemIconBadge: View {
     let symbol: String
@@ -1390,25 +1703,29 @@ private struct BetaItemIconBadge: View {
     let imageURLString: String?
     let desaturated: Bool
 
+    @Environment(\.managerAppearancePalette) private var palette
+    @State private var loadedImage: NSImage?
+
     private var baseColor: Color {
         Color(betaHex: tintHex)
     }
 
+    private var cachedOrLoadedImage: NSImage? {
+        if let loadedImage { return loadedImage }
+        if let imageURLString {
+            return BetaSafeIconLoader.shared.cachedImage(for: imageURLString)
+        }
+        return nil
+    }
+
     var body: some View {
         Group {
-            if let imageURLString, let url = URL(string: imageURLString) {
-                AsyncImage(url: url) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .scaledToFit()
-                            .padding(4)
-                            .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.04)))
-                    default:
-                        fallbackBadge
-                    }
-                }
+            if let nsImage = cachedOrLoadedImage {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .scaledToFit()
+                    .padding(4)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.04)))
             } else {
                 fallbackBadge
             }
@@ -1416,6 +1733,20 @@ private struct BetaItemIconBadge: View {
         .frame(width: 40, height: 40)
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .saturation(desaturated ? 0.15 : 1.0)
+        .task(id: imageURLString) {
+            guard let imageURLString, !imageURLString.isEmpty else {
+                loadedImage = nil
+                return
+            }
+            if let hit = BetaSafeIconLoader.shared.cachedImage(for: imageURLString) {
+                loadedImage = hit
+                return
+            }
+            loadedImage = nil
+            let fetched = await BetaSafeIconLoader.shared.loadImage(from: imageURLString)
+            guard !Task.isCancelled else { return }
+            loadedImage = fetched
+        }
     }
 
     private var fallbackBadge: some View {
@@ -1428,14 +1759,14 @@ private struct BetaItemIconBadge: View {
                         endPoint: .bottomTrailing
                     )
                 )
-            Text(symbol)
+            Text(verbatim: symbol)
                 .font(.system(size: 13.5, weight: .bold, design: .rounded))
-                .foregroundStyle(.white)
+                .foregroundStyle(palette.accentForeground)
         }
     }
 }
 
-// MARK: - 弹窗：统一导入与链接体检 / 四层体检 / 油猴详情 / 部分受限确认 / 首次告知 / 模块管理
+// MARK: - 弹窗：统一导入与链接体检 / 四层体检 / 油猴详情 / 油猴高危权限确认 / 部分受限确认 / 首次告知 / 模块管理
 
 private struct BetaImportAndCheckSheet: View {
     @ObservedObject var model: ManagerModel
@@ -1443,11 +1774,20 @@ private struct BetaImportAndCheckSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.managerAppearancePalette) private var palette
 
+    private var isInstallingUserscript: Bool {
+        !model.installingBetaUserscriptIDs.isEmpty
+    }
+
+    private var isBusy: Bool {
+        model.betaPackageCheckState?.isRunning == true || isInstallingUserscript
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("通过链接或本地文件导入")
                     .font(.headline)
+                    .foregroundStyle(palette.primaryText)
                 Spacer()
                 Button("关闭") { dismiss() }
                     .buttonStyle(.bordered)
@@ -1460,18 +1800,18 @@ private struct BetaImportAndCheckSheet: View {
                     .foregroundStyle(palette.secondaryText)
                 HStack(spacing: 8) {
                     TextField(
-                        "支持 Chrome / Edge / AMO / GitHub .zip / ScriptCat & Greasy Fork .user.js",
+                        "支持 Chrome / Edge / AMO / GitHub .zip / .xpi / ScriptCat & Greasy Fork .user.js",
                         text: $linkInput
                     )
                     .textFieldStyle(.roundedBorder)
                     .onSubmit {
                         submitImportInput()
                     }
-                    Button("解析并体检") {
+                    Button(isInstallingUserscript ? L10n.text("导入中…") : L10n.text("解析并体检")) {
                         submitImportInput()
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(linkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.betaPackageCheckState?.isRunning == true)
+                    .disabled(linkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isBusy)
                 }
             }
 
@@ -1479,7 +1819,8 @@ private struct BetaImportAndCheckSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("选择本地扩展包或油猴脚本文件")
                         .font(.caption.weight(.semibold))
-                    Text("自动识别 .crx / .zip / .xpi / 扩展目录（走四层体检）或 .user.js（写入脚本库）")
+                        .foregroundStyle(palette.primaryText)
+                    Text("自动识别 .crx / .zip / .xpi / 扩展目录（走四层体检）或 .user.js（预览权限后写入脚本库）")
                         .font(.caption2)
                         .foregroundStyle(palette.secondaryText)
                 }
@@ -1488,9 +1829,23 @@ private struct BetaImportAndCheckSheet: View {
                     presentUnifiedLocalFilePicker()
                 }
                 .buttonStyle(.bordered)
+                .disabled(isBusy)
             }
             .padding(10)
             .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardSecondaryBackground))
+
+            if isInstallingUserscript {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在解析并导入油猴脚本，请稍候…")
+                        .font(.caption)
+                        .foregroundStyle(palette.secondaryText)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8).fill(palette.cardSecondaryBackground))
+            }
 
             if let check = model.betaPackageCheckState {
                 VStack(alignment: .leading, spacing: 10) {
@@ -1498,6 +1853,7 @@ private struct BetaImportAndCheckSheet: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(check.candidateName)
                                 .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(palette.primaryText)
                             Text(verbatim: "\(check.origin.title) · v\(check.candidateVersion)")
                                 .font(.caption)
                                 .foregroundStyle(palette.secondaryText)
@@ -1524,11 +1880,14 @@ private struct BetaImportAndCheckSheet: View {
                         }
                     }
 
-                    VStack(spacing: 6) {
-                        ForEach(check.evaluation.layers) { step in
-                            BetaLayerStepRow(step: step)
+                    ScrollView {
+                        VStack(spacing: 6) {
+                            ForEach(check.evaluation.layers) { step in
+                                BetaLayerStepRow(step: step)
+                            }
                         }
                     }
+                    .frame(maxHeight: 260)
                 }
                 .padding(12)
                 .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardSecondaryBackground))
@@ -1543,7 +1902,7 @@ private struct BetaImportAndCheckSheet: View {
 
     private func submitImportInput() {
         let trimmed = linkInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, model.betaPackageCheckState?.isRunning != true else { return }
+        guard !trimmed.isEmpty, !isBusy else { return }
         if trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") {
             let expanded = (trimmed as NSString).expandingTildeInPath
             if FileManager.default.fileExists(atPath: expanded) {
@@ -1565,6 +1924,7 @@ private struct BetaImportAndCheckSheet: View {
         }
     }
 
+    /// 非阻塞异步打开本地文件选择器，避免在已打开 Sheet 内执行同步 `runModal()` 阻塞主线程。
     private func presentUnifiedLocalFilePicker() {
         let panel = NSOpenPanel()
         panel.title = L10n.text("选择扩展包（.crx / .zip / .xpi / 目录）或油猴脚本（.user.js）")
@@ -1576,20 +1936,26 @@ private struct BetaImportAndCheckSheet: View {
         if let xpi = UTType(filenameExtension: "xpi") { types.append(xpi) }
         if let js = UTType(filenameExtension: "js") { types.append(js) }
         panel.allowedContentTypes = types
-        if panel.runModal() == .OK, let url = panel.url {
-            if url.lastPathComponent.lowercased().hasSuffix(".user.js") {
-                model.startInstallBetaUserscript(fromLocalFile: url) {
-                    dismiss()
+
+        let handleResponse: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                if url.lastPathComponent.lowercased().hasSuffix(".user.js") {
+                    model.startInstallBetaUserscript(fromLocalFile: url) {
+                        dismiss()
+                    }
+                } else {
+                    model.startBetaLocalPackageCheck(
+                        sourceURL: url,
+                        display: url.lastPathComponent,
+                        origin: .openSource,
+                        logicalID: nil,
+                        cleanupDir: nil
+                    )
                 }
-            } else {
-                model.startBetaLocalPackageCheck(
-                    sourceURL: url,
-                    display: url.lastPathComponent,
-                    origin: .openSource,
-                    cleanupDir: nil
-                )
             }
         }
+        panel.begin(completionHandler: handleResponse)
     }
 }
 
@@ -1641,9 +2007,15 @@ private struct BetaLayerStepRow: View {
 private struct BetaCompatibilityReportSheet: View {
     let item: BetaMarketExtensionItem
     let installState: BetaMarketInstallState
+    let isLoading: Bool
+    let onOpenStorePage: () -> Void
     let onConfirmInstall: () -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.managerAppearancePalette) private var palette
+
+    private var isStorePageOnly: Bool {
+        item.localPath == nil && item.downloadURL == nil && item.storePageURL != nil
+    }
 
     private var canInstallDirectly: Bool {
         switch installState {
@@ -1652,6 +2024,14 @@ private struct BetaCompatibilityReportSheet: View {
         default:
             return false
         }
+    }
+
+    private var primaryActionTitle: String {
+        if isLoading { return L10n.text("安装中…") }
+        if isStorePageOnly { return L10n.text("前往商店页") }
+        return item.evaluation.verdict == .partial
+            ? L10n.text("知情并加载为现有扩展")
+            : L10n.text("执行引擎预检并安装")
     }
 
     var body: some View {
@@ -1666,6 +2046,7 @@ private struct BetaCompatibilityReportSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.name)
                         .font(.headline)
+                        .foregroundStyle(palette.primaryText)
                     Text(verbatim: "\(item.sourceLabel) · v\(item.version)")
                         .font(.caption)
                         .foregroundStyle(palette.secondaryText)
@@ -1673,40 +2054,41 @@ private struct BetaCompatibilityReportSheet: View {
                 Spacer()
             }
 
-            Text(item.descriptionText)
-                .font(.caption)
-                .foregroundStyle(palette.secondaryText)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(item.descriptionText)
+                        .font(.caption)
+                        .foregroundStyle(palette.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
 
-            VStack(spacing: 7) {
-                ForEach(item.evaluation.layers) { step in
-                    BetaLayerStepRow(step: step)
+                    VStack(spacing: 7) {
+                        ForEach(item.evaluation.layers) { step in
+                            BetaLayerStepRow(step: step)
+                        }
+                    }
+
+                    if let hint = item.evaluation.alternativeHint {
+                        Text(L10n.text("替代建议：%@", hint))
+                            .font(.caption)
+                            .foregroundStyle(palette.secondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
-
-            if let hint = item.evaluation.alternativeHint {
-                Text(L10n.text("替代建议：%@", hint))
-                    .font(.caption)
-                    .foregroundStyle(palette.secondaryText)
-            }
+            .frame(maxHeight: 360)
 
             HStack {
-                if let pageStr = item.storePageURL, let pageURL = URL(string: pageStr) {
-                    Button("打开商店页") {
-                        NSWorkspace.shared.open(pageURL)
-                    }
-                    .buttonStyle(.bordered)
+                if item.storePageURL != nil {
+                    Button("打开商店页", action: onOpenStorePage)
+                        .buttonStyle(.bordered)
                 }
                 Spacer()
                 Button("关闭") { dismiss() }
                     .buttonStyle(.bordered)
                 if canInstallDirectly {
-                    Button(
-                        item.evaluation.verdict == .partial
-                            ? L10n.text("知情并加载为现有扩展")
-                            : L10n.text("执行引擎预检并安装"),
-                        action: onConfirmInstall
-                    )
-                    .buttonStyle(.borderedProminent)
+                    Button(primaryActionTitle, action: onConfirmInstall)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isLoading)
                 }
             }
         }
@@ -1718,6 +2100,8 @@ private struct BetaCompatibilityReportSheet: View {
 private struct BetaUserscriptDetailSheet: View {
     let script: BetaUserscriptMarketItem
     let isInstalled: Bool
+    let isInstalling: Bool
+    let onOpenDetailPage: () -> Void
     let onInstall: () -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.managerAppearancePalette) private var palette
@@ -1734,6 +2118,7 @@ private struct BetaUserscriptDetailSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(script.name)
                         .font(.headline)
+                        .foregroundStyle(palette.primaryText)
                     Text(L10n.text("%@ · 作者 %@ · v%@", script.sourceLabel, script.author, script.version))
                         .font(.caption)
                         .foregroundStyle(palette.secondaryText)
@@ -1741,54 +2126,192 @@ private struct BetaUserscriptDetailSheet: View {
                 Spacer()
             }
 
-            Text(script.descriptionText)
-                .font(.caption)
-                .foregroundStyle(palette.secondaryText)
-
-            if !script.matches.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("生效站点范围（@match）")
-                        .font(.caption.weight(.semibold))
-                    Text(verbatim: script.matches.joined(separator: "\n"))
-                        .font(.system(size: 11, design: .monospaced))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(script.descriptionText)
+                        .font(.caption)
                         .foregroundStyle(palette.secondaryText)
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 8).fill(palette.cardSecondaryBackground))
-            }
+                        .fixedSize(horizontal: false, vertical: true)
 
-            if !script.grants.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("声明接口权限（@grant）")
-                        .font(.caption.weight(.semibold))
-                    Text(verbatim: script.grants.joined(separator: "  ·  "))
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(palette.secondaryText)
+                    if !script.matches.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("生效站点范围（@match）")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(palette.primaryText)
+                            Text(verbatim: script.matches.joined(separator: "\n"))
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(palette.secondaryText)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(palette.cardSecondaryBackground))
+                    }
+
+                    if !script.grants.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("声明接口权限（@grant）")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(palette.primaryText)
+                            Text(verbatim: script.grants.joined(separator: "  ·  "))
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(palette.secondaryText)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(palette.cardSecondaryBackground))
+                    }
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 8).fill(palette.cardSecondaryBackground))
             }
+            .frame(maxHeight: 340)
 
             HStack {
-                if let pageStr = script.detailPageURL, let pageURL = URL(string: pageStr) {
-                    Button("打开脚本主页") {
-                        NSWorkspace.shared.open(pageURL)
-                    }
-                    .buttonStyle(.bordered)
+                if script.detailPageURL != nil {
+                    Button("打开脚本主页", action: onOpenDetailPage)
+                        .buttonStyle(.bordered)
                 }
                 Spacer()
                 Button("关闭") { dismiss() }
                     .buttonStyle(.bordered)
                 if !isInstalled {
-                    Button("下载并写入 Userscripts 脚本库", action: onInstall)
+                    Button(isInstalling ? L10n.text("安装中…") : L10n.text("下载并写入 Userscripts 脚本库"), action: onInstall)
                         .buttonStyle(.borderedProminent)
+                        .disabled(isInstalling)
                 }
             }
         }
         .padding(18)
         .frame(width: 500)
+    }
+}
+
+private struct BetaUserscriptInstallConfirmSheet: View {
+    let pending: PendingBetaUserscriptConfirmation
+    let onConfirm: () -> Void
+    let onCancel: () -> Void
+
+    @Environment(\.managerAppearancePalette) private var palette
+
+    var body: some View {
+        let preview = pending.preview
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: preview.isDowngrade || !preview.highRiskGrants.isEmpty ? "exclamationmark.shield.fill" : "exclamationmark.triangle.fill")
+                    .font(.title2)
+                    .foregroundStyle(palette.warningBadgeText)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(L10n.text("确认安装油猴脚本「%@」", preview.name))
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(palette.primaryText)
+                    Text(L10n.text("版本 v%@ · 请在写入脚本库前核对以下真实解析出的权限与生效范围。", preview.version.isEmpty ? "1.0" : preview.version))
+                        .font(.callout)
+                        .lineSpacing(2)
+                        .foregroundStyle(palette.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if preview.willOverwriteExisting {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: preview.isDowngrade ? "arrow.down.circle.fill" : "arrow.triangle.2.circlepath")
+                                .foregroundStyle(preview.isDowngrade ? palette.dangerBadgeText : palette.warningBadgeText)
+                            Text(
+                                preview.isDowngrade
+                                    ? L10n.text("版本降级提醒：将用 v%@ 覆盖当前已安装的更高版本 v%@。", preview.version, preview.existingVersion ?? "—")
+                                    : L10n.text("覆盖提醒：将按同身份覆盖当前已安装脚本（%@，v%@）。", preview.existingFilename ?? preview.name, preview.existingVersion ?? "—")
+                            )
+                            .font(.callout)
+                            .lineSpacing(2)
+                            .foregroundStyle(preview.isDowngrade ? palette.dangerBadgeText : palette.warningBadgeText)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(preview.isDowngrade ? palette.dangerBadgeFill : palette.warningBadgeBackground))
+                    }
+
+                    if !preview.highRiskGrants.isEmpty || pending.hasAllSitesMatch {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("高危权限与大范围作用提示")
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(palette.warningBadgeText)
+                            if pending.hasAllSitesMatch {
+                                Text("• 该脚本声明在全部网站（全站通配）运行，可读取或修改访问过的任意网页内容。")
+                                    .font(.callout)
+                                    .lineSpacing(2)
+                                    .foregroundStyle(palette.warningBadgeText)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            if !preview.highRiskGrants.isEmpty {
+                                Text(L10n.text("• 申请敏感能力：%@", preview.highRiskGrants.joined(separator: ", ")))
+                                    .font(.callout)
+                                    .lineSpacing(2)
+                                    .foregroundStyle(palette.warningBadgeText)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(palette.warningBadgeBackground))
+                    }
+
+                    if !preview.matches.isEmpty || !preview.includes.isEmpty {
+                        metadataBlock(
+                            title: L10n.text("生效站点（@match / @include）"),
+                            lines: preview.matches + preview.includes
+                        )
+                    }
+                    if !preview.grants.isEmpty {
+                        metadataBlock(
+                            title: L10n.text("接口权限（@grant）"),
+                            lines: [preview.grants.joined(separator: "  ·  ")]
+                        )
+                    }
+                    if !preview.connects.isEmpty {
+                        metadataBlock(
+                            title: L10n.text("允许跨域连接（@connect）"),
+                            lines: preview.connects
+                        )
+                    }
+                    if !preview.requires.isEmpty {
+                        metadataBlock(
+                            title: L10n.text("外部依赖脚本（@require）"),
+                            lines: preview.requires
+                        )
+                    }
+                }
+            }
+            .frame(maxHeight: 360)
+
+            HStack {
+                Spacer()
+                Button("取消", action: onCancel)
+                    .buttonStyle(.bordered)
+                Button(preview.willOverwriteExisting ? L10n.text("确认覆盖并安装") : L10n.text("知情并安装脚本"), action: onConfirm)
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(20)
+        .frame(width: 560)
+    }
+
+    private func metadataBlock(title: String, lines: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(palette.primaryText)
+            Text(verbatim: lines.joined(separator: "\n"))
+                .font(.system(size: 12, design: .monospaced))
+                .lineSpacing(2)
+                .foregroundStyle(palette.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardSecondaryBackground))
     }
 }
 
@@ -1800,49 +2323,59 @@ private struct BetaPartialConfirmationSheet: View {
     @Environment(\.managerAppearancePalette) private var palette
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.title2)
                     .foregroundStyle(palette.warningBadgeText)
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 5) {
                     Text(L10n.text("确认加载「%@」（部分辅助功能受限）", item.name))
-                        .font(.headline)
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(palette.primaryText)
                     Text("核心功能满足 Safari 使用要求，加载后将以现有扩展方式运行；以下未支持的辅助权限会自动静默降级。")
-                        .font(.caption)
+                        .font(.callout)
+                        .lineSpacing(2)
                         .foregroundStyle(palette.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
-            HStack(alignment: .top, spacing: 10) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("可正常使用的核心能力")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(palette.positiveBadgeText)
-                    ForEach(item.evaluation.coreCapabilities, id: \.self) { cap in
-                        Text("• \(cap)")
-                            .font(.caption)
+            ScrollView {
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("可正常使用的核心能力")
+                            .font(.callout.weight(.semibold))
                             .foregroundStyle(palette.positiveBadgeText)
+                        ForEach(item.evaluation.coreCapabilities, id: \.self) { cap in
+                            Text(verbatim: "• \(cap)")
+                                .font(.callout)
+                                .lineSpacing(2)
+                                .foregroundStyle(palette.positiveBadgeText)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 8).fill(palette.positiveBadgeBackground))
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(palette.positiveBadgeBackground))
 
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("将自动降级的辅助能力")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(palette.warningBadgeText)
-                    ForEach(item.evaluation.degradedCapabilities, id: \.self) { warn in
-                        Text("• \(warn)")
-                            .font(.caption)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("将自动降级的辅助能力")
+                            .font(.callout.weight(.semibold))
                             .foregroundStyle(palette.warningBadgeText)
+                        ForEach(item.evaluation.degradedCapabilities, id: \.self) { warn in
+                            Text(verbatim: "• \(warn)")
+                                .font(.callout)
+                                .lineSpacing(2)
+                                .foregroundStyle(palette.warningBadgeText)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(palette.warningBadgeBackground))
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 8).fill(palette.warningBadgeBackground))
             }
+            .frame(maxHeight: 340)
 
             HStack {
                 Spacer()
@@ -1852,8 +2385,8 @@ private struct BetaPartialConfirmationSheet: View {
                     .buttonStyle(.borderedProminent)
             }
         }
-        .padding(18)
-        .frame(width: 520)
+        .padding(20)
+        .frame(width: 560)
     }
 }
 
@@ -1863,29 +2396,38 @@ struct BetaMarketplaceOptInSheet: View {
     @Environment(\.managerAppearancePalette) private var palette
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 10) {
                 Image(systemName: "flask.fill")
                     .font(.title2)
                     .foregroundStyle(palette.warningBadgeText)
                 Text("启用「外接扩展市场」测试版")
-                    .font(.headline)
+                    .font(.title3.weight(.semibold))
                     .foregroundStyle(palette.primaryText)
             }
 
             Text("该能力仅包含在测试版构建包（Safarier Beta）中，不进入正式版默认体验。开启前请知悉：")
-                .font(.caption)
+                .font(.body)
+                .lineSpacing(2)
                 .foregroundStyle(palette.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 10) {
                 Text("• Chrome / Edge 与开源扩展的 Safari 兼容规则持续迭代，个别扩展可能存在运行差异。")
+                    .fixedSize(horizontal: false, vertical: true)
                 Text("• 不满足 Safari 要求的扩展会自动置灰拦截并说明原因，绝不静默写入扩展库。")
-                Text("• 可随时一键关闭此模块，主界面立即回归纯 Safari 体验，且不影响正式版独立数据目录。")
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("• 测试版与正式版共享当前工作区数据目录（切入测试版前会自动备份配置文件），可随时停用此模块并保留已加载扩展。")
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("• 外接市场在线检索与扩展包下载走系统网络，不经过单个浏览器环境的代理配置。")
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .font(.caption)
+            .font(.body)
+            .lineSpacing(3)
             .foregroundStyle(palette.primaryText)
-            .padding(10)
-            .background(RoundedRectangle(cornerRadius: 8).fill(palette.cardSecondaryBackground))
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardSecondaryBackground))
 
             HStack {
                 Spacer()
@@ -1898,8 +2440,8 @@ struct BetaMarketplaceOptInSheet: View {
                 .buttonStyle(.borderedProminent)
             }
         }
-        .padding(18)
-        .frame(width: 460)
+        .padding(22)
+        .frame(width: 540)
     }
 }
 
@@ -1909,17 +2451,17 @@ struct BetaMarketplaceModuleSheet: View {
     @Environment(\.managerAppearancePalette) private var palette
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 16) {
             HStack {
                 Text("测试版外接扩展市场管理")
-                    .font(.headline)
+                    .font(.title3.weight(.semibold))
                     .foregroundStyle(palette.primaryText)
                 Spacer()
                 Text("Beta")
-                    .font(.caption2.weight(.bold))
+                    .font(.caption.weight(.bold))
                     .foregroundStyle(palette.warningBadgeText)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
                     .background(Capsule().fill(palette.warningBadgeBackground))
             }
 
@@ -1930,8 +2472,9 @@ struct BetaMarketplaceModuleSheet: View {
                     set: { model.setBetaMarketplaceEnabled($0) }
                 )
             )
+            .font(.body)
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("兼容判定规则基线")
                         .foregroundStyle(palette.secondaryText)
@@ -1944,21 +2487,46 @@ struct BetaMarketplaceModuleSheet: View {
                     Text("数据目录")
                         .foregroundStyle(palette.secondaryText)
                     Spacer()
-                    Text(verbatim: "Safarier")
+                    Text(verbatim: model.workspace.root.lastPathComponent)
                         .monospaced()
                         .foregroundStyle(palette.primaryText)
                 }
                 HStack {
-                    Text("关闭模块保留策略（4A）")
+                    Text("停用模块保留策略")
                         .foregroundStyle(palette.secondaryText)
                     Spacer()
                     Text("保留已加载扩展继续运行")
                         .foregroundStyle(palette.primaryText)
                 }
+                HStack {
+                    Text("网络通道说明")
+                        .foregroundStyle(palette.secondaryText)
+                    Spacer()
+                    Text("走系统网络（不经单环境代理）")
+                        .foregroundStyle(palette.primaryText)
+                }
             }
-            .font(.caption)
-            .padding(10)
-            .background(RoundedRectangle(cornerRadius: 8).fill(palette.cardSecondaryBackground))
+            .font(.callout)
+            .padding(14)
+            .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardSecondaryBackground))
+
+            if model.isBetaMarketplaceSettingsCorrupted {
+                HStack(spacing: 8) {
+                    Text("当前磁盘配置文件已损坏且受保护未覆写。")
+                        .font(.callout)
+                        .lineSpacing(2)
+                        .foregroundStyle(palette.dangerBadgeText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("备份并重置配置") {
+                        model.resetCorruptedBetaMarketplaceSettings()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 10).fill(palette.dangerBadgeFill))
+            }
 
             HStack(spacing: 8) {
                 Button("复制脱敏诊断摘要") {
@@ -1972,8 +2540,8 @@ struct BetaMarketplaceModuleSheet: View {
                     .buttonStyle(.borderedProminent)
             }
         }
-        .padding(18)
-        .frame(width: 480)
+        .padding(20)
+        .frame(width: 520)
     }
 }
 

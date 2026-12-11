@@ -1,6 +1,38 @@
 import Darwin
 import Foundation
 
+// MARK: - 测试版构建渠道统一判定门控
+
+/// 统一测试版构建渠道判定工具，供 Core 与 GUI 复用，避免各处分散硬编码渠道字符串。
+public enum BetaChannelGate: Sendable {
+    /// 判断版本号字符串是否属于测试版/预发布渠道（如 `1.5.22-beta.2`、`2.0.0-alpha.1`、`1.0.0-rc.1`）。
+    /// 优先复用 `SemanticVersion` 严格遵循 SemVer 2.0.0 规则（忽略 `+build` 构建元数据，避免 `1.5.22+build-1` 误判）。
+    public static func isBetaVersion(_ version: String) -> Bool {
+        if let parsed = SemanticVersion(version) {
+            return parsed.isPrerelease
+        }
+        let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return false }
+        let withoutBuildMetadata: String
+        if let plusIdx = trimmed.firstIndex(of: "+") {
+            withoutBuildMetadata = String(trimmed[..<plusIdx])
+        } else {
+            withoutBuildMetadata = trimmed
+        }
+        guard !withoutBuildMetadata.isEmpty else { return false }
+        if let hyphenIdx = withoutBuildMetadata.firstIndex(of: "-") {
+            let suffix = withoutBuildMetadata[withoutBuildMetadata.index(after: hyphenIdx)...]
+            if !suffix.isEmpty {
+                return true
+            }
+        }
+        return withoutBuildMetadata.contains("beta")
+            || withoutBuildMetadata.contains("alpha")
+            || withoutBuildMetadata.contains("rc.")
+            || withoutBuildMetadata.hasSuffix("rc")
+    }
+}
+
 // MARK: - 供给来源、功能分类与四层兼容门禁模型（测试版外接扩展市场）
 
 /// 外接扩展市场供给来源渠道。
@@ -33,7 +65,7 @@ public enum BetaMarketOrigin: String, Codable, Equatable, Hashable, CaseIterable
     }
 }
 
-/// 外接扩展市场 8 大功能分类（不含「全部」筛选态）。
+/// 外接扩展市场 7 大功能分类（不含「全部」筛选态）。
 public enum BetaMarketCategory: String, Codable, Equatable, Hashable, CaseIterable, Sendable {
     case privacy
     case efficiency
@@ -203,6 +235,14 @@ public struct BetaMarketplaceSettings: Codable, Equatable, Sendable {
     public var ruleBaselineVersion: String
     public var customCatalogURL: String?
 
+    private enum CodingKeys: String, CodingKey {
+        case isEnabled
+        case hasAcceptedBetaNotice
+        case authorizedLocalDirectories
+        case ruleBaselineVersion
+        case customCatalogURL
+    }
+
     public init(
         isEnabled: Bool = false,
         hasAcceptedBetaNotice: Bool = false,
@@ -216,6 +256,44 @@ public struct BetaMarketplaceSettings: Codable, Equatable, Sendable {
         self.ruleBaselineVersion = ruleBaselineVersion
         self.customCatalogURL = customCatalogURL
     }
+
+    /// 缺字段容错解码：任何历史旧版或精简配置缺少字段时均安全回退默认值，不因单个缺失键导致整份配置失效。
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false
+        self.hasAcceptedBetaNotice = try container.decodeIfPresent(Bool.self, forKey: .hasAcceptedBetaNotice) ?? false
+        self.authorizedLocalDirectories = try container.decodeIfPresent([String].self, forKey: .authorizedLocalDirectories) ?? []
+        let baseline = try container.decodeIfPresent(String.self, forKey: .ruleBaselineVersion)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.ruleBaselineVersion = (baseline?.isEmpty == false ? baseline! : Self.defaultRuleBaselineVersion)
+        self.customCatalogURL = try container.decodeIfPresent(String.self, forKey: .customCatalogURL)
+    }
+}
+
+/// 读取测试版市场配置时的精确结果，明确区分正常加载、首次不存在与文件损坏。
+public enum BetaMarketplaceSettingsLoadOutcome: Equatable, Sendable {
+    case loaded(BetaMarketplaceSettings)
+    case notFound(BetaMarketplaceSettings)
+    case corrupted(fallback: BetaMarketplaceSettings, errorDescription: String)
+
+    public var settings: BetaMarketplaceSettings {
+        switch self {
+        case .loaded(let value), .notFound(let value), .corrupted(let value, _):
+            return value
+        }
+    }
+}
+
+/// 持久化测试版市场配置时的保护错误。
+public enum BetaMarketplaceSettingsStoreError: Error, Equatable, LocalizedError, Sendable {
+    case corruptedExistingFile
+
+    public var errorDescription: String? {
+        switch self {
+        case .corruptedExistingFile:
+            return L10n.text("检测到已有测试版市场配置文件损坏，已中止静默覆写以保护原文件。")
+        }
+    }
 }
 
 public final class BetaMarketplaceSettingsStore: @unchecked Sendable {
@@ -227,22 +305,51 @@ public final class BetaMarketplaceSettingsStore: @unchecked Sendable {
         self.fileLock = AdvisoryFileLock(lockURL: fileURL.appendingPathExtension("lock"))
     }
 
-    public func load() -> BetaMarketplaceSettings {
-        let loaded = try? fileLock.withLock(exclusive: false, createIfMissing: false) { () -> BetaMarketplaceSettings in
-            guard FileManager.default.fileExists(atPath: fileURL.path) else {
-                return BetaMarketplaceSettings()
+    /// 精确区分「首次无文件」「正常读取」「文件损坏」，损坏时绝不修改或清空原文件。
+    public func loadResult() -> BetaMarketplaceSettingsLoadOutcome {
+        do {
+            return try fileLock.withLock(exclusive: false, createIfMissing: false) { () -> BetaMarketplaceSettingsLoadOutcome in
+                guard FileManager.default.fileExists(atPath: fileURL.path) else {
+                    return .notFound(BetaMarketplaceSettings())
+                }
+                do {
+                    let data = try Data(contentsOf: fileURL)
+                    let decoded = try JSONDecoder().decode(BetaMarketplaceSettings.self, from: data)
+                    return .loaded(decoded)
+                } catch {
+                    return .corrupted(fallback: BetaMarketplaceSettings(), errorDescription: error.localizedDescription)
+                }
             }
-            let data = try Data(contentsOf: fileURL)
-            return try JSONDecoder().decode(BetaMarketplaceSettings.self, from: data)
+        } catch {
+            return .corrupted(fallback: BetaMarketplaceSettings(), errorDescription: error.localizedDescription)
         }
-        return loaded ?? BetaMarketplaceSettings()
     }
 
-    public func save(_ settings: BetaMarketplaceSettings) throws {
+    public func load() -> BetaMarketplaceSettings {
+        loadResult().settings
+    }
+
+    /// 原子保存配置（`0700` 目录 + `0600` 原子替换）。
+    /// 当磁盘已存在损坏配置文件且 `forceOverwriteCorrupted == false` 时拒绝静默覆写以保护原文件；
+    /// 显式传 `forceOverwriteCorrupted: true` 时先将原损坏文件私有备份至 `.corrupted` 再写入新配置。
+    public func save(_ settings: BetaMarketplaceSettings, forceOverwriteCorrupted: Bool = false) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(settings)
         try fileLock.withLock(exclusive: true, createIfMissing: true) {
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                let existingData = try? Data(contentsOf: fileURL)
+                let existingValid = existingData.flatMap { try? JSONDecoder().decode(BetaMarketplaceSettings.self, from: $0) } != nil
+                if !existingValid {
+                    guard forceOverwriteCorrupted else {
+                        throw BetaMarketplaceSettingsStoreError.corruptedExistingFile
+                    }
+                    if let existingData {
+                        let backupURL = fileURL.appendingPathExtension("corrupted")
+                        try FileSystemSecurity.writePrivateAtomically(existingData, to: backupURL)
+                    }
+                }
+            }
             try FileSystemSecurity.writePrivateAtomically(data, to: fileURL)
         }
     }
@@ -370,7 +477,7 @@ public enum BetaExtensionCompatibilityGate {
                     BetaCompatibilityLayerStep(
                         title: L10n.text("3. 辅助能力降级评估"),
                         status: .warning,
-                        detail: degraded.joined(separator: "；")
+                        detail: degraded.joined(separator: L10n.text("；"))
                     ),
                     BetaCompatibilityLayerStep(
                         title: L10n.text("4. Safari 引擎装载预检"),
@@ -450,7 +557,7 @@ public enum BetaExtensionCompatibilityGate {
                 BetaCompatibilityEvaluation(
                     verdict: .incompatible,
                     blockReason: reason,
-                    alternativeHint: L10n.text("请确认选择的是标准 Web 扩展包（.zip / .crx 或含 manifest.json 的扩展目录）。"),
+                    alternativeHint: L10n.text("请确认选择的是标准 Web 扩展包（.zip / .crx / .xpi 或含 manifest.json 的扩展目录）。"),
                     layers: [
                         BetaCompatibilityLayerStep(title: L10n.text("1. 环境与结构准入"), status: .failed, detail: reason),
                         BetaCompatibilityLayerStep(title: L10n.text("2. 核心能力与冲突检测"), status: .skipped, detail: L10n.text("第 1 层未通过，已中止")),
@@ -562,9 +669,9 @@ public enum BetaExtensionCompatibilityGate {
             return .notInstalled
         }
 
-        // 若匹配到的是原生 Safari 记录（含历史无 sourceKind 标记的原生扩展），优先保护原生版
-        let isBetaMarketRecord = existing.sourceKind?.hasPrefix("beta-market:") == true
-        if !isBetaMarketRecord {
+        // 仅真正的原生 Safari 扩展记录（app / appex 或原生 Bundle ID）优先保护；
+        // 手动导入的 zip / unpacked 与外接市场扩展均正常参与版本比较与升级判断。
+        if isNativeSafariRecord(existing) {
             return .nativeSafariInstalled(existing)
         }
 
@@ -581,6 +688,24 @@ public enum BetaExtensionCompatibilityGate {
         return .installed(existing)
     }
 
+    private static func isNativeSafariRecord(_ record: SafarierExtensionRecord) -> Bool {
+        if let rawSource = record.sourceKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !rawSource.isEmpty {
+            return rawSource == "app" || rawSource == "appex"
+        }
+        guard let rawID = record.logicalID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !rawID.isEmpty else {
+            return false
+        }
+        if rawID.hasPrefix("chromium:")
+            || rawID.hasPrefix("amo:")
+            || rawID.hasPrefix("edge:")
+            || rawID.hasPrefix("beta-market:") {
+            return false
+        }
+        return rawID.hasPrefix("safari:") || rawID.contains(".")
+    }
+
     private static func matchingNativeSafariRecord(
         for item: BetaMarketExtensionItem,
         in installed: [SafarierExtensionRecord]
@@ -590,7 +715,7 @@ public enum BetaExtensionCompatibilityGate {
             return nil
         }
         return installed.first { record in
-            if record.sourceKind?.hasPrefix("beta-market:") == true {
+            guard isNativeSafariRecord(record) else {
                 return false
             }
             let normalizedName = normalizeCanonicalName(record.name)
@@ -634,14 +759,28 @@ public enum BetaMarketDownloadTarget: Equatable, Sendable {
 }
 
 public enum BetaMarketURLResolver {
+    /// 校验 URL 是否满足安全 HTTPS 约束：协议为 `https`、不含 `user`/`password` 凭据、主机非空且不属于本地/私网保留地址。
+    public static func isSafeHTTPSURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              url.user == nil,
+              url.password == nil,
+              let host = url.host,
+              !host.isEmpty,
+              !isDisallowedLocalOrPrivateHost(host) else {
+            return false
+        }
+        return true
+    }
+
     public static func resolve(_ rawInput: String) -> BetaMarketDownloadTarget? {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
-              url.scheme?.lowercased() == "https",
-              let host = url.host?.lowercased(),
+              isSafeHTTPSURL(url),
+              let rawHost = url.host,
               !url.path.contains("..") else {
             return nil
         }
+        let host = normalizeHost(rawHost)
 
         // 1. Chrome 应用商店详情链接
         if host == "chromewebstore.google.com" || host == "chrome.google.com" {
@@ -685,26 +824,54 @@ public enum BetaMarketURLResolver {
         return nil
     }
 
-    /// 拦截任何本机、内网、链路本地或特殊保留地址（覆盖 IPv4 环回/私网/CGNAT、IPv6 环回/ULA/链路本地及 `::ffff:` 映射地址）。
-    public static func isDisallowedLocalOrPrivateHost(_ rawHost: String) -> Bool {
+    /// 规范化主机名：去空白、转小写、剥离 IPv6 方括号与 zone ID、去除末尾根域名点号。
+    private static func normalizeHost(_ rawHost: String) -> String {
         var host = rawHost.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         if host.hasPrefix("[") && host.hasSuffix("]") {
             host = String(host.dropFirst().dropLast())
         }
-        // 剥离 IPv6 zone ID（如 fe80::1%en0）与末尾根域名点号（如 localhost.）
         if let pct = host.firstIndex(of: "%") {
             host = String(host[..<pct])
         }
         while host.hasSuffix(".") {
             host.removeLast()
         }
-        if host.isEmpty || host == "localhost" || host.hasSuffix(".localhost") || host.hasSuffix(".local") {
+        return host
+    }
+
+    private static func matchesDomainOrSubdomain(_ host: String, domain: String) -> Bool {
+        host == domain || host.hasSuffix("." + domain)
+    }
+
+    /// 拦截任何本机、内网、链路本地或特殊保留地址（覆盖 IPv4 环回/私网/CGNAT/Fake-IP、IPv6 环回/ULA/链路本地/本地 NAT64 及 `::ffff:` 映射地址）。
+    /// 对 IPv4 同时执行 `inet_pton` 与 `inet_aton` 并集校验，消除 Darwin 平台前导零（如 `0177.0.0.1`、`012.0.0.1`）短路绕过。
+    public static func isDisallowedLocalOrPrivateHost(_ rawHost: String) -> Bool {
+        let host = normalizeHost(rawHost)
+        if host.isEmpty
+            || host == "localhost"
+            || host.hasSuffix(".localhost")
+            || host == "local"
+            || host.hasSuffix(".local")
+            || host == "localhost.localdomain" {
             return true
         }
 
-        var v4 = in_addr()
-        if inet_pton(AF_INET, host, &v4) == 1 || inet_aton(host, &v4) == 1 {
-            return isDisallowedIPv4(UInt32(bigEndian: v4.s_addr))
+        var ipv4Candidates: [UInt32] = []
+        var ptonAddr = in_addr()
+        if inet_pton(AF_INET, host, &ptonAddr) == 1 {
+            ipv4Candidates.append(UInt32(bigEndian: ptonAddr.s_addr))
+        }
+        if host.allSatisfy({ $0.isASCII && ($0.isHexDigit || $0 == "." || $0 == "x" || $0 == "X") }) {
+            var atonAddr = in_addr()
+            if inet_aton(host, &atonAddr) == 1 {
+                let value = UInt32(bigEndian: atonAddr.s_addr)
+                if !ipv4Candidates.contains(value) {
+                    ipv4Candidates.append(value)
+                }
+            }
+        }
+        if !ipv4Candidates.isEmpty {
+            return ipv4Candidates.contains(where: isDisallowedIPv4)
         }
 
         var v6 = in6_addr()
@@ -723,6 +890,7 @@ public enum BetaMarketURLResolver {
         if b0 == 172 && (16...31).contains(b1) { return true }                     // 172.16.0.0/12 私网
         if b0 == 192 && b1 == 168 { return true }                                  // 192.168.0.0/16 私网
         if b0 == 100 && (64...127).contains(b1) { return true }                    // 100.64.0.0/10 CGNAT
+        if b0 == 198 && (b1 == 18 || b1 == 19) { return true }                     // 198.18.0.0/15 基准测试 / TUN Fake-IP
         if b0 >= 224 { return true }                                               // 组播与保留段
         return false
     }
@@ -737,6 +905,8 @@ public enum BetaMarketURLResolver {
         if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return true }           // fe80::/10 链路本地
         if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0xC0 { return true }           // fec0::/10 已废弃站点本地
         if bytes[0] == 0xFF { return true }                                        // ff00::/8 组播
+        // RFC 8215 本地用途 NAT64 前缀（64:ff9b:1::/48）
+        if bytes[0..<6].elementsEqual([0x00, 0x64, 0xFF, 0x9B, 0x00, 0x01]) { return true }
         // IPv4-mapped（::ffff:a.b.c.d）、IPv4-compatible（::a.b.c.d）与 NAT64 well-known prefix（64:ff9b::/96）
         let isV4Mapped = bytes[0..<10].allSatisfy { $0 == 0 } && bytes[10] == 0xFF && bytes[11] == 0xFF
         let isV4Compatible = bytes[0..<12].allSatisfy { $0 == 0 }
@@ -750,12 +920,35 @@ public enum BetaMarketURLResolver {
     }
 
     public static func isAllowedDownloadHost(_ host: String) -> Bool {
-        let lower = host.lowercased()
+        let lower = normalizeHost(host)
+        guard !isDisallowedLocalOrPrivateHost(lower) else { return false }
         return lower == "clients2.google.com"
             || lower == "edge.microsoft.com"
             || lower == "addons.mozilla.org"
             || lower == "addons.cdn.mozilla.net"
             || isAllowedOpenSourceHost(lower)
+    }
+
+    /// 仅放行官方可信图标 CDN（及其安全子域），防止第三方脚本/远端清单诱导客户端无交互请求任意图标主机。
+    public static func isAllowedIconHost(_ host: String) -> Bool {
+        let lower = normalizeHost(host)
+        guard !isDisallowedLocalOrPrivateHost(lower) else { return false }
+        return matchesDomainOrSubdomain(lower, domain: "addons.mozilla.org")
+            || matchesDomainOrSubdomain(lower, domain: "addons.cdn.mozilla.net")
+            || matchesDomainOrSubdomain(lower, domain: "scriptcat.org")
+    }
+
+    /// 仅放行扩展包/油猴下载及其官方必要 CDN 跳转域，始终排除本机/内网与非白名单第三方站点。
+    public static func isAllowedRedirectHost(_ host: String) -> Bool {
+        let lower = normalizeHost(host)
+        guard !isDisallowedLocalOrPrivateHost(lower) else { return false }
+        if isAllowedDownloadHost(lower) || BetaUserscriptURLResolver.isAllowedUserscriptHost(lower) {
+            return true
+        }
+        return lower == "clients2.googleusercontent.com"
+            || lower == "msedgeextensions.sf.tlu.dl.delivery.mp.microsoft.com"
+            || lower == "codeload.github.com"
+            || matchesDomainOrSubdomain(lower, domain: "scriptcat.org")
     }
 
     private static func isAllowedOpenSourceHost(_ host: String) -> Bool {
@@ -813,7 +1006,9 @@ public enum BetaLocalChromiumDiscovery {
 
             for extFolder in extFolders {
                 var isExtDir: ObjCBool = false
-                guard fm.fileExists(atPath: extFolder.path, isDirectory: &isExtDir), isExtDir.boolValue else { continue }
+                guard fm.fileExists(atPath: extFolder.path, isDirectory: &isExtDir),
+                      isExtDir.boolValue,
+                      FileSystemSecurity.isWithinCanonicalRoot(extFolder, root: standardizedRoot) else { continue }
                 let extID = extFolder.lastPathComponent
 
                 // 兼容两种结构：<extID>/<version>/manifest.json 或直接 <extDir>/manifest.json
@@ -829,7 +1024,8 @@ public enum BetaLocalChromiumDiscovery {
                 }
 
                 for versionDir in candidateRoots {
-                    guard let manifest = try? WebExtensionManifest.load(from: versionDir, rejectBuiltInChromiumApps: true) else {
+                    guard FileSystemSecurity.isWithinCanonicalRoot(versionDir, root: standardizedRoot),
+                          let manifest = try? WebExtensionManifest.load(from: versionDir, rejectBuiltInChromiumApps: true) else {
                         continue
                     }
                     let eval = BetaExtensionCompatibilityGate.evaluateStatic(
@@ -916,20 +1112,32 @@ public enum BetaLocalChromiumDiscovery {
 public enum BetaExtensionCatalog {
     public static let maxRemoteCatalogItems = 500
 
+    private struct LossyRemoteCatalogItem: Decodable {
+        let value: BetaMarketExtensionItem?
+
+        init(from decoder: Decoder) {
+            self.value = try? BetaMarketExtensionItem(from: decoder)
+        }
+    }
+
     /// 解析外部热更新的 JSON 精选清单：
     /// - 强制限制条数上限（<= 500）；
+    /// - 逐条容错解码：单条包含未知枚举或缺少字段时自动跳过，绝不拖垮整份清单；
     /// - 强制剥离远端 JSON 中的 `localPath`（防止远端清单诱导读取任意本机文件）；
-    /// - 严格校验 `downloadURL` / `storePageURL` 为合法 HTTPS 且下载域名在白名单内。
+    /// - 严格校验 `downloadURL` / `storePageURL` / `iconImageURL` 满足安全 HTTPS、无凭据、非私网及对应白名单。
     public static func parseRemoteCatalog(from data: Data) throws -> [BetaMarketExtensionItem] {
-        let decoded = try JSONDecoder().decode([BetaMarketExtensionItem].self, from: data)
-        guard !decoded.isEmpty, decoded.count <= maxRemoteCatalogItems else {
+        let rawItems = try JSONDecoder().decode([LossyRemoteCatalogItem].self, from: data)
+        guard !rawItems.isEmpty, rawItems.count <= maxRemoteCatalogItems else {
             throw WorkspaceError.invalidExtensionManifest
         }
-        return decoded.compactMap { item -> BetaMarketExtensionItem? in
-            guard !item.id.isEmpty, !item.name.isEmpty, !item.version.isEmpty else { return nil }
+        return rawItems.compactMap { wrapper -> BetaMarketExtensionItem? in
+            guard let item = wrapper.value,
+                  !item.id.isEmpty, !item.name.isEmpty, !item.version.isEmpty else {
+                return nil
+            }
             if let dl = item.downloadURL {
                 guard let url = URL(string: dl),
-                      url.scheme?.lowercased() == "https",
+                      BetaMarketURLResolver.isSafeHTTPSURL(url),
                       let host = url.host,
                       BetaMarketURLResolver.isAllowedDownloadHost(host),
                       !url.path.contains("..") else {
@@ -938,16 +1146,16 @@ public enum BetaExtensionCatalog {
             }
             if let page = item.storePageURL {
                 guard let url = URL(string: page),
-                      url.scheme?.lowercased() == "https",
-                      url.host?.isEmpty == false else {
+                      BetaMarketURLResolver.isSafeHTTPSURL(url) else {
                     return nil
                 }
             }
             let safeIconURL: String? = {
                 guard let raw = item.iconImageURL,
                       let url = URL(string: raw),
-                      url.scheme?.lowercased() == "https",
-                      url.host?.isEmpty == false else {
+                      BetaMarketURLResolver.isSafeHTTPSURL(url),
+                      let host = url.host,
+                      BetaMarketURLResolver.isAllowedIconHost(host) else {
                     return nil
                 }
                 return raw
@@ -976,10 +1184,11 @@ public enum BetaExtensionCatalog {
         }
     }
 
-    /// 内置精选清单：覆盖 Chrome 商店、Edge 插件市场与开源社区，横跨 8 大功能分类与三档兼容状态。
+    /// 内置精选清单：覆盖 Chrome 商店、Edge 插件市场与开源社区，横跨 7 大功能分类与三档兼容状态。
     /// 注：所有带下载链接的条目均基于真实扩展包清单核验兼容档位，确保默认「符合要求」页签加载后零受限告警。
     public static func builtInItems(
-        osSupportsWebExtensions: Bool = BetaExtensionCompatibilityGate.currentOSSupportsWebExtensions
+        osSupportsWebExtensions: Bool = BetaExtensionCompatibilityGate.currentOSSupportsWebExtensions,
+        languageCode: String? = nil
     ) -> [BetaMarketExtensionItem] {
         let raw: [BetaMarketExtensionItem] = [
             // === 一、符合要求（实测零受限告警）===
@@ -1137,7 +1346,7 @@ public enum BetaExtensionCatalog {
                 iconSymbol: "SB",
                 iconTintHex: "#DC2626",
                 ratingText: "4.9",
-                usersCountText: L10n.text("%lld万+", 150),
+                usersCountText: BetaAMOExtensionClient.formatCompactUsers(1_500_000, languageCode: languageCode),
                 storePageURL: "https://addons.mozilla.org/firefox/addon/sponsorblock/",
                 downloadURL: "https://addons.mozilla.org/firefox/downloads/latest/sponsorblock/latest.xpi",
                 permissionsSummary: [L10n.text("网页播放器脚本控制"), L10n.text("本地偏好存储")],
@@ -1315,7 +1524,7 @@ public enum BetaExtensionCatalog {
                 category: .efficiency,
                 sourceLabel: L10n.text("Chrome / Edge 商店"),
                 descriptionText: L10n.text("双语对照网页翻译与划词释义，支持快捷键整页译文切换、鼠标悬停即时翻译与主流视频双语字幕对照。"),
-                iconSymbol: "译",
+                iconSymbol: L10n.text("译"),
                 iconTintHex: "#DB2777",
                 storePageURL: "https://chromewebstore.google.com/detail/immersive-translate/bpoadfkcbjbfhfodiogcnhhhpibjhbnh",
                 downloadURL: "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=130.0&acceptformat=crx2,crx3&x=id%3Dbpoadfkcbjbfhfodiogcnhhhpibjhbnh%26installsource%3Dondemand%26uc",
@@ -1344,7 +1553,7 @@ public enum BetaExtensionCatalog {
                 category: .media,
                 sourceLabel: L10n.text("Edge 商店"),
                 descriptionText: L10n.text("一键解析电商详情页高清主图、规格色块图与视频封面，支持按分辨率筛选并打包保存。"),
-                iconSymbol: "图",
+                iconSymbol: L10n.text("图"),
                 iconTintHex: "#EA580C",
                 storePageURL: "https://microsoftedge.microsoft.com/addons",
                 downloadURL: nil,
@@ -1489,7 +1698,7 @@ public enum BetaExtensionCatalog {
                 ratingText: item.ratingText,
                 usersCountText: item.usersCountText,
                 storePageURL: item.storePageURL,
-                downloadURL: item.downloadURL,
+                downloadURL: nil,
                 localPath: item.localPath,
                 permissionsSummary: item.permissionsSummary,
                 evaluation: BetaCompatibilityEvaluation(

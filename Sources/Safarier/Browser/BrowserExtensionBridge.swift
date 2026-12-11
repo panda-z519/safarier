@@ -43,6 +43,8 @@ final class BrowserExtensionBridge: NSObject, WKWebExtensionControllerDelegate {
     var lastActiveTabIDByWindow: [ObjectIdentifier: ObjectIdentifier] = [:]
     var lastKnownTabPlacement: [ObjectIdentifier: (window: BrowserExtensionWindow, index: Int)] = [:]
     var nativeMessagingHandlers: [any ExtensionNativeMessagingHandler]
+    /// 当前正在展示的扩展 Action Popup 所属扩展记录 ID，用于扩展卸载/重载时精准关闭失效弹窗。
+    private(set) var activePopupRecordID: UUID?
 
     init(
         session: BrowserSession,
@@ -65,20 +67,22 @@ final class BrowserExtensionBridge: NSObject, WKWebExtensionControllerDelegate {
         popupController.retainPopoverBehavior(for: popover, requireShown: requireShown)
     }
 
-    /// 会话终止前主动关闭活动弹出框、清理权限面板与原生消息处理器并解除运行时委托，防止退出阶段触发悬空回调。
+    /// 当指定扩展被停用、卸载或热重载时，主动关闭该扩展正在显示的 Action Popup 弹窗。
+    func closeActivePopupIfOwned(by recordID: UUID) {
+        guard activePopupRecordID == recordID else { return }
+        activePopupRecordID = nil
+        popupController.shutdown()
+    }
+
+    /// 会话终止前主动关闭活动弹出框、清理权限面板与原生消息处理器并关停扩展运行时，防止退出阶段触发悬空回调或异步回写。
     func shutdown() {
+        activePopupRecordID = nil
         permissionPrompter.shutdown()
         popupController.shutdown()
         for handler in nativeMessagingHandlers {
             handler.shutdown()
         }
-        if let runtime {
-            for id in runtime.loadedRecordIDs() {
-                runtime.unload(id)
-            }
-            runtime.setDelegate(nil)
-            runtime.onStateChange = nil
-        }
+        runtime?.shutdown()
         tabsByControllerID.removeAll()
         windowByControllerID.removeAll()
         trackedWindows.removeAll()
@@ -451,6 +455,7 @@ final class BrowserExtensionBridge: NSObject, WKWebExtensionControllerDelegate {
 
     func webExtensionController(_ controller: WKWebExtensionController, presentActionPopup action: WKWebExtension.Action, for context: WKWebExtensionContext, completionHandler: @escaping (Error?) -> Void) {
         if let session {
+            activePopupRecordID = runtime?.recordID(for: context) ?? UUID(uuidString: context.uniqueIdentifier)
             popupController.presentActionPopup(action, for: context, session: session)
         }
         completionHandler(nil)

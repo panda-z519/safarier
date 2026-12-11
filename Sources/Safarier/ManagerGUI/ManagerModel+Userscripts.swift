@@ -44,35 +44,48 @@ extension ManagerModel {
     }
 
     private func handleUserscriptsSaveLocationChanged() {
-        refreshUserscriptsDirectoryStatus()
-        if hasLoadedUserscriptsState || isLoadingUserscripts {
-            refreshUserscriptsState()
+        let allowWithoutExtension = AboutAndUpdateController.isPrereleaseBuild
+            && betaMarketplaceSettings.isEnabled
+            && extensionsWorkspaceTab == .betaMarketplace
+        refreshUserscriptsDirectoryStatus(allowWithoutExtension: allowWithoutExtension)
+        if hasLoadedUserscriptsState || isLoadingUserscripts || allowWithoutExtension {
+            refreshUserscriptsState(allowWithoutExtension: allowWithoutExtension)
         }
     }
 
     private func handleUserscriptsConfigChanged() {
-        if hasLoadedUserscriptsState {
+        let allowWithoutExtension = AboutAndUpdateController.isPrereleaseBuild
+            && betaMarketplaceSettings.isEnabled
+            && extensionsWorkspaceTab == .betaMarketplace
+        if hasLoadedUserscriptsState || allowWithoutExtension {
             // 配置变更且脚本面板已加载时仅刷一次状态（复用 mtime 缓存），若脚本数发生变化再按需补刷目录状态。
-            refreshUserscriptsState()
+            refreshUserscriptsState(allowWithoutExtension: allowWithoutExtension)
         } else {
-            refreshUserscriptsDirectoryStatus()
+            refreshUserscriptsDirectoryStatus(allowWithoutExtension: false)
         }
     }
 
     // MARK: - 目录状态与脚本清单刷新
 
-    var hasInstalledUserscriptsExtension: Bool {
-        extensions.contains(where: { UserscriptsNativeHost.isUserscriptsExtensionName($0.name) })
+    var userscriptsExtensionRecord: SafarierExtensionRecord? {
+        extensions.first(where: {
+            UserscriptsNativeHost.isBuiltInUserscriptsHostExtension(logicalID: $0.logicalID, name: $0.name)
+        })
     }
 
-    /// 后台按需刷新 Userscripts 脚本目录状态（仅在已安装 Userscripts 时执行，避免主线程 I/O 与无意义的容器探测）。
+    var hasInstalledUserscriptsExtension: Bool {
+        userscriptsExtensionRecord != nil
+    }
+
+    /// 后台按需刷新 Userscripts 脚本目录状态（默认仅在已安装 Userscripts 时执行；外接市场油猴分页可传 `allowWithoutExtension: true` 独立盘点脚本目录与原生应用）。
     /// 连续刷新或卸载时取消旧任务并递增代数令牌，返回主线程前校验代数匹配才允许写回，防止乱序覆写。
     func refreshUserscriptsDirectoryStatus(
+        allowWithoutExtension: Bool = false,
         statusLoader: (@Sendable (URL) -> UserscriptsDirectoryStatus)? = nil
     ) {
         userscriptsStatusTask?.cancel()
         userscriptsStatusGeneration &+= 1
-        guard hasInstalledUserscriptsExtension else {
+        guard allowWithoutExtension || hasInstalledUserscriptsExtension else {
             userscriptsStatusTask = nil
             userscriptsDirectoryStatus = nil
             return
@@ -89,16 +102,22 @@ extension ManagerModel {
         userscriptsStatusTask = Task.detached(priority: .utility) { [weak self] in
             let status = loadStatus()
             guard !Task.isCancelled else { return }
-            await self?.finishUserscriptsDirectoryStatusRefresh(status: status, generation: generation)
+            await self?.finishUserscriptsDirectoryStatusRefresh(
+                status: status,
+                generation: generation,
+                allowWithoutExtension: allowWithoutExtension
+            )
         }
     }
 
     /// 在主线程校验代数匹配后写回 Userscripts 目录状态，拦截滞后返回的旧任务结果。
     func finishUserscriptsDirectoryStatusRefresh(
         status: UserscriptsDirectoryStatus,
-        generation: UInt64
+        generation: UInt64,
+        allowWithoutExtension: Bool = false
     ) {
-        guard generation == userscriptsStatusGeneration, hasInstalledUserscriptsExtension else { return }
+        guard generation == userscriptsStatusGeneration,
+              allowWithoutExtension || hasInstalledUserscriptsExtension else { return }
         userscriptsDirectoryStatus = status
         userscriptsStatusTask = nil
     }
@@ -115,9 +134,10 @@ extension ManagerModel {
 
     /// 后台刷新 Userscripts 全部脚本清单、宿主配置与原生 Safari 状态。
     func refreshUserscriptsState(
+        allowWithoutExtension: Bool = false,
         stateLoader: (@Sendable (URL) -> (UserscriptsHostSettings, [ParsedUserscriptFile]))? = nil
     ) {
-        guard hasInstalledUserscriptsExtension else {
+        guard allowWithoutExtension || hasInstalledUserscriptsExtension else {
             clearUserscriptsState()
             return
         }
@@ -157,7 +177,8 @@ extension ManagerModel {
                 isAccessDenied: accessDenied,
                 generation: generation,
                 mutationGeneration: capturedMutationGeneration,
-                allowSettingsUpdate: startedWithoutPendingMutations
+                allowSettingsUpdate: startedWithoutPendingMutations,
+                allowWithoutExtension: allowWithoutExtension
             )
         }
     }
@@ -170,9 +191,11 @@ extension ManagerModel {
         isAccessDenied: Bool = false,
         generation: UInt64,
         mutationGeneration: UInt64? = nil,
-        allowSettingsUpdate: Bool = true
+        allowSettingsUpdate: Bool = true,
+        allowWithoutExtension: Bool = false
     ) {
-        guard generation == userscriptsStateGeneration, hasInstalledUserscriptsExtension else { return }
+        guard generation == userscriptsStateGeneration,
+              allowWithoutExtension || hasInstalledUserscriptsExtension else { return }
         if allowSettingsUpdate,
            pendingUserscriptsMutationCount == 0,
            mutationGeneration == nil || mutationGeneration == userscriptsMutationGeneration {
@@ -186,7 +209,7 @@ extension ManagerModel {
         userscriptsListTask = nil
         if let currentStatus = userscriptsDirectoryStatus,
            currentStatus.scriptCount != scripts.count || currentStatus.isDirectoryAccessDenied != isAccessDenied {
-            refreshUserscriptsDirectoryStatus()
+            refreshUserscriptsDirectoryStatus(allowWithoutExtension: allowWithoutExtension)
         }
     }
 
@@ -404,6 +427,44 @@ extension ManagerModel {
             guard let dir else { return }
             NSWorkspace.shared.open(dir)
         }
+    }
+
+    /// 将油猴脚本落盘接入 `userscriptsMutationTask` 串行队列，避免与脚本开关或目录切换产生并发写盘竞态。
+    func enqueueUserscriptsInstallMutation(
+        content: String,
+        maxBytes: Int = 5 * 1024 * 1024
+    ) async throws -> ParsedUserscriptFile {
+        userscriptsMutationGeneration &+= 1
+        pendingUserscriptsMutationCount += 1
+        let previousTask = userscriptsMutationTask
+        let host = userscriptsHost
+        var installResult: Result<ParsedUserscriptFile, Error> = .failure(CancellationError())
+
+        let serialTask = Task { @MainActor [weak self] in
+            defer {
+                if let self {
+                    self.pendingUserscriptsMutationCount = max(0, self.pendingUserscriptsMutationCount - 1)
+                }
+            }
+            if let previousTask {
+                await previousTask.value
+            }
+            guard !Task.isCancelled else {
+                installResult = .failure(CancellationError())
+                return
+            }
+            do {
+                let installed = try await Task.detached(priority: .userInitiated) {
+                    try host.installUserscript(content: content, maxBytes: maxBytes)
+                }.value
+                installResult = .success(installed)
+            } catch {
+                installResult = .failure(error)
+            }
+        }
+        userscriptsMutationTask = serialTask
+        await serialTask.value
+        return try installResult.get()
     }
 
     /// 等待当前排队中的 Userscripts 后台写盘任务完成（供单元测试验证落盘一致性）。

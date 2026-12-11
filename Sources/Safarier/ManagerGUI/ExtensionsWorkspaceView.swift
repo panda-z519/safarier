@@ -33,9 +33,23 @@ struct ExtensionsWorkspaceView: View {
 
     @ObservedObject var model: ManagerModel
     @Environment(\.managerAppearancePalette) private var palette
+    @AppStorage(ManagerSidebarStyle.defaultsKey) private var sidebarStyleRawValue = ManagerSidebarStyle.defaultStyle.rawValue
+    @AppStorage(ManagerColorTheme.defaultsKey) private var colorThemeRawValue = ManagerColorTheme.defaultTheme.rawValue
     @State private var pendingRemoval: SafarierExtensionRecord?
     @State private var searchQuery = ""
     @State private var installedFilter: InstalledFilter = .all
+
+    private var isBetaChannel: Bool {
+        AboutAndUpdateController.isPrereleaseBuild
+    }
+
+    private var currentSidebarStyle: ManagerSidebarStyle {
+        ManagerSidebarStyle.resolve(sidebarStyleRawValue)
+    }
+
+    private var currentColorTheme: ManagerColorTheme {
+        ManagerColorTheme.resolve(colorThemeRawValue)
+    }
 
     private var globalEnabledCount: Int {
         model.extensions.filter(\.isEnabledGlobally).count
@@ -58,86 +72,132 @@ struct ExtensionsWorkspaceView: View {
             content(upgradableByRecordID: upgradableByRecordID)
         }
         .themedWindowBackground()
-        .navigationTitle("Safarier Beta · 扩展中心")
+        .navigationTitle(isBetaChannel ? L10n.text("Safarier Beta · 扩展中心") : L10n.text("Safari 扩展中心"))
         .navigationSubtitle(L10n.text("%lld 个已安装 · %lld 个全局启用", model.extensions.count, globalEnabledCount))
         .onAppear {
+            if !isBetaChannel && model.extensionsWorkspaceTab == .betaMarketplace {
+                model.extensionsWorkspaceTab = .installed
+            }
+            if isBetaChannel {
+                model.ensureBetaMarketplaceReady()
+            }
             model.refreshUserscriptsDirectoryStatus()
         }
         .extensionRemovalConfirmation($pendingRemoval, model: model)
         .sheet(isPresented: $model.showingBetaOptInAlert) {
-            BetaMarketplaceOptInSheet(model: model)
+            ManagerAppearanceProvider(sidebarStyle: currentSidebarStyle, colorTheme: currentColorTheme) {
+                BetaMarketplaceOptInSheet(model: model)
+            }
         }
         .sheet(isPresented: $model.showingBetaModuleSheet) {
-            BetaMarketplaceModuleSheet(model: model)
+            ManagerAppearanceProvider(sidebarStyle: currentSidebarStyle, colorTheme: currentColorTheme) {
+                BetaMarketplaceModuleSheet(model: model)
+            }
         }
     }
 
     // MARK: - 顶栏（与 NetworkResourcesView.topBar 1:1 对称）
 
     private func topBar(upgradableCount: Int) -> some View {
-        HStack(spacing: 10) {
-            if !model.profiles.isEmpty {
-                WorkspaceTopBarButton(
-                    style: .back,
-                    title: L10n.text("返回环境"),
-                    systemImage: "chevron.left"
-                ) {
-                    model.toggleExtensionsWorkspace()
-                }
-                .help("返回环境列表")
-            }
-
-            Picker("扩展工作台", selection: $model.extensionsWorkspaceTab) {
-                Text(
-                    upgradableCount > 0
-                        ? L10n.text("已安装（%lld · %lld 可升级）", model.extensions.count, upgradableCount)
-                        : L10n.text("已安装（%lld）", model.extensions.count)
-                )
-                .tag(ExtensionsWorkspaceTab.installed)
-                Text(model.hasCompletedExtensionDiscovery
-                     ? L10n.text("发现本机 Safari 扩展（%lld）", model.discoveredExtensions.count)
-                     : L10n.text("发现本机 Safari 扩展"))
-                    .tag(ExtensionsWorkspaceTab.discover)
+        let picker = Picker("扩展工作台", selection: $model.extensionsWorkspaceTab) {
+            Text(
+                upgradableCount > 0
+                    ? L10n.text("已安装（%lld · %lld 可升级）", model.extensions.count, upgradableCount)
+                    : L10n.text("已安装（%lld）", model.extensions.count)
+            )
+            .tag(ExtensionsWorkspaceTab.installed)
+            Text(model.hasCompletedExtensionDiscovery
+                 ? L10n.text("发现本机 Safari 扩展（%lld）", model.discoveredExtensions.count)
+                 : L10n.text("发现本机 Safari 扩展"))
+                .tag(ExtensionsWorkspaceTab.discover)
+            if isBetaChannel {
                 Text("外接市场 · Beta")
                     .tag(ExtensionsWorkspaceTab.betaMarketplace)
             }
-            .pickerStyle(.segmented)
-            .controlSize(.regular)
-            .labelsHidden()
-            .frame(maxWidth: 480)
+        }
+        .pickerStyle(.segmented)
+        .controlSize(.regular)
+        .labelsHidden()
+        .frame(maxWidth: isBetaChannel ? 520 : 380)
 
-            Spacer(minLength: 8)
-
-            betaModuleControlButton
-
-            switch model.extensionsWorkspaceTab {
-            case .installed:
-                WorkspaceTopBarButton(
-                    style: .primary,
-                    title: model.isImportingExtension ? L10n.text("正在导入…") : L10n.text("导入 Safari 扩展…"),
-                    systemImage: "plus",
-                    showsProgress: model.isImportingExtension,
-                    disabled: model.isImportingExtension
-                ) {
-                    ExtensionImportPanel.present { url in
-                        Task { await model.importExtension(from: url) }
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                if !model.profiles.isEmpty {
+                    WorkspaceTopBarButton(
+                        style: .back,
+                        title: L10n.text("返回环境"),
+                        systemImage: "chevron.left"
+                    ) {
+                        model.toggleExtensionsWorkspace()
                     }
+                    .help("返回环境列表")
                 }
-            case .discover:
-                WorkspaceTopBarButton(
-                    style: .primary,
-                    title: L10n.text("重新扫描"),
-                    systemImage: "arrow.clockwise",
-                    showsProgress: false,
-                    disabled: model.isDiscoveringExtensions
-                ) {
-                    model.discoverLocalExtensions(force: true)
+
+                picker
+                    .layoutPriority(1)
+
+                Spacer(minLength: 8)
+
+                if isBetaChannel {
+                    betaModuleControlButton
                 }
-            case .betaMarketplace:
-                EmptyView()
+
+                topBarPrimaryAction
+            }
+
+            VStack(spacing: 8) {
+                HStack(spacing: 10) {
+                    if !model.profiles.isEmpty {
+                        WorkspaceTopBarButton(
+                            style: .back,
+                            title: L10n.text("返回环境"),
+                            systemImage: "chevron.left"
+                        ) {
+                            model.toggleExtensionsWorkspace()
+                        }
+                        .help("返回环境列表")
+                    }
+                    Spacer(minLength: 8)
+                    if isBetaChannel {
+                        betaModuleControlButton
+                    }
+                    topBarPrimaryAction
+                }
+                picker
+                    .frame(maxWidth: .infinity)
             }
         }
         .workspaceTopBarChrome()
+    }
+
+    @ViewBuilder
+    private var topBarPrimaryAction: some View {
+        switch model.extensionsWorkspaceTab {
+        case .installed:
+            WorkspaceTopBarButton(
+                style: .primary,
+                title: model.isImportingExtension ? L10n.text("正在导入…") : L10n.text("导入 Safari 扩展…"),
+                systemImage: "plus",
+                showsProgress: model.isImportingExtension,
+                disabled: model.isImportingExtension
+            ) {
+                ExtensionImportPanel.present { url in
+                    Task { await model.importExtension(from: url) }
+                }
+            }
+        case .discover:
+            WorkspaceTopBarButton(
+                style: .primary,
+                title: L10n.text("重新扫描"),
+                systemImage: "arrow.clockwise",
+                showsProgress: false,
+                disabled: model.isDiscoveringExtensions
+            ) {
+                model.discoverLocalExtensions(force: true)
+            }
+        case .betaMarketplace:
+            EmptyView()
+        }
     }
 
     private var betaModuleControlButton: some View {
@@ -229,10 +289,14 @@ struct ExtensionsWorkspaceView: View {
         case .discover:
             ExtensionDiscoveryView(model: model, pendingRemoval: $pendingRemoval)
         case .betaMarketplace:
-            if model.betaMarketplaceSettings.isEnabled {
-                BetaExtensionMarketplaceView(model: model)
+            if isBetaChannel {
+                if model.betaMarketplaceSettings.isEnabled {
+                    BetaExtensionMarketplaceView(model: model)
+                } else {
+                    betaMarketplaceEntryPlaceholder
+                }
             } else {
-                betaMarketplaceEntryPlaceholder
+                installedContent(upgradableByRecordID: upgradableByRecordID)
             }
         }
     }
@@ -285,13 +349,15 @@ struct ExtensionsWorkspaceView: View {
                     .controlSize(.large)
                     .disabled(model.isImportingExtension)
 
-                    Button {
-                        model.extensionsWorkspaceTab = .betaMarketplace
-                    } label: {
-                        Label("外接市场 · Beta", systemImage: "shippingbox")
+                    if isBetaChannel {
+                        Button {
+                            model.extensionsWorkspaceTab = .betaMarketplace
+                        } label: {
+                            Label("外接市场 · Beta", systemImage: "shippingbox")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

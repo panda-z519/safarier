@@ -2,23 +2,124 @@ import Foundation
 import WebKit
 import SafarierCore
 
+/// 第 4 层 Safari 扩展引擎装载预检的结构化结果。
+public struct WebExtensionPreflightReport: Equatable, Sendable {
+    /// 阻断入库的脱敏失败原因；为 `nil` 表示当前系统 Safari 扩展引擎成功装载且无致命解析错误。
+    public let blockingError: String?
+    /// 解析期捕获到的非致命诊断告警（均已经过本地敏感路径脱敏并按序去重），供上层降级展示。
+    public let warnings: [String]
+
+    /// 是否存在阻断入库的致命引擎错误。
+    public var isBlocked: Bool { blockingError != nil }
+
+    public init(blockingError: String? = nil, warnings: [String] = []) {
+        self.blockingError = blockingError
+        self.warnings = warnings
+    }
+}
+
 /// 第 4 层 Safari 扩展引擎装载预检器：仅调用苹果公开 `WKWebExtension(resourceBaseURL:)`，
 /// 在不写入正式扩展库、不挂载浏览器会话的前提下验证当前系统 WebKit 能否成功解析并装载扩展资源。
-/// 返回 `nil` 表示预检通过；返回非空字符串表示可读失败原因。
+/// 所有抛出的错误与 `WKWebExtension.errors` 均经过本地敏感路径脱敏处理，绝不暴露本机目录路径。
 public enum WebExtensionPreflightValidator: Sendable {
+    /// 执行结构化第 4 层引擎预检，区分致命阻断错误（`blockingError`）与非致命解析告警（`warnings`）。
     @MainActor
-    public static func validate(resourceRoot: URL) async -> String? {
+    public static func validateDetailed(resourceRoot: URL) async -> WebExtensionPreflightReport {
         if #available(macOS 15.4, *) {
             do {
-                _ = try await WKWebExtension(resourceBaseURL: resourceRoot)
-                return nil
+                let ext = try await WKWebExtension(resourceBaseURL: resourceRoot)
+                let report = classifyExtensionErrors(ext.errors)
+                if report.blockingError == nil,
+                   ext.manifest.isEmpty || (ext.manifestVersion != 2 && ext.manifestVersion != 3) {
+                    let detail = report.warnings.first ?? L10n.text("当前 Safari 扩展引擎无法装载该扩展包")
+                    return WebExtensionPreflightReport(
+                        blockingError: L10n.text("Safari 引擎预检失败：%@", detail),
+                        warnings: report.warnings
+                    )
+                }
+                return report
             } catch {
-                let raw = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
-                let detail = raw.isEmpty ? L10n.text("当前 Safari 扩展引擎无法装载该扩展包") : raw
-                return L10n.text("Safari 引擎预检失败：%@", detail)
+                let sanitized = WebExtensionRuntime.describe(error)
+                let detail = sanitized.isEmpty ? L10n.text("当前 Safari 扩展引擎无法装载该扩展包") : sanitized
+                return WebExtensionPreflightReport(
+                    blockingError: L10n.text("Safari 引擎预检失败：%@", detail),
+                    warnings: []
+                )
             }
         } else {
-            return L10n.text("当前 macOS 版本低于原生 Safari 扩展运行要求（需 macOS 15.4 及以上）")
+            return WebExtensionPreflightReport(
+                blockingError: L10n.text("当前 macOS 版本低于原生 Safari 扩展运行要求（需 macOS 15.4 及以上）"),
+                warnings: []
+            )
+        }
+    }
+
+    /// 兼容旧签名预检入口：返回 `nil` 表示预检通过；返回非空脱敏字符串表示阻断原因。
+    @MainActor
+    public static func validate(resourceRoot: URL) async -> String? {
+        let report = await validateDetailed(resourceRoot: resourceRoot)
+        return report.blockingError
+    }
+
+    /// 对 `WKWebExtension.errors` 按错误码分级并统一脱敏去重。
+    @available(macOS 15.4, *)
+    internal static func classifyExtensionErrors(_ errors: [Error]) -> WebExtensionPreflightReport {
+        guard !errors.isEmpty else {
+            return WebExtensionPreflightReport()
+        }
+        var blockingMessages: [String] = []
+        var warningMessages: [String] = []
+        var seenBlocking = Set<String>()
+        var seenWarnings = Set<String>()
+
+        for error in errors {
+            let sanitized = WebExtensionRuntime.describe(error)
+            guard !sanitized.isEmpty else { continue }
+            if isFatalPreflightError(error) {
+                if seenBlocking.insert(sanitized).inserted {
+                    blockingMessages.append(sanitized)
+                }
+            } else {
+                if seenWarnings.insert(sanitized).inserted {
+                    warningMessages.append(sanitized)
+                }
+            }
+        }
+
+        let blockingError: String?
+        if let firstFatal = blockingMessages.first {
+            blockingError = L10n.text("Safari 引擎预检失败：%@", firstFatal)
+        } else {
+            blockingError = nil
+        }
+        return WebExtensionPreflightReport(blockingError: blockingError, warnings: warningMessages)
+    }
+
+    /// 判定 `WKWebExtension.errors` 中的错误是否属于致命解析/缺失资源错误（应直接阻断入库）。
+    @available(macOS 15.4, *)
+    private static func isFatalPreflightError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain || nsError.domain == NSPOSIXErrorDomain {
+            return true
+        }
+        guard nsError.domain == WKWebExtension.errorDomain,
+              let code = WKWebExtension.Error.Code(rawValue: nsError.code) else {
+            return false
+        }
+        switch code {
+        case .resourceNotFound,
+             .invalidResourceCodeSignature,
+             .invalidManifest,
+             .unsupportedManifestVersion,
+             .invalidBackgroundPersistence,
+             .invalidArchive:
+            return true
+        case .invalidManifestEntry,
+             .invalidDeclarativeNetRequestEntry,
+             .unknown:
+            return false
+        @unknown default:
+            return false
         }
     }
 }
@@ -75,10 +176,17 @@ public protocol WebExtensionRuntimeProtocol: AnyObject {
     func reload(_ record: SafarierExtensionRecord) async
     func unload(_ recordID: UUID)
     func removeExtensionData(for recordID: UUID) async
+    func pruneOrphanedExtensionData(keeping validRecordIDs: Set<UUID>) async
+    func shutdown()
     func runtimeErrors(for recordID: UUID) -> [String]
     func setInspectable(_ inspectable: Bool)
     func loadedRecordIDs() -> [UUID]
     func snapshots() -> [WebExtensionSnapshot]
+}
+
+public extension WebExtensionRuntimeProtocol {
+    func pruneOrphanedExtensionData(keeping validRecordIDs: Set<UUID>) async {}
+    func shutdown() {}
 }
 
 @MainActor
@@ -126,7 +234,66 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
         }
     }
 
-    /// 宿主与 Apple WKWebExtension 明确未实现的 Chrome 独有 API 名称集合（直接复用 Core 单一权威真源）。
+    /// 跨隔离边界安全管理启动任务与 `waitUntilSettled` 续体，确保 `shutdown()` 与 `deinit` 均能可靠取消任务并恢复续体，杜绝 Swift continuation 泄漏。
+    private final class LifecycleWaiterBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var loadTask: Task<Void, Never>?
+        private var settledContinuations: [UUID: CheckedContinuation<Void, Never>] = [:]
+
+        func hasLoadTask() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return loadTask != nil
+        }
+
+        func setLoadTask(_ task: Task<Void, Never>?) {
+            let previous: Task<Void, Never>?
+            lock.lock()
+            previous = loadTask
+            loadTask = task
+            lock.unlock()
+            previous?.cancel()
+        }
+
+        func cancelLoadTask() {
+            let existing: Task<Void, Never>?
+            lock.lock()
+            existing = loadTask
+            loadTask = nil
+            lock.unlock()
+            existing?.cancel()
+        }
+
+        func insertWaiter(_ continuation: CheckedContinuation<Void, Never>, id: UUID) {
+            lock.lock()
+            settledContinuations[id] = continuation
+            lock.unlock()
+        }
+
+        func removeWaiter(id: UUID) -> CheckedContinuation<Void, Never>? {
+            lock.lock()
+            defer { lock.unlock() }
+            return settledContinuations.removeValue(forKey: id)
+        }
+
+        func drainAllWaiters() -> [CheckedContinuation<Void, Never>] {
+            lock.lock()
+            let all = Array(settledContinuations.values)
+            settledContinuations.removeAll()
+            lock.unlock()
+            return all
+        }
+
+        deinit {
+            cancelLoadTask()
+            let waiters = drainAllWaiters()
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
+    }
+
+    /// 宿主与 Apple WKWebExtension 明确未实现的跨浏览器专属 API 名称集合（直接复用 Core 单一权威真源）。
     public static let defaultUnsupportedChromeAPIs: Set<String> = WebExtensionUnsupportedAPI.runtimeAPINames
 
     /// 传入 `WKWebExtensionContext.unsupportedAPIs` 的完整禁用声明（直接复用 Core 单一权威真源，
@@ -147,17 +314,17 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
     /// 每条扩展异步启动后台脚本时捕获到的脱敏诊断错误（独立于 `.loaded` 主状态）。
     private var backgroundLoadErrors: [UUID: [String]] = [:]
     private let errorObservers = ContextErrorObserverRegistry()
-    /// 每条扩展的加载代数令牌，用于防止并发 `load`/`unload` 交错导致重复加载或脏状态回写。
+    /// 每条扩展的加载代数令牌，用于防止并发 `load`/`unload`/`shutdown` 交错导致重复加载或脏状态回写。
     private var loadGenerations: [UUID: UInt64] = [:]
-    private var loadTask: Task<Void, Never>?
+    private let lifecycleWaiters = LifecycleWaiterBox()
     private var isStartTaskRunning = false
+    private var isShutDown = false
     private var activeLoadCount = 0
-    private var settledContinuations: [UUID: CheckedContinuation<Void, Never>] = [:]
     /// 单测注入的卸载钩子；为 `nil` 时直接调用 `controller.unload(context)`。
     var unloadContextHook: ((WKWebExtensionContext) throws -> Void)?
 
     /// 预编译本地敏感路径脱敏正则，避免每次描述错误时重复编译。
-    private static let localPathRedactionRegexes: [NSRegularExpression] = [
+    private nonisolated static let localPathRedactionRegexes: [NSRegularExpression] = [
         #"file://[^\s"'”’）,;:>\]\}]+"#,
         #"(?:/(?:Users|private|var|tmp|Volumes|Library|Applications|System|opt|etc|home)(?:/[^\s"'”’）,;:>\]\}]+)*)"#
     ].compactMap { try? NSRegularExpression(pattern: $0, options: []) }
@@ -184,21 +351,65 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
 
     deinit {
         errorObservers.removeAll()
+        lifecycleWaiters.cancelLoadTask()
+        for waiter in lifecycleWaiters.drainAllWaiters() {
+            waiter.resume()
+        }
+    }
+
+    /// 幂等终止扩展运行时：取消启动任务、递增全部追踪 ID 代数阻断在途异步解析回写、
+    /// 卸载全部已加载上下文、清空观察者与委托并立即恢复全部挂起中的 `waitUntilSettled()` 续体。
+    public func shutdown() {
+        isShutDown = true
+        isStartTaskRunning = false
+        lifecycleWaiters.cancelLoadTask()
+
+        let trackedIDs = Set(contexts.keys)
+            .union(states.keys)
+            .union(orderedRecordIDs)
+            .union(recordsByID.keys)
+        for id in trackedIDs {
+            _ = nextGeneration(for: id)
+        }
+
+        let loadedContexts = Array(contexts.values)
+        contexts.removeAll()
+        for context in loadedContexts {
+            if let unloadContextHook {
+                try? unloadContextHook(context)
+            } else {
+                try? controller.unload(context)
+            }
+        }
+
+        errorObservers.removeAll()
+        backgroundLoadErrors.removeAll()
+        states.removeAll()
+        recordsByID.removeAll()
+        orderedRecordIDs.removeAll()
+        controller.delegate = nil
+        onStateChange = nil
+
+        for waiter in lifecycleWaiters.drainAllWaiters() {
+            waiter.resume()
+        }
     }
 
     public func start() {
-        guard loadTask == nil else { return }
+        guard !isShutDown, !lifecycleWaiters.hasLoadTask() else { return }
         isStartTaskRunning = true
-        loadTask = Task { @MainActor [weak self] in
+        let task = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
                 self.isStartTaskRunning = false
                 self.resumeSettledWaitersIfIdle()
             }
+            guard !self.isShutDown, !Task.isCancelled else { return }
             let records: [SafarierExtensionRecord]
             do {
                 records = try self.workspace.enabledExtensions(for: self.profileID)
             } catch {
+                guard !self.isShutDown, !Task.isCancelled else { return }
                 // 启动阶段读取扩展列表失败时，将未显式操作过的初始 `.pending` 条目标记为 `.failed`，避免永久卡死。
                 let reason = Self.describe(error)
                 var didUpdate = false
@@ -211,6 +422,8 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
                 }
                 return
             }
+
+            guard !self.isShutDown, !Task.isCancelled else { return }
 
             // 基于最新启用列表同步清理在启动前已被禁用或卸载的初始 `.pending` 条目，消除列表漂移。
             let enabledIDs = Set(records.map(\.id))
@@ -228,16 +441,18 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
             }
 
             for record in records {
+                guard !self.isShutDown, !Task.isCancelled else { return }
                 // 若在启动任务轮到该扩展前已有显式 load 或 unload，则不再重复触发初始加载。
                 guard self.loadGenerations[record.id] == nil else { continue }
                 await self.load(record)
             }
         }
+        lifecycleWaiters.setLoadTask(task)
     }
 
     public func waitUntilSettled() async {
         while true {
-            if Task.isCancelled {
+            if Task.isCancelled || isShutDown {
                 return
             }
             if !isStartTaskRunning && activeLoadCount == 0 {
@@ -246,12 +461,12 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
             let waiterID = UUID()
             await withTaskCancellationHandler {
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                    // 挂起前再次检查任务取消与空闲状态，避免进入挂起窗口时错过恢复或取消信号。
-                    if Task.isCancelled || (!isStartTaskRunning && activeLoadCount == 0) {
+                    // 挂起前再次检查任务取消、关停与空闲状态，避免进入挂起窗口时错过恢复或取消信号。
+                    if Task.isCancelled || isShutDown || (!isStartTaskRunning && activeLoadCount == 0) {
                         continuation.resume()
                         return
                     }
-                    settledContinuations[waiterID] = continuation
+                    lifecycleWaiters.insertWaiter(continuation, id: waiterID)
                 }
             } onCancel: {
                 Task { @MainActor [weak self] in
@@ -262,7 +477,9 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
     }
 
     /// 在当前会话中加载或重载指定扩展记录，并授予声明的基础权限与匹配规则。
+    /// 若热重载时旧上下文卸载失败且仍驻留在控制器内，保留旧上下文与错误观察者并中止重载报错，杜绝僵尸上下文泄漏与标识冲突。
     public func load(_ record: SafarierExtensionRecord) async {
+        guard !isShutDown else { return }
         activeLoadCount += 1
         defer {
             activeLoadCount -= 1
@@ -273,19 +490,21 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
         if !orderedRecordIDs.contains(record.id) {
             orderedRecordIDs.append(record.id)
         }
+
+        if !unloadExistingContextBeforeLoad(for: record.id) {
+            return
+        }
+
         errorObservers.removeObserver(for: record.id)
         backgroundLoadErrors.removeValue(forKey: record.id)
-        if let existing = contexts.removeValue(forKey: record.id) {
-            try? controller.unload(existing)
-        }
         states[record.id] = .pending
         notifyStateChange()
 
         do {
             let baseURL = resolveResourceBaseURL(for: record)
             let extensionObject = try await WKWebExtension(resourceBaseURL: baseURL)
-            // 异步解析返回后校验代数，若期间发生新的 load 或 unload 则放弃本次过时结果。
-            guard loadGenerations[record.id] == generation else { return }
+            // 异步解析返回后校验关停状态与代数，若期间发生 shutdown / 新 load / unload 则立即放弃本次过时结果。
+            guard !isShutDown, loadGenerations[record.id] == generation else { return }
 
             let context = WKWebExtensionContext(for: extensionObject)
             context.uniqueIdentifier = record.id.uuidString
@@ -297,9 +516,10 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
             context.unsupportedAPIs = Self.defaultUnsupportedAPIs
             Self.grantRequiredPermissions(on: context, for: extensionObject)
 
-            if let existing = contexts.removeValue(forKey: record.id) {
-                try? controller.unload(existing)
+            guard unloadExistingContextBeforeLoad(for: record.id) else {
+                return
             }
+
             try controller.load(context)
             contexts[record.id] = context
             observeContextErrors(for: context, recordID: record.id, generation: generation)
@@ -312,15 +532,37 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
                     do {
                         try await context.loadBackgroundContent()
                     } catch {
-                        guard let self, self.loadGenerations[recordID] == generation else { return }
+                        guard let self, !self.isShutDown, self.loadGenerations[recordID] == generation else { return }
                         self.recordBackgroundLoadError(error, for: recordID)
                     }
                 }
             }
         } catch {
-            guard loadGenerations[record.id] == generation else { return }
+            guard !isShutDown, loadGenerations[record.id] == generation else { return }
             states[record.id] = .failed(Self.describe(error))
             notifyStateChange()
+        }
+    }
+
+    /// 尝试卸载指定扩展当前的旧上下文；卸载失败且旧上下文仍驻留在控制器内时，保留原上下文并上报 `.failed` 返回 `false`。
+    private func unloadExistingContextBeforeLoad(for recordID: UUID) -> Bool {
+        guard let existing = contexts[recordID] else { return true }
+        do {
+            if let unloadContextHook {
+                try unloadContextHook(existing)
+            } else {
+                try controller.unload(existing)
+            }
+            contexts.removeValue(forKey: recordID)
+            return true
+        } catch {
+            if !controller.extensionContexts.contains(existing) {
+                contexts.removeValue(forKey: recordID)
+                return true
+            }
+            states[recordID] = .failed(Self.describe(error))
+            notifyStateChange()
+            return false
         }
     }
 
@@ -389,6 +631,21 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
         let matchingRecords = dataRecords.filter { $0.uniqueIdentifier == targetIdentifier }
         guard !matchingRecords.isEmpty else { return }
         await controller.removeData(ofTypes: dataTypes, from: matchingRecords)
+    }
+
+    /// 回收离线或停用期间在扩展库已被彻底卸载、但仍遗留在当前环境控制器中的孤儿扩展存储数据。
+    public func pruneOrphanedExtensionData(keeping validRecordIDs: Set<UUID>) async {
+        guard !isShutDown else { return }
+        let dataTypes = WKWebExtensionController.allExtensionDataTypes
+        let dataRecords = await controller.dataRecords(ofTypes: dataTypes)
+        guard !isShutDown else { return }
+        let activeIDs = validRecordIDs.union(contexts.keys)
+        let orphanedRecords = dataRecords.filter { record in
+            guard let recordID = UUID(uuidString: record.uniqueIdentifier) else { return false }
+            return !activeIDs.contains(recordID)
+        }
+        guard !orphanedRecords.isEmpty else { return }
+        await controller.removeData(ofTypes: dataTypes, from: orphanedRecords)
     }
 
     /// 收集并脱敏指定扩展的解析期、运行期与后台脚本启动诊断错误（按出现顺序去重）。
@@ -525,16 +782,15 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
     }
 
     private func resumeSettledWaitersIfIdle() {
-        guard !isStartTaskRunning, activeLoadCount == 0, !settledContinuations.isEmpty else { return }
-        let waiters = Array(settledContinuations.values)
-        settledContinuations.removeAll()
+        guard isShutDown || (!isStartTaskRunning && activeLoadCount == 0) else { return }
+        let waiters = lifecycleWaiters.drainAllWaiters()
         for waiter in waiters {
             waiter.resume()
         }
     }
 
     private func cancelSettledWaiter(id: UUID) {
-        settledContinuations.removeValue(forKey: id)?.resume()
+        lifecycleWaiters.removeWaiter(id: id)?.resume()
     }
 
     /// 解析 `manifest.json` 中 `content_scripts[].matches` 声明的必需注入匹配模式，
@@ -594,7 +850,7 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
     }
 
     /// 生成简明且不包含本机敏感路径的错误摘要。
-    static func describe(_ error: Error) -> String {
+    nonisolated static func describe(_ error: Error) -> String {
         let nsError = error as NSError
         let sanitized = sanitizeLocalPaths(in: nsError.localizedDescription)
         if sanitized.isEmpty {
@@ -603,7 +859,7 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
         return "\(sanitized) [\(nsError.domain):\(nsError.code)]"
     }
 
-    private static func sanitizeLocalPaths(in raw: String) -> String {
+    private nonisolated static func sanitizeLocalPaths(in raw: String) -> String {
         var text = raw
             .replacingOccurrences(of: "\r\n", with: " ")
             .replacingOccurrences(of: "\n", with: " ")

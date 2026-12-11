@@ -12,30 +12,32 @@ enum ExtensionArchiveZIPValidator {
     private static let unixHostOS: UInt16 = 3
     private static let darwinHostOS: UInt16 = 19
     private static let unixFileTypeMask: UInt32 = 0o170000
+    private static let unixRegularFileType: UInt32 = 0o100000
+    private static let unixDirectoryType: UInt32 = 0o040000
     private static let unixSymlinkType: UInt32 = 0o120000
 
-    /// 纯 Swift 解析 Chrome CRX2 / CRX3 归档头部，返回内嵌的 ZIP 负载数据。
-    static func extractZIPPayload(fromCRXData data: Data) throws -> Data {
-        guard data.count >= 12,
-              data[data.startIndex] == crxMagic[0],
-              data[data.startIndex + 1] == crxMagic[1],
-              data[data.startIndex + 2] == crxMagic[2],
-              data[data.startIndex + 3] == crxMagic[3],
-              let version = readUInt32LE(data, at: 4) else {
+    /// 仅基于 CRX2 / CRX3 头部前 16 字节计算内嵌 ZIP 负载的字节偏移，供流式剥头避免整包读入内存。
+    static func crxZIPPayloadOffset(fromHeaderPrefix prefix: Data, totalFileBytes: UInt64) throws -> UInt64 {
+        guard prefix.count >= 12,
+              prefix[prefix.startIndex] == crxMagic[0],
+              prefix[prefix.startIndex + 1] == crxMagic[1],
+              prefix[prefix.startIndex + 2] == crxMagic[2],
+              prefix[prefix.startIndex + 3] == crxMagic[3],
+              let version = readUInt32LE(prefix, at: 4) else {
             throw WorkspaceError.invalidExtensionManifest
         }
 
         let payloadOffset: UInt64
         switch version {
         case 2:
-            guard data.count >= 16,
-                  let publicKeyLength = readUInt32LE(data, at: 8),
-                  let signatureLength = readUInt32LE(data, at: 12) else {
+            guard prefix.count >= 16,
+                  let publicKeyLength = readUInt32LE(prefix, at: 8),
+                  let signatureLength = readUInt32LE(prefix, at: 12) else {
                 throw WorkspaceError.invalidExtensionManifest
             }
             payloadOffset = 16 + UInt64(publicKeyLength) + UInt64(signatureLength)
         case 3:
-            guard let headerSize = readUInt32LE(data, at: 8) else {
+            guard let headerSize = readUInt32LE(prefix, at: 8) else {
                 throw WorkspaceError.invalidExtensionManifest
             }
             payloadOffset = 12 + UInt64(headerSize)
@@ -43,9 +45,15 @@ enum ExtensionArchiveZIPValidator {
             throw WorkspaceError.invalidExtensionManifest
         }
 
-        guard payloadOffset < UInt64(data.count) else {
+        guard payloadOffset + 2 <= totalFileBytes else {
             throw WorkspaceError.invalidExtensionManifest
         }
+        return payloadOffset
+    }
+
+    /// 纯 Swift 解析 Chrome CRX2 / CRX3 归档头部，返回内嵌的 ZIP 负载数据。
+    static func extractZIPPayload(fromCRXData data: Data) throws -> Data {
+        let payloadOffset = try crxZIPPayloadOffset(fromHeaderPrefix: data, totalFileBytes: UInt64(data.count))
         let start = data.startIndex + Int(payloadOffset)
         let payload = Data(data[start..<data.endIndex])
         guard payload.count >= 2,
@@ -164,7 +172,6 @@ enum ExtensionArchiveZIPValidator {
                   readUInt32LE(zipData, at: cursor) == centralDirectorySignature,
                   let versionMadeBy = readUInt16LE(zipData, at: cursor + 4),
                   let generalPurposeFlags = readUInt16LE(zipData, at: cursor + 8),
-                  let compressionMethod = readUInt16LE(zipData, at: cursor + 10),
                   let compressedSize = readUInt32LE(zipData, at: cursor + 20),
                   let uncompressedSize = readUInt32LE(zipData, at: cursor + 24),
                   let nameLength = readUInt16LE(zipData, at: cursor + 28),
@@ -226,23 +233,16 @@ enum ExtensionArchiveZIPValidator {
                 maxCompressionRatio: maxCompressionRatio
             )
 
-            // 拦截归档内试图逃逸目标目录的符号链接（同时覆盖 Unix hostOS=3 与 macOS/Darwin hostOS=19）。
+            // 与 ZIP64 策略严格对齐（Fail-Closed）：全面拒绝归档内的符号链接、FIFO、字符/块设备与 Socket，
+            // 仅放行普通文件、目录或未携带 Unix 文件类型位的标准归档条目，彻底封堵链式符号链接 Zip Slip。
             let hostOS = versionMadeBy >> 8
             let unixFileType = (externalAttrs >> 16) & unixFileTypeMask
-            if (hostOS == unixHostOS || hostOS == darwinHostOS) && unixFileType == unixSymlinkType {
-                guard compressionMethod == 0 else {
+            if hostOS == unixHostOS || hostOS == darwinHostOS {
+                if unixFileType != 0 && unixFileType != unixRegularFileType && unixFileType != unixDirectoryType {
                     throw WorkspaceError.invalidExtensionManifest
                 }
-                let payloadEnd = localPayloadStart + UInt64(compressedSize)
-                guard payloadEnd <= UInt64(zipData.count) else {
-                    throw WorkspaceError.invalidExtensionManifest
-                }
-                let targetSlice = zipData[(zipData.startIndex + Int(localPayloadStart))..<(zipData.startIndex + Int(payloadEnd))]
-                guard !targetSlice.contains(0),
-                      let target = String(data: targetSlice, encoding: .utf8) ?? String(data: targetSlice, encoding: .isoLatin1),
-                      isSafeRelativeSymlinkTarget(entryPath: entryName, target: target) else {
-                    throw WorkspaceError.invalidExtensionManifest
-                }
+            } else if unixFileType != 0 && unixFileType != unixRegularFileType && unixFileType != unixDirectoryType {
+                throw WorkspaceError.invalidExtensionManifest
             }
 
             cursor = nextCursor

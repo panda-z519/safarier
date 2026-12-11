@@ -3,12 +3,29 @@ import Foundation
 // MARK: - 开放扩展库（Mozilla AMO v5）在线实时搜索与静态 Safari 权限预检
 
 public enum BetaAMOExtensionClient {
-    /// 构造 AMO v5 公开检索接口（无需鉴权、支持中文、直接返回图标与权限清单）。
-    public static func searchURL(query: String, page: Int = 1, pageSize: Int = 24) -> URL? {
+    /// 获取当前生效应用语言代码（优先 `-AppleLanguages` / 应用本地化，回退系统首选语言）。
+    public static var currentAppLanguageCode: String {
+        if let appLang = UserDefaults.standard.stringArray(forKey: "AppleLanguages")?.first, !appLang.isEmpty {
+            return appLang
+        }
+        if let bundleLang = Bundle.main.preferredLocalizations.first, !bundleLang.isEmpty {
+            return bundleLang
+        }
+        return Locale.preferredLanguages.first ?? "zh-Hans"
+    }
+
+    /// 构造 AMO v5 公开检索接口（无需鉴权、按当前语言自适应返回多语种信息、直接返回图标与权限清单）。
+    public static func searchURL(
+        query: String,
+        page: Int = 1,
+        pageSize: Int = 24,
+        languageCode: String? = nil
+    ) -> URL? {
         var components = URLComponents(string: "https://addons.mozilla.org/api/v5/addons/search/")
+        let effectiveLang = amoLanguageQueryValue(for: languageCode ?? currentAppLanguageCode)
         var items: [URLQueryItem] = [
             URLQueryItem(name: "type", value: "extension"),
-            URLQueryItem(name: "lang", value: "zh-CN"),
+            URLQueryItem(name: "lang", value: effectiveLang),
             URLQueryItem(name: "sort", value: query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "users" : "relevance"),
             URLQueryItem(name: "page", value: String(max(1, page))),
             URLQueryItem(name: "page_size", value: String(min(max(1, pageSize), 30))),
@@ -24,13 +41,15 @@ public enum BetaAMOExtensionClient {
     /// 解析 AMO v5 检索 JSON，并基于其返回的 `permissions` / `optional_permissions` 在下载前完成静态 Safari 兼容预检。
     public static func parseSearchResponse(
         from data: Data,
-        osSupportsWebExtensions: Bool = BetaExtensionCompatibilityGate.currentOSSupportsWebExtensions
+        osSupportsWebExtensions: Bool = BetaExtensionCompatibilityGate.currentOSSupportsWebExtensions,
+        languageCode: String? = nil
     ) throws -> [BetaMarketExtensionItem] {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let results = root["results"] as? [[String: Any]] else {
             throw WorkspaceError.invalidExtensionManifest
         }
 
+        let effectiveLanguage = languageCode ?? currentAppLanguageCode
         let paletteHexes = ["#2563EB", "#4F46E5", "#0F766E", "#D97706", "#DC2626", "#7C3AED", "#0284C7", "#15803D"]
         var parsed: [BetaMarketExtensionItem] = []
         parsed.reserveCapacity(results.count)
@@ -38,15 +57,15 @@ public enum BetaAMOExtensionClient {
         for (index, entry) in results.enumerated() {
             guard let idNum = entry["id"] as? Int,
                   let slug = entry["slug"] as? String, !slug.isEmpty else { continue }
-            let name = pickLocalizedString(entry["name"]) ?? slug
-            let summary = pickLocalizedString(entry["summary"]) ?? ""
-            let pageURL = sanitizeHTTPSURL(entry["url"] as? String)
-            let iconURL = sanitizeHTTPSURL(entry["icon_url"] as? String)
+            let name = pickLocalizedString(entry["name"], languageCode: effectiveLanguage) ?? slug
+            let summary = pickLocalizedString(entry["summary"], languageCode: effectiveLanguage) ?? ""
+            let pageURL = sanitizeSafeHTTPSURL(entry["url"] as? String)
+            let iconURL = sanitizeAllowedIconURL(entry["icon_url"] as? String)
 
             let currentVersion = entry["current_version"] as? [String: Any]
             let version = (currentVersion?["version"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "1.0"
             let fileObj = currentVersion?["file"] as? [String: Any]
-            let rawDownloadURL = sanitizeHTTPSURL(fileObj?["url"] as? String)
+            let rawDownloadURL = sanitizeSafeHTTPSURL(fileObj?["url"] as? String)
             let safeDownloadURL: String? = {
                 guard let raw = rawDownloadURL,
                       let url = URL(string: raw),
@@ -64,6 +83,7 @@ public enum BetaAMOExtensionClient {
             let eval = evaluateRemotePermissions(
                 requiredPermissions: permissions,
                 optionalPermissions: optionalPermissions,
+                extensionName: name,
                 osSupportsWebExtensions: osSupportsWebExtensions
             )
 
@@ -71,7 +91,7 @@ public enum BetaAMOExtensionClient {
             let avgRating = (ratings?["average"] as? Double) ?? 0
             let ratingText = avgRating > 0 ? String(format: "%.1f", avgRating) : nil
             let users = (entry["average_daily_users"] as? Int) ?? 0
-            let usersText = formatCompactUsers(users)
+            let usersText = formatCompactUsers(users, languageCode: effectiveLanguage)
             let category = inferCategory(name: name, description: summary)
             let tintHex = paletteHexes[index % paletteHexes.count]
 
@@ -109,9 +129,11 @@ public enum BetaAMOExtensionClient {
     }
 
     /// 复用 `WebExtensionUnsupportedAPI` 单一权威规则表，对远程接口返回的权限清单执行下载前静态预检。
+    /// 与 `WebExtensionManifest` 统一 `nativeMessaging` 判定口径：内置 Userscripts 宿主放行，必选外部宿主阻塞，可选外部宿主标记降级。
     public static func evaluateRemotePermissions(
         requiredPermissions: [String],
         optionalPermissions: [String],
+        extensionName: String = "",
         osSupportsWebExtensions: Bool = BetaExtensionCompatibilityGate.currentOSSupportsWebExtensions
     ) -> BetaCompatibilityEvaluation {
         guard osSupportsWebExtensions else {
@@ -133,11 +155,15 @@ public enum BetaAMOExtensionClient {
         let optionalSet = Set(optionalPermissions)
         var blockingReasons: [String] = []
         var degradedReasons: [String] = []
-        var requiresNativeHost = false
+        let declaresRequiredNative = requiredSet.contains("nativeMessaging")
+        let declaresOptionalNative = optionalSet.contains("nativeMessaging")
+        let requiresNativeHost = declaresRequiredNative || declaresOptionalNative
+        let hasBuiltInNativeHost = requiresNativeHost && UserscriptsNativeHost.isUserscriptsExtensionName(extensionName)
 
-        if requiredSet.contains("nativeMessaging") {
-            requiresNativeHost = true
+        if declaresRequiredNative && !hasBuiltInNativeHost {
             blockingReasons.append(L10n.text("强依赖外部桌面伴侣程序（nativeMessaging），独立沙盒无法直接通信"))
+        } else if declaresOptionalNative && !hasBuiltInNativeHost {
+            degradedReasons.append(L10n.text("声明了可选原生宿主通信（nativeMessaging），缺少外部原生宿主时对应辅助能力可能受限"))
         }
 
         for descriptor in WebExtensionUnsupportedAPI.descriptors {
@@ -185,10 +211,11 @@ public enum BetaAMOExtensionClient {
                 verdict: .partial,
                 coreCapabilities: coreCaps,
                 degradedCapabilities: degradedReasons,
+                requiresNativeHost: requiresNativeHost,
                 layers: [
                     layer1,
                     BetaCompatibilityLayerStep(title: L10n.text("2. 核心能力与冲突检测"), status: .passed, detail: L10n.text("核心权限满足 Safari 使用要求")),
-                    BetaCompatibilityLayerStep(title: L10n.text("3. 辅助能力降级评估"), status: .warning, detail: degradedReasons.joined(separator: "；")),
+                    BetaCompatibilityLayerStep(title: L10n.text("3. 辅助能力降级评估"), status: .warning, detail: degradedReasons.joined(separator: L10n.text("；"))),
                     BetaCompatibilityLayerStep(title: L10n.text("4. Safari 引擎装载预检"), status: .pending, detail: L10n.text("知情确认后将下载并执行引擎预演")),
                 ]
             )
@@ -197,6 +224,7 @@ public enum BetaAMOExtensionClient {
         return BetaCompatibilityEvaluation(
             verdict: .compatible,
             coreCapabilities: coreCaps,
+            requiresNativeHost: requiresNativeHost,
             layers: [
                 layer1,
                 BetaCompatibilityLayerStep(title: L10n.text("2. 核心能力与冲突检测"), status: .passed, detail: L10n.text("未发现浏览器专属冲突权限或强阻塞依赖")),
@@ -206,13 +234,103 @@ public enum BetaAMOExtensionClient {
         )
     }
 
-    private static func pickLocalizedString(_ raw: Any?) -> String? {
+    /// 按语言习惯精确格式化大额用户数（中文万/亿，俄文 тыс./млн，英文及其他语言 K/M），彻底避免 10 倍量纲错位。
+    public static func formatCompactUsers(_ count: Int, languageCode: String? = nil) -> String? {
+        formatCompactCount(count, languageCode: languageCode ?? currentAppLanguageCode, suffixPlusBelowThreshold: true)
+    }
+
+    internal static func formatCompactCount(
+        _ count: Int,
+        languageCode: String,
+        suffixPlusBelowThreshold: Bool
+    ) -> String? {
+        guard count > 0 else { return nil }
+        let normalized = languageCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        if normalized.hasPrefix("zh") {
+            if count >= 100_000_000 {
+                let yi = Double(count) / 100_000_000.0
+                return "\(formatCompactDecimal(yi))亿+"
+            }
+            if count >= 10_000 {
+                let wan = Double(count) / 10_000.0
+                return "\(formatCompactDecimal(wan))万+"
+            }
+            return suffixPlusBelowThreshold ? "\(count)+" : "\(count)"
+        }
+
+        if normalized.hasPrefix("ru") {
+            if count >= 1_000_000 {
+                let millions = Double(count) / 1_000_000.0
+                return "\(formatCompactDecimal(millions)) млн+"
+            }
+            if count >= 1_000 {
+                let thousands = Double(count) / 1_000.0
+                return "\(formatCompactDecimal(thousands)) тыс.+"
+            }
+            return suffixPlusBelowThreshold ? "\(count)+" : "\(count)"
+        }
+
+        if count >= 1_000_000 {
+            let millions = Double(count) / 1_000_000.0
+            return "\(formatCompactDecimal(millions))M+"
+        }
+        if count >= 1_000 {
+            let thousands = Double(count) / 1_000.0
+            return "\(formatCompactDecimal(thousands))K+"
+        }
+        return suffixPlusBelowThreshold ? "\(count)+" : "\(count)"
+    }
+
+    private static func formatCompactDecimal(_ value: Double) -> String {
+        if value >= 100 {
+            return String(Int(value))
+        }
+        let formatted = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), value)
+        if formatted.hasSuffix(".0") {
+            return String(formatted.dropLast(2))
+        }
+        return formatted
+    }
+
+    private static func amoLanguageQueryValue(for languageCode: String) -> String {
+        let lower = languageCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.hasPrefix("zh-hant") || lower.hasPrefix("zh-tw") || lower.hasPrefix("zh-hk") {
+            return "zh-TW"
+        }
+        if lower.hasPrefix("zh") {
+            return "zh-CN"
+        }
+        if lower.hasPrefix("ru") {
+            return "ru"
+        }
+        if lower.hasPrefix("ja") {
+            return "ja"
+        }
+        if lower.hasPrefix("ko") {
+            return "ko"
+        }
+        return "en-US"
+    }
+
+    private static func pickLocalizedString(_ raw: Any?, languageCode: String) -> String? {
         if let str = raw as? String {
             let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         }
         guard let dict = raw as? [String: String] else { return nil }
-        for key in ["zh-CN", "zh-TW", "en-US", "en-GB"] {
+        let lower = languageCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let preferredKeys: [String]
+        if lower.hasPrefix("zh-hant") || lower.hasPrefix("zh-tw") || lower.hasPrefix("zh-hk") {
+            preferredKeys = ["zh-TW", "zh-HK", "zh-CN", "en-US", "en-GB"]
+        } else if lower.hasPrefix("zh") {
+            preferredKeys = ["zh-CN", "zh-Hans", "zh-TW", "en-US", "en-GB"]
+        } else if lower.hasPrefix("ru") {
+            preferredKeys = ["ru", "ru-RU", "en-US", "en-GB", "zh-CN"]
+        } else {
+            preferredKeys = ["en-US", "en-GB", "en", "zh-CN"]
+        }
+        for key in preferredKeys {
             if let value = dict[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
                 return value
             }
@@ -220,22 +338,24 @@ public enum BetaAMOExtensionClient {
         return dict.values.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
     }
 
-    private static func sanitizeHTTPSURL(_ raw: String?) -> String? {
-        guard let raw, let url = URL(string: raw), url.scheme?.lowercased() == "https", url.host?.isEmpty == false else {
+    private static func sanitizeSafeHTTPSURL(_ raw: String?) -> String? {
+        guard let raw,
+              let url = URL(string: raw),
+              BetaMarketURLResolver.isSafeHTTPSURL(url) else {
             return nil
         }
         return raw
     }
 
-    private static func formatCompactUsers(_ count: Int) -> String? {
-        guard count > 0 else { return nil }
-        if count >= 10_000 {
-            let wan = Double(count) / 10_000.0
-            return wan >= 100
-                ? L10n.text("%lld万+", Int(wan))
-                : L10n.text("%@万+", String(format: "%.1f", wan))
+    private static func sanitizeAllowedIconURL(_ raw: String?) -> String? {
+        guard let raw,
+              let url = URL(string: raw),
+              BetaMarketURLResolver.isSafeHTTPSURL(url),
+              let host = url.host,
+              BetaMarketURLResolver.isAllowedIconHost(host) else {
+            return nil
         }
-        return "\(count)+"
+        return raw
     }
 
     private static func inferCategory(name: String, description: String) -> BetaMarketCategory {
@@ -375,7 +495,7 @@ public enum BetaUserscriptURLResolver {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let url = URL(string: trimmed),
-              url.scheme?.lowercased() == "https",
+              BetaMarketURLResolver.isSafeHTTPSURL(url),
               let host = url.host?.lowercased(),
               isAllowedUserscriptHost(host),
               !url.path.contains("..") else {
@@ -463,13 +583,14 @@ public enum BetaScriptCatClient {
         return components?.url
     }
 
-    public static func parseListResponse(from data: Data) throws -> [BetaUserscriptMarketItem] {
+    public static func parseListResponse(from data: Data, languageCode: String? = nil) throws -> [BetaUserscriptMarketItem] {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let dataDict = root["data"] as? [String: Any],
               let list = dataDict["list"] as? [[String: Any]] else {
             throw WorkspaceError.invalidExtensionManifest
         }
 
+        let effectiveLanguage = languageCode ?? BetaAMOExtensionClient.currentAppLanguageCode
         let paletteHexes = ["#E11D48", "#4F46E5", "#0284C7", "#0F766E", "#D97706", "#7C3AED", "#15803D", "#334155"]
         var result: [BetaUserscriptMarketItem] = []
         result.reserveCapacity(list.count)
@@ -478,7 +599,8 @@ public enum BetaScriptCatClient {
             guard let scriptID = item["id"] as? Int, scriptID > 0,
                   let name = item["name"] as? String, !name.isEmpty else { continue }
             let desc = (item["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let author = (item["username"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Community"
+            let rawAuthor = (item["username"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let author = rawAuthor.isEmpty ? L10n.text("社区作者") : rawAuthor
             let scriptObj = item["script"] as? [String: Any]
             let version = (scriptObj?["version"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "1.0"
             let metaJSON = scriptObj?["meta_json"] as? [String: Any]
@@ -511,7 +633,7 @@ public enum BetaScriptCatClient {
                     iconTintHex: paletteHexes[idx % paletteHexes.count],
                     iconImageURL: iconURL,
                     ratingText: ratingText,
-                    installCountText: formatInstallCount(totalInstall),
+                    installCountText: formatInstallCount(totalInstall, languageCode: effectiveLanguage),
                     todayInstallText: todayInstall > 0 ? "+\(todayInstall)" : nil,
                     matches: Array(matches.prefix(4)),
                     grants: Array(grants.prefix(6)),
@@ -524,8 +646,9 @@ public enum BetaScriptCatClient {
     }
 
     /// 内置高频精选油猴脚本（离线即时可见，联网加载后与 ScriptCat 实时列表融合去重）。
-    public static func builtInFeaturedScripts() -> [BetaUserscriptMarketItem] {
-        [
+    public static func builtInFeaturedScripts(languageCode: String? = nil) -> [BetaUserscriptMarketItem] {
+        let effectiveLanguage = languageCode ?? BetaAMOExtensionClient.currentAppLanguageCode
+        return [
             BetaUserscriptMarketItem(
                 id: "scriptcat:522",
                 name: "Bilibili Evolved",
@@ -537,7 +660,7 @@ public enum BetaScriptCatClient {
                 iconSymbol: "B+",
                 iconTintHex: "#E11D48",
                 ratingText: "4.9",
-                installCountText: L10n.text("%lld万+", 180),
+                installCountText: formatInstallCount(1_800_000, languageCode: effectiveLanguage),
                 todayInstallText: "+3,200",
                 matches: ["*://*.bilibili.com/*"],
                 grants: ["GM_xmlhttpRequest", "GM_setValue", "GM_addStyle"],
@@ -555,7 +678,7 @@ public enum BetaScriptCatClient {
                 iconSymbol: "∞",
                 iconTintHex: "#4F46E5",
                 ratingText: "4.9",
-                installCountText: L10n.text("%lld万+", 240),
+                installCountText: formatInstallCount(2_400_000, languageCode: effectiveLanguage),
                 todayInstallText: "+5,100",
                 matches: ["*://*/*"],
                 grants: ["GM_xmlhttpRequest", "GM_registerMenuCommand", "GM_setValue"],
@@ -570,10 +693,10 @@ public enum BetaScriptCatClient {
                 sourceLabel: L10n.text("ScriptCat 脚本猫"),
                 scene: .dev,
                 descriptionText: L10n.text("轻量词库驱动的 GitHub 界面汉化与仓库信息翻译辅助，纯用户脚本零扩展权限冲突。"),
-                iconSymbol: "汉",
+                iconSymbol: L10n.text("汉"),
                 iconTintHex: "#334155",
                 ratingText: "4.8",
-                installCountText: L10n.text("%lld万+", 98),
+                installCountText: formatInstallCount(980_000, languageCode: effectiveLanguage),
                 todayInstallText: "+2,100",
                 matches: ["https://github.com/*"],
                 grants: ["GM_getValue", "GM_setValue", "GM_registerMenuCommand"],
@@ -588,10 +711,10 @@ public enum BetaScriptCatClient {
                 sourceLabel: L10n.text("ScriptCat 脚本猫"),
                 scene: .reading,
                 descriptionText: L10n.text("移除登录弹窗、隐藏推荐广告与盐选卡片、直达外链并支持宽屏阅读与长回答快捷折叠。"),
-                iconSymbol: "知",
+                iconSymbol: L10n.text("知"),
                 iconTintHex: "#0284C7",
                 ratingText: "4.8",
-                installCountText: L10n.text("%lld万+", 160),
+                installCountText: formatInstallCount(1_600_000, languageCode: effectiveLanguage),
                 todayInstallText: "+2,800",
                 matches: ["*://*.zhihu.com/*"],
                 grants: ["GM_addStyle", "GM_getValue", "GM_setValue"],
@@ -609,7 +732,7 @@ public enum BetaScriptCatClient {
                 iconSymbol: "C",
                 iconTintHex: "#15803D",
                 ratingText: "4.9",
-                installCountText: L10n.text("%lld万+", 310),
+                installCountText: formatInstallCount(3_100_000, languageCode: effectiveLanguage),
                 todayInstallText: "+6,000",
                 matches: ["*://*/*"],
                 grants: ["GM_registerMenuCommand"],
@@ -627,7 +750,7 @@ public enum BetaScriptCatClient {
                 iconSymbol: "↗",
                 iconTintHex: "#7C3AED",
                 ratingText: "4.8",
-                installCountText: L10n.text("%lld万+", 134),
+                installCountText: formatInstallCount(1_340_000, languageCode: effectiveLanguage),
                 todayInstallText: "+2,300",
                 matches: ["*://link.zhihu.com/*", "*://link.juejin.cn/*"],
                 grants: ["none"],
@@ -637,26 +760,33 @@ public enum BetaScriptCatClient {
         ]
     }
 
+    /// 仅放行官方可信图标 CDN（或 ScriptCat 站内安全相对路径），拒绝任意第三方/内网图标地址以防无交互真实 IP 泄露与 SSRF。
     private static func normalizeScriptCatIconURL(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if trimmed.hasPrefix("/") && !trimmed.hasPrefix("//") {
-            return "https://scriptcat.org\(trimmed)"
+        if trimmed.hasPrefix("/") && !trimmed.hasPrefix("//") && !trimmed.contains("..") {
+            let candidate = "https://scriptcat.org\(trimmed)"
+            guard let url = URL(string: candidate), BetaMarketURLResolver.isSafeHTTPSURL(url) else {
+                return nil
+            }
+            return candidate
         }
-        guard let url = URL(string: trimmed), url.scheme?.lowercased() == "https" else {
+        guard let url = URL(string: trimmed),
+              BetaMarketURLResolver.isSafeHTTPSURL(url),
+              let host = url.host,
+              BetaMarketURLResolver.isAllowedIconHost(host) else {
             return nil
         }
         return trimmed
     }
 
-    private static func formatInstallCount(_ count: Int) -> String? {
-        guard count > 0 else { return nil }
-        if count >= 10_000 {
-            let wan = Double(count) / 10_000.0
-            return wan >= 100 ? L10n.text("%lld万+", Int(wan)) : L10n.text("%@万+", String(format: "%.1f", wan))
-        }
-        return "\(count)"
+    public static func formatInstallCount(_ count: Int, languageCode: String? = nil) -> String? {
+        BetaAMOExtensionClient.formatCompactCount(
+            count,
+            languageCode: languageCode ?? BetaAMOExtensionClient.currentAppLanguageCode,
+            suffixPlusBelowThreshold: false
+        )
     }
 
     private static func inferScene(name: String, description: String, tags: [String], matches: [String]) -> BetaUserscriptScene {

@@ -36,6 +36,61 @@ internal actor UserscriptsAsyncGate {
     }
 }
 
+/// 待安装油猴脚本的静态元数据、高危权限声明与覆盖状态预览，供上层安装确认弹窗展示。
+public struct UserscriptInstallPreview: Equatable, Sendable {
+    public let name: String
+    public let namespace: String?
+    public let version: String
+    public let description: String
+    public let matches: [String]
+    public let includes: [String]
+    public let grants: [String]
+    public let connects: [String]
+    public let requires: [String]
+    /// 需要用户重点知情确认的高危能力清单（如跨域网络请求、Cookie/剪贴板访问、页面上下文访问等）。
+    public let highRiskGrants: [String]
+    /// 是否将按同身份覆盖当前工作区已有脚本。
+    public let willOverwriteExisting: Bool
+    /// 若将覆盖已有脚本，记录被覆盖脚本的文件名。
+    public let existingFilename: String?
+    /// 若将覆盖已有脚本，记录被覆盖脚本的当前版本号。
+    public let existingVersion: String?
+    /// 当覆盖已有脚本且新版本号低于已有版本号时为 `true`。
+    public let isDowngrade: Bool
+
+    public init(
+        name: String,
+        namespace: String?,
+        version: String,
+        description: String,
+        matches: [String],
+        includes: [String],
+        grants: [String],
+        connects: [String],
+        requires: [String],
+        highRiskGrants: [String],
+        willOverwriteExisting: Bool,
+        existingFilename: String?,
+        existingVersion: String?,
+        isDowngrade: Bool
+    ) {
+        self.name = name
+        self.namespace = namespace
+        self.version = version
+        self.description = description
+        self.matches = matches
+        self.includes = includes
+        self.grants = grants
+        self.connects = connects
+        self.requires = requires
+        self.highRiskGrants = highRiskGrants
+        self.willOverwriteExisting = willOverwriteExisting
+        self.existingFilename = existingFilename
+        self.existingVersion = existingVersion
+        self.isDowngrade = isDowngrade
+    }
+}
+
 /// Userscripts 原生消息宿主引擎：通过苹果公开 `WKWebExtensionControllerDelegate` 原生消息通道，
 /// 为 Userscripts 扩展提供完整的脚本目录管理、匹配注入、编辑保存、安装与更新能力。
 public final class UserscriptsNativeHost: @unchecked Sendable {
@@ -109,7 +164,60 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         self.chooseDirectoryHandler = chooseDirectoryHandler
     }
 
-    public static func isUserscriptsExtensionName(_ name: String) -> Bool { name.lowercased().contains("userscript") }
+    /// 官方内置支持的 Userscripts 精确 Bundle ID 白名单（供静态体检、管理器与原生消息路由共用）。
+    public static let trustedBuiltInLogicalIDs: Set<String> = [
+        "com.userscripts.macos",
+        "com.quoid.userscripts",
+    ]
+
+    /// 官方内置支持的 Userscripts Bundle ID 锚定前缀白名单。
+    public static let trustedBuiltInLogicalIDPrefixes: [String] = [
+        "com.userscripts.",
+        "j74q8v8v8n.com.userscripts.",
+        "com.quoid.userscripts.",
+    ]
+
+    /// 缺少 `logicalID` 时的官方 Userscripts 精确扩展名白名单（杜绝宽松子串匹配放行第三方扩展）。
+    public static let trustedBuiltInExactNames: Set<String> = [
+        "userscripts",
+        "userscripts safari",
+    ]
+
+    /// 高危油猴权限短名集合（用于安装前风险提示）。
+    private static let highRiskGrantNames: Set<String> = [
+        "gm_xmlhttprequest",
+        "gm.xmlhttprequest",
+        "gm_cookie",
+        "gm.cookie",
+        "gm_download",
+        "gm.download",
+        "gm_setclipboard",
+        "gm.setclipboard",
+        "unsafewindow",
+        "window.close",
+        "window.focus",
+    ]
+
+    /// 统一严格判定某扩展是否为 Safarier 内置原生宿主支持的官方 Userscripts 扩展：
+    /// 1. 当 `logicalID` 非空时，仅允许精确命中或锚定前缀命中官方 Bundle ID（阻断第三方或 `chromium:` / `amo:` 扩展同名冒充）；
+    /// 2. 仅当 `logicalID` 缺失时（如纯清单静态检查或手动解包导入），要求扩展名称精确命中官方白名单，不再使用宽松子串匹配。
+    public static func isBuiltInUserscriptsHostExtension(logicalID: String?, name: String?) -> Bool {
+        if let normalizedID = logicalID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !normalizedID.isEmpty {
+            return trustedBuiltInLogicalIDs.contains(normalizedID)
+                || trustedBuiltInLogicalIDPrefixes.contains(where: { normalizedID.hasPrefix($0) })
+        }
+        guard let normalizedName = name?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalizedName.isEmpty else {
+            return false
+        }
+        return trustedBuiltInExactNames.contains(normalizedName)
+    }
+
+    /// 兼容既有名称判定接口：内部统一收口至严格官方精确名称白名单。
+    public static func isUserscriptsExtensionName(_ name: String) -> Bool {
+        isBuiltInUserscriptsHostExtension(logicalID: nil, name: name)
+    }
 
     public static func isUserscriptsMessage(_ message: Any?) -> Bool {
         guard let dict = message as? [String: Any], let name = dict["name"] as? String else { return false }
@@ -132,30 +240,70 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
     }
     public func loadAllScripts() throws -> [ParsedUserscriptFile] { try store.loadAllScripts() }
 
-    /// 校验并原子安装（或按同一身份原地升级）一条 `.user.js` 油猴脚本至当前工作区脚本目录，
-    /// 写入成功后自动清理其全局禁用旧记录并广播跨进程配置刷新。
-    @discardableResult
-    public func installUserscript(content: String, maxBytes: Int = 5 * 1024 * 1024) throws -> ParsedUserscriptFile {
-        let utf8Data = Data(content.utf8)
-        guard !utf8Data.isEmpty, utf8Data.count <= maxBytes else {
-            throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: L10n.text("脚本内容为空或超出 5 MB 安全上限")])
-        }
-        let summary = UserscriptParser.parseMetadataSummary(from: content, isCSS: false)
-        guard content.contains("==UserScript=="),
-              content.contains("==/UserScript=="),
-              !summary.metadata.isEmpty,
-              let preview = UserscriptParser.parse(
-                content: content,
-                filename: "candidate.user.js",
-                fileURL: URL(fileURLWithPath: "/candidate.user.js"),
-                lastModified: Date()
-              ), preview.type == "js" else {
-            throw CocoaError(.fileReadCorruptFile, userInfo: [NSLocalizedDescriptionKey: L10n.text("不是有效的油猴脚本（缺少 // ==UserScript== 元数据头）")])
+    /// 解析候选 `.user.js` 油猴脚本的元数据、高危权限声明及与当前脚本库的覆盖关系（纯只读，绝不创建目录或改写配置）。
+    public func previewUserscript(content: String, maxBytes: Int = 5 * 1024 * 1024) throws -> UserscriptInstallPreview {
+        let preview = try validateInstallableUserscript(content: content, maxBytes: maxBytes)
+        let connects = preview.rawMetadata["connect"] ?? []
+        let highRiskGrants = preview.grants.filter {
+            Self.highRiskGrantNames.contains($0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
         }
 
+        let existing: ParsedUserscriptFile? = try? store.withReadOnlyLock {
+            let settings = (try? store.loadSettingsStrictUnlocked()) ?? UserscriptsHostSettings()
+            let targetDir = resolveInstallTargetDirectoryReadOnly(settings: settings)
+            return findScriptInDirectory(identity: preview.identityKey, directory: targetDir)
+        }
+
+        let isDowngrade: Bool
+        if let existing, !existing.version.isEmpty, !preview.version.isEmpty {
+            isDowngrade = ExtensionVersion.compare(preview.version, existing.version) == .orderedAscending
+        } else {
+            isDowngrade = false
+        }
+
+        return UserscriptInstallPreview(
+            name: preview.name,
+            namespace: preview.namespace,
+            version: preview.version,
+            description: preview.description,
+            matches: preview.matches,
+            includes: preview.includes,
+            grants: preview.grants,
+            connects: connects,
+            requires: preview.requires,
+            highRiskGrants: highRiskGrants,
+            willOverwriteExisting: existing != nil,
+            existingFilename: existing?.filename,
+            existingVersion: existing?.version,
+            isDowngrade: isDowngrade
+        )
+    }
+
+    /// 校验并原子安装（或按同一身份原地升级）一条 `.user.js` 油猴脚本至当前工作区脚本目录：
+    /// - 强制校验必填 `@name` 元数据，杜绝缺名脚本按占位名互相覆写；
+    /// - 当用户尚未显式配置外部 `saveLocationPath` 时，直接落盘至 Safarier 私有隔离默认目录 `userscripts/`，
+    ///   绝不未经用户确认就将 `saveLocationPath` 隐式劫持改写为原版 Safari 或 iCloud 目录；
+    /// - 写入成功后自动清理其全局禁用旧记录并广播跨进程配置刷新。
+    @discardableResult
+    public func installUserscript(content: String, maxBytes: Int = 5 * 1024 * 1024) throws -> ParsedUserscriptFile {
+        let preview = try validateInstallableUserscript(content: content, maxBytes: maxBytes)
+
         let installed: ParsedUserscriptFile = try store.withLock {
-            let dir = try store.currentScriptsDirectoryUnlocked()
-            let existing = try store.findScriptUnlocked(identity: preview.identityKey)
+            let settings = try store.loadSettingsStrictUnlocked()
+            let explicitCustomPath = settings.saveLocationPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let dir: URL
+            let existing: ParsedUserscriptFile?
+            if let explicitCustomPath, !explicitCustomPath.isEmpty {
+                // 用户已显式关联自定义目录时严格尊重用户配置
+                dir = try store.currentScriptsDirectoryUnlocked()
+                existing = try store.findScriptUnlocked(identity: preview.identityKey)
+            } else {
+                // 未配置外部目录时严格落盘至 Safarier 默认私有隔离目录，绝不隐式劫持原版 Safari / iCloud 目录
+                dir = store.defaultScriptsDirectory
+                try FileSystemSecurity.ensurePrivateDirectory(dir, fileManager: store.fileManager)
+                existing = findScriptInDirectory(identity: preview.identityKey, directory: dir)
+            }
+
             let targetFilename: String
             if let existing {
                 targetFilename = existing.filename
@@ -182,6 +330,78 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         }
         Self.postConfigChanged(for: store.workspaceRoot)
         return installed
+    }
+
+    private func validateInstallableUserscript(content: String, maxBytes: Int) throws -> ParsedUserscriptFile {
+        let utf8Data = Data(content.utf8)
+        guard !utf8Data.isEmpty, utf8Data.count <= maxBytes else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: L10n.text("脚本内容为空或超出 5 MB 安全上限")])
+        }
+        let summary = UserscriptParser.parseMetadataSummary(from: content, isCSS: false)
+        guard content.contains("==UserScript=="),
+              content.contains("==/UserScript=="),
+              !summary.metadata.isEmpty else {
+            throw CocoaError(.fileReadCorruptFile, userInfo: [NSLocalizedDescriptionKey: L10n.text("不是有效的油猴脚本（缺少 // ==UserScript== 元数据头）")])
+        }
+        guard let declaredName = summary.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !declaredName.isEmpty else {
+            throw CocoaError(.fileReadCorruptFile, userInfo: [NSLocalizedDescriptionKey: L10n.text("无效的油猴脚本：缺少必填的 @name 元数据声明")])
+        }
+        guard let preview = UserscriptParser.parse(
+            content: content,
+            filename: "candidate.user.js",
+            fileURL: URL(fileURLWithPath: "/candidate.user.js"),
+            lastModified: Date()
+        ), preview.type == "js" else {
+            throw CocoaError(.fileReadCorruptFile, userInfo: [NSLocalizedDescriptionKey: L10n.text("不是有效的油猴脚本（缺少 // ==UserScript== 元数据头）")])
+        }
+        return preview
+    }
+
+    private func resolveInstallTargetDirectoryReadOnly(settings: UserscriptsHostSettings) -> URL {
+        if let customPath = settings.saveLocationPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !customPath.isEmpty {
+            return URL(fileURLWithPath: customPath, isDirectory: true)
+        }
+        return store.defaultScriptsDirectory
+    }
+
+    /// 仅扫描指定目录内合法的 `.user.js` / `.user.css` 脚本并按身份键查找已有记录，不触发原生目录自动探测副作用。
+    private func findScriptInDirectory(identity: UserscriptIdentity, directory: URL) -> ParsedUserscriptFile? {
+        var isDir: ObjCBool = false
+        guard store.fileManager.fileExists(atPath: directory.path, isDirectory: &isDir), isDir.boolValue else {
+            return nil
+        }
+        let canonicalRoot = directory.resolvingSymlinksInPath().standardizedFileURL
+        guard let entries = try? store.fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+        let sortedEntries = entries.sorted {
+            $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+        }
+        for url in sortedEntries {
+            let filename = url.lastPathComponent
+            guard UserscriptParser.isUserscriptFilename(filename),
+                  FileSystemSecurity.isWithinCanonicalRoot(url, root: canonicalRoot),
+                  let data = try? Data(contentsOf: url),
+                  let text = UserscriptsStore.decodeUTF8StrippingBOM(data),
+                  let parsed = UserscriptParser.parse(
+                    content: text,
+                    filename: filename,
+                    fileURL: url,
+                    lastModified: (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
+                  ) else {
+                continue
+            }
+            if parsed.identityKey == identity {
+                return parsed
+            }
+        }
+        return nil
     }
 
     // MARK: - 按环境精准启停脚本公开 API

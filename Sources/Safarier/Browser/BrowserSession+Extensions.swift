@@ -49,7 +49,8 @@ extension BrowserSession {
         syncTabGroupMembers(for: host.window)
     }
 
-    /// 启动初始化阶段加载当前已启用扩展的版本/修订快照并挂载原生扩展桥接与跨进程同步监听。
+    /// 启动初始化阶段加载当前已启用扩展的版本/修订快照并挂载原生扩展桥接与跨进程同步监听，
+    /// 并在初始化完成后异步回收离线/停用期间已卸载扩展遗留的孤儿持久化数据。
     func bootstrapExtensionSupport() {
         if let enabledRecords = try? workspace.enabledExtensions(for: profile.id) {
             for record in enabledRecords {
@@ -60,6 +61,19 @@ extension BrowserSession {
             extensionBridgeStorage = BrowserExtensionBridge(session: self, runtime: runtime)
         }
         installExtensionsSyncObserver()
+        if extensionRuntime != nil {
+            Task { @MainActor [weak self] in
+                await self?.pruneOrphanedExtensionDataOnStartup()
+            }
+        }
+    }
+
+    /// 对比当前扩展控制器持久化数据记录与工作区已安装扩展清单，回收离线或停用期间彻底卸载的扩展孤儿数据。
+    func pruneOrphanedExtensionDataOnStartup() async {
+        guard let runtime = extensionRuntime else { return }
+        guard let allRecords = try? workspace.extensionRecords() else { return }
+        let validIDs = Set(allRecords.map(\.id))
+        await runtime.pruneOrphanedExtensionData(keeping: validIDs)
     }
 
     // MARK: - 跨进程扩展通知监听
@@ -242,6 +256,14 @@ extension BrowserSession {
         refreshAllExtensionToolbars(includeSheets: false)
     }
 
+    /// 彻底卸载扩展时回收 `unpinnedExtensionIDs` 中残留的孤儿 UUID。
+    func removeUnpinnedExtensionID(_ recordID: UUID) {
+        var current = unpinnedExtensionIDs
+        guard current.remove(recordID) != nil else { return }
+        let sorted = current.map(\.uuidString).sorted()
+        preferences.set(sorted, forKey: unpinnedExtensionsKey)
+    }
+
     func refreshAllExtensionToolbars(includeSheets: Bool = true) {
         for controller in openControllers {
             controller.refreshExtensionToolbar()
@@ -372,6 +394,9 @@ extension BrowserSession {
     func disableAndUnloadExtension(id: UUID) throws {
         try workspace.disableExtension(id, for: profile.id)
         syncedExtensionSnapshots.removeValue(forKey: id)
+        if #available(macOS 15.4, *) {
+            extensionBridge?.closeActivePopupIfOwned(by: id)
+        }
         let hadTrackedRuntime = extensionRuntime?.states[id] != nil
         extensionRuntime?.unload(id)
         if extensionRuntime == nil || !hadTrackedRuntime {
@@ -387,6 +412,9 @@ extension BrowserSession {
         }
         guard record.isEnabled(for: profile.id) else { return record }
         markExtensionSynced(record)
+        if #available(macOS 15.4, *) {
+            extensionBridge?.closeActivePopupIfOwned(by: id)
+        }
         if let runtime = extensionRuntime {
             await runtime.reload(record)
         }
@@ -394,12 +422,14 @@ extension BrowserSession {
         return record
     }
 
-    /// 从本地工作区彻底卸载扩展，并同步清理会话快照、卸载运行时上下文及清除扩展本地数据。
+    /// 从本地工作区彻底卸载扩展，并同步清理会话快照、关闭激活弹窗、清理工具栏固定偏好、卸载运行时上下文及清除扩展本地数据。
     /// 写盘失败时抛错且保持内存运行时与快照完整，避免状态脱节。
     func uninstallExtension(id: UUID) async throws {
         _ = try workspace.removeExtension(id: id)
         syncedExtensionSnapshots.removeValue(forKey: id)
+        removeUnpinnedExtensionID(id)
         if #available(macOS 15.4, *) {
+            extensionBridge?.closeActivePopupIfOwned(by: id)
             extensionBridge?.invalidateNativeMessagingCaches()
         }
         extensionRuntime?.unload(id)
@@ -441,14 +471,23 @@ extension BrowserSession {
         let enabledIDs = Set(enabledRecords.map(\.id))
 
         if let runtime = extensionRuntime {
-            // 1. 卸载被禁用或已彻底卸载的扩展；若已从扩展库彻底移除则联动清理扩展本地数据。
+            // 1. 卸载被禁用或已彻底卸载的扩展；若已从扩展库彻底移除则联动关闭弹窗、清理工具栏偏好与扩展本地数据。
             let trackedIDs = Set(runtime.loadedRecordIDs()).union(runtime.states.keys)
             for id in trackedIDs where !enabledIDs.contains(id) {
+                if #available(macOS 15.4, *) {
+                    extensionBridge?.closeActivePopupIfOwned(by: id)
+                }
                 runtime.unload(id)
                 syncedExtensionSnapshots.removeValue(forKey: id)
                 if !allIDs.contains(id) {
+                    removeUnpinnedExtensionID(id)
                     await runtime.removeExtensionData(for: id)
                 }
+            }
+
+            // 回收此前已停用（不在 trackedIDs 中）但本次被彻底卸载的扩展固定偏好项
+            for unpinnedID in unpinnedExtensionIDs where !allIDs.contains(unpinnedID) {
+                removeUnpinnedExtensionID(unpinnedID)
             }
 
             // 2. 单次构建已加载集合；加载新增启用或版本/修订变化的扩展，不打断未变化的 `.pending` 启动加载。
@@ -463,11 +502,17 @@ extension BrowserSession {
                     continue
                 }
                 if !isLoaded || changedVersionOrRevision {
+                    if isLoaded, #available(macOS 15.4, *) {
+                        extensionBridge?.closeActivePopupIfOwned(by: record.id)
+                    }
                     syncedExtensionSnapshots[record.id] = (record.version, record.revision)
                     await runtime.load(record)
                 }
             }
         } else {
+            for unpinnedID in unpinnedExtensionIDs where !allIDs.contains(unpinnedID) {
+                removeUnpinnedExtensionID(unpinnedID)
+            }
             syncedExtensionSnapshots = Dictionary(
                 uniqueKeysWithValues: enabledRecords.map { ($0.id, ($0.version, $0.revision)) }
             )

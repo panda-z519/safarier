@@ -383,7 +383,7 @@ final class ManagerExtensionWorkspaceTests: XCTestCase {
     // MARK: - 开发态更新横幅抑制、跨进程扩展同步与发现页四态升级
 
     func testLaunchUpdateCheckSkipsWhenNotBundledAppAndFallbackVersionSynced() {
-        XCTAssertEqual(AboutAndUpdateController.fallbackVersion, "1.5.22-beta.2")
+        XCTAssertEqual(AboutAndUpdateController.fallbackVersion, "1.5.22-beta.3")
         XCTAssertFalse(AboutAndUpdateController.isBundledApp, "单元测试运行态不是 .app bundle")
 
         let workspace = SafarierWorkspace(root: FileManager.default.temporaryDirectory.appendingPathComponent("safarier-update-\(UUID().uuidString)", isDirectory: true))
@@ -1269,5 +1269,44 @@ final class ManagerExtensionWorkspaceTests: XCTestCase {
         XCTAssertEqual(model.userscriptsNativeState.status, .synced)
         XCTAssertEqual(model.userscriptsNativeState.disabledFilenames, ["blocked.user.js"])
         XCTAssertFalse(model.isUserscriptEnabled("blocked.user.js", for: nil))
+    }
+
+    /// 验证统一渠道门控在正式版（非 prerelease）下彻底阻断 Beta 入口，在测试版（prerelease）下正常开放。
+    func testBetaChannelGateBlocksNonPrereleaseAndEnablesPrerelease() throws {
+        defer { AboutAndUpdateController.prereleaseOverrideForTesting = nil }
+        let workspace = try makeWorkspace()
+        let model = ManagerModel(workspace: workspace, extensionDiscovery: { [] })
+
+        // 1. 正式版构建：所有 Beta 入口与开启路径均被拦截或安全回退至「已安装」分页
+        AboutAndUpdateController.prereleaseOverrideForTesting = false
+        XCTAssertFalse(AboutAndUpdateController.isPrereleaseBuild)
+
+        model.openBetaMarketplaceTab()
+        XCTAssertEqual(model.selection, .extensions)
+        XCTAssertEqual(model.extensionsWorkspaceTab, .installed, "正式版调用 openBetaMarketplaceTab 必须安全回退至已安装分页")
+
+        model.openExtensionsWorkspace(tab: .betaMarketplace)
+        XCTAssertEqual(model.extensionsWorkspaceTab, .installed, "正式版禁止通过 openExtensionsWorkspace 切入 Beta 分页")
+
+        model.requestEnableBetaMarketplace()
+        XCTAssertFalse(model.showingBetaOptInAlert, "正式版不得弹出 Beta 启用告知窗")
+        XCTAssertFalse(model.betaMarketplaceSettings.isEnabled)
+
+        model.setBetaMarketplaceEnabled(true)
+        XCTAssertFalse(model.betaMarketplaceSettings.isEnabled, "正式版禁止开启测试版外接市场")
+
+        // 2. 测试版构建：正常直达外接市场分页并允许开启
+        AboutAndUpdateController.prereleaseOverrideForTesting = true
+        XCTAssertTrue(AboutAndUpdateController.isPrereleaseBuild)
+
+        model.openBetaMarketplaceTab()
+        XCTAssertEqual(model.selection, .extensions)
+        XCTAssertEqual(model.extensionsWorkspaceTab, .betaMarketplace)
+
+        model.requestEnableBetaMarketplace()
+        XCTAssertTrue(model.showingBetaOptInAlert)
+        model.confirmEnableBetaMarketplaceFromNotice()
+        XCTAssertTrue(model.betaMarketplaceSettings.isEnabled)
+        XCTAssertEqual(model.extensionsWorkspaceTab, .betaMarketplace)
     }
 }

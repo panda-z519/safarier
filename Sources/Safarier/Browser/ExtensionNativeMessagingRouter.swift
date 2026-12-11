@@ -378,34 +378,21 @@ final class UserscriptsNativeMessagingAdapter: ExtensionNativeMessagingHandler {
                 || matches.contains(where: { $0.contains(".user.js") || $0.contains(".user.css") })
         }
 
-        // 若工作区记录存在 logicalID，则仅放行精确白名单或严格锚定前缀，阻断 `com.evil.com.userscripts.x` 等绕过。
+        // 若工作区记录存在 logicalID，统一复用 Core 权威白名单，阻断第三方或跨浏览器扩展同名冒充。
         let normalizedLogicalID = recordLogicalID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let logicalID = normalizedLogicalID, !logicalID.isEmpty {
-            let trustedExactLogicalIDs: Set<String> = [
-                "com.userscripts.macos",
-                "com.quoid.userscripts",
-            ]
-            let trustedLogicalIDPrefixes = [
-                "com.userscripts.",
-                "j74q8v8v8n.com.userscripts.",
-                "com.quoid.userscripts.",
-            ]
-            let isTrustedLogicalID = trustedExactLogicalIDs.contains(logicalID)
-                || trustedLogicalIDPrefixes.contains(where: { logicalID.hasPrefix($0) })
-            return isTrustedLogicalID
+            return UserscriptsNativeHost.isBuiltInUserscriptsHostExtension(logicalID: logicalID, name: nil)
         }
 
         let normalizedNames = [displayName, inspectionName ?? ""]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .filter { !$0.isEmpty }
-        let trustedExactNames: Set<String> = [
-            "userscripts",
-            "userscripts safari",
-        ]
         if hasOfficialContentScriptSignature && normalizedNames.contains(where: { $0.hasPrefix("userscripts") }) {
             return true
         }
-        let hasTrustedExactName = normalizedNames.contains { trustedExactNames.contains($0) }
+        let hasTrustedExactName = normalizedNames.contains {
+            UserscriptsNativeHost.isBuiltInUserscriptsHostExtension(logicalID: nil, name: $0)
+        }
         let hasContentScriptStructure = !contentScripts.isEmpty
             && (hasAllURLsPermission || hasOfficialContentScriptSignature)
         return hasTrustedExactName && hasContentScriptStructure
