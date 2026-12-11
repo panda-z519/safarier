@@ -346,17 +346,20 @@ struct UserscriptsExtensionAccessoryView: View {
                     .foregroundStyle(palette.secondaryText)
                     .padding(.vertical, 6)
             } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(filteredScripts.enumerated()), id: \.element.filename) { idx, script in
-                        if idx > 0 {
-                            Rectangle()
-                                .fill(palette.borderColor)
-                                .frame(height: 0.75)
+                UserscriptsBoundedScrollArea(maxHeight: 280, fadeBackground: palette.cardBackground) {
+                    VStack(spacing: 0) {
+                        ForEach(Array(filteredScripts.enumerated()), id: \.element.filename) { idx, script in
+                            if idx > 0 {
+                                Rectangle()
+                                    .fill(palette.borderColor)
+                                    .frame(height: 0.75)
+                            }
+                            globalScriptPolicyRow(script)
                         }
-                        globalScriptPolicyRow(script)
                     }
                 }
                 .background(RoundedRectangle(cornerRadius: 8).fill(palette.cardBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.borderColor, lineWidth: 0.75))
             }
 
@@ -631,5 +634,167 @@ struct UserscriptToggleRow: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
+    }
+}
+
+// MARK: - 固定高度滚动区与上下居中箭头指示容器（macOS 14+ 通用）
+
+private struct UserscriptsScrollContentMetrics: Equatable {
+    let minY: CGFloat
+    let maxY: CGFloat
+    let totalHeight: CGFloat
+}
+
+private struct UserscriptsRawContentHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
+private struct UserscriptsScrollContentMetricsKey: PreferenceKey {
+    static var defaultValue: UserscriptsScrollContentMetrics = UserscriptsScrollContentMetrics(minY: 0, maxY: 0, totalHeight: 0)
+    static func reduce(value: inout UserscriptsScrollContentMetrics, nextValue: () -> UserscriptsScrollContentMetrics) {
+        value = nextValue()
+    }
+}
+
+private struct UserscriptsViewportHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
+/// 可复用的油猴脚本固定高度滚动容器：
+/// - 内容未超 `maxHeight` 时贴合内容高度且零额外空白；
+/// - 超出 `maxHeight` 时锁定高度并在内部滚动，顶部/底部存在可滚动内容时在边缘柔和渐隐并居中展示向上/向下箭头微胶囊。
+struct UserscriptsBoundedScrollArea<Content: View>: View {
+    let maxHeight: CGFloat
+    let fadeBackground: Color
+    @ViewBuilder let content: () -> Content
+
+    @Environment(\.managerAppearancePalette) private var palette
+    @State private var coordinateSpaceName = "userscripts-bounded-scroll-\(UUID().uuidString)"
+    @State private var rawContentHeight: CGFloat = 0
+    @State private var viewportHeight: CGFloat = 0
+    @State private var contentMinY: CGFloat = 0
+    @State private var contentMaxY: CGFloat = 0
+    @State private var totalScrollableHeight: CGFloat = 0
+
+    private var isOverflowing: Bool {
+        rawContentHeight > maxHeight + 1
+    }
+
+    private var effectiveViewportHeight: CGFloat {
+        viewportHeight > 0 ? viewportHeight : maxHeight
+    }
+
+    private var canScrollUp: Bool {
+        isOverflowing && totalScrollableHeight > effectiveViewportHeight + 2 && contentMinY < -4
+    }
+
+    private var canScrollDown: Bool {
+        isOverflowing && totalScrollableHeight > effectiveViewportHeight + 2 && contentMaxY > effectiveViewportHeight + 4
+    }
+
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: true) {
+            VStack(spacing: 0) {
+                content()
+                    .background(
+                        GeometryReader { proxy in
+                            Color.clear.preference(key: UserscriptsRawContentHeightKey.self, value: proxy.size.height)
+                        }
+                    )
+                if isOverflowing {
+                    Color.clear
+                        .frame(height: 16)
+                        .allowsHitTesting(false)
+                }
+            }
+            .background(
+                GeometryReader { proxy in
+                    let frame = proxy.frame(in: .named(coordinateSpaceName))
+                    Color.clear.preference(
+                        key: UserscriptsScrollContentMetricsKey.self,
+                        value: UserscriptsScrollContentMetrics(
+                            minY: frame.minY,
+                            maxY: frame.maxY,
+                            totalHeight: frame.height
+                        )
+                    )
+                }
+            )
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .coordinateSpace(name: coordinateSpaceName)
+        .frame(height: rawContentHeight > 0 ? min(rawContentHeight, maxHeight) : nil)
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(key: UserscriptsViewportHeightKey.self, value: proxy.size.height)
+            }
+        )
+        .onPreferenceChange(UserscriptsRawContentHeightKey.self) { newHeight in
+            guard abs(newHeight - rawContentHeight) > 0.5 else { return }
+            rawContentHeight = newHeight
+        }
+        .onPreferenceChange(UserscriptsViewportHeightKey.self) { newHeight in
+            guard abs(newHeight - viewportHeight) > 0.5 else { return }
+            viewportHeight = newHeight
+        }
+        .onPreferenceChange(UserscriptsScrollContentMetricsKey.self) { metrics in
+            if abs(metrics.minY - contentMinY) > 0.5 {
+                contentMinY = metrics.minY
+            }
+            if abs(metrics.maxY - contentMaxY) > 0.5 {
+                contentMaxY = metrics.maxY
+            }
+            if abs(metrics.totalHeight - totalScrollableHeight) > 0.5 {
+                totalScrollableHeight = metrics.totalHeight
+            }
+        }
+        .overlay(alignment: .top) {
+            scrollEdgeIndicator(direction: .up)
+                .opacity(canScrollUp ? 1 : 0)
+                .animation(.easeInOut(duration: 0.16), value: canScrollUp)
+                .allowsHitTesting(false)
+        }
+        .overlay(alignment: .bottom) {
+            scrollEdgeIndicator(direction: .down)
+                .opacity(canScrollDown ? 1 : 0)
+                .animation(.easeInOut(duration: 0.16), value: canScrollDown)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private enum IndicatorDirection {
+        case up
+        case down
+    }
+
+    private func scrollEdgeIndicator(direction: IndicatorDirection) -> some View {
+        let isUp = direction == .up
+        return ZStack(alignment: isUp ? .top : .bottom) {
+            LinearGradient(
+                colors: isUp
+                    ? [fadeBackground.opacity(0.92), fadeBackground.opacity(0)]
+                    : [fadeBackground.opacity(0), fadeBackground.opacity(0.92)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 26)
+
+            Image(systemName: isUp ? "chevron.up" : "chevron.down")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(palette.secondaryText)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(palette.cardBackground.opacity(0.92)))
+                .overlay(Capsule().strokeBorder(palette.borderColor, lineWidth: 0.75))
+                .shadow(color: palette.floatingShadowColor.opacity(0.35), radius: 3, y: 1)
+                .padding(isUp ? .top : .bottom, 3)
+        }
+        .frame(maxWidth: .infinity)
     }
 }

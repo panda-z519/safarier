@@ -292,6 +292,8 @@ extension ManagerModel {
             isLoadingBetaUserscripts = false
             hasLoadedLiveBetaUserscripts = false
             betaUserscriptLoadedQuery = ""
+            selectedBetaUserscriptSource = .all
+            betaUserscriptLoadedSource = .all
             betaUserscriptError = nil
             betaPackageLoadTask?.task.cancel()
             betaPackageLoadTask = nil
@@ -1149,14 +1151,75 @@ extension ManagerModel {
         betaOnlineSearchError = nil
     }
 
-    // MARK: - 油猴脚本平台（ScriptCat 实时检索 + 安装前预览确认 + 串行写入现有 Userscripts 引擎）
+    // MARK: - 油猴脚本与网页样式平台（四源并发聚合 + 单源检索 + 安装前预览确认 + 串行写入现有 Userscripts 引擎）
 
-    /// 当前是否已安装 Userscripts 原生运行宿主（统一按严格官方身份判定或原生应用探测）。
+    /// 官方免费开源 Userscripts Mac App Store 链接。
+    static let userscriptsAppStoreURLString = "https://apps.apple.com/app/id1463298887"
+
+    /// 当前是否已把官方 Userscripts 扩展真正导入 Safarier 扩展库（态 A：已就绪）。
+    /// 严禁把“仅本机存在 Userscripts.app 但尚未导入 Safarier”误判为已就绪，避免隐藏引导条导致脚本实际未运行。
     var isBetaUserscriptsHostInstalled: Bool {
-        hasInstalledUserscriptsExtension || userscriptsDirectoryStatus?.nativeAppURL != nil
+        hasInstalledUserscriptsExtension
     }
 
-    /// 供视图层单次构建已安装油猴脚本索引，避免每张卡片逐条 O(S) 扫描与重复文件名清洗。
+    /// 探测到的本机原生 Userscripts 应用路径（用于区分态 B“已装未导入”与态 C“本机未安装”）。
+    var detectedNativeUserscriptsAppURL: URL? {
+        userscriptsDirectoryStatus?.nativeAppURL
+    }
+
+    /// 打开官方免费 Userscripts Mac App Store 页面（走统一 HTTPS 安全校验）。
+    @discardableResult
+    func openUserscriptsAppStorePage() -> Bool {
+        openSafeHTTPSURL(Self.userscriptsAppStoreURLString)
+    }
+
+    /// 一键导入探测到的本机 Userscripts 应用内扩展并默认设为全局启用（防重入、后台导入、主线程刷新状态）。
+    func importDetectedNativeUserscriptsHost() {
+        guard !isImportingExtension, let appURL = detectedNativeUserscriptsAppURL else { return }
+        let trackingKey = "native-userscripts-host"
+        guard !importingExtensionIDs.contains(trackingKey) else { return }
+        importingExtensionIDs.insert(trackingKey)
+        isImportingExtension = !importingExtensionIDs.isEmpty
+
+        let targetWorkspace = workspace
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.importingExtensionIDs.remove(trackingKey)
+                self.isImportingExtension = !self.importingExtensionIDs.isEmpty
+            }
+            do {
+                let importResult = try await Task.detached(priority: .userInitiated) {
+                    let result = try targetWorkspace.importOrUpgradeExtension(
+                        from: appURL,
+                        allowSameVersionReinstall: true
+                    )
+                    try targetWorkspace.setGlobalExtension(result.record.id, enabled: true)
+                    return result
+                }.value
+
+                ExtensionIconCache.shared.invalidateInstalledIcon(for: importResult.record.id)
+                self.reloadExtensions()
+                self.refreshUserscriptsDirectoryStatus(allowWithoutExtension: true)
+                self.refreshUserscriptsState(allowWithoutExtension: true)
+                self.showExtensionBanner(
+                    ExtensionActionBanner(
+                        title: L10n.text("已导入并全局启用 Userscripts 宿主"),
+                        detail: L10n.text("已收藏的油猴脚本与样式将在浏览器中自动生效。")
+                    )
+                )
+            } catch {
+                self.showExtensionBanner(
+                    ExtensionActionBanner(
+                        title: L10n.text("导入 Userscripts 宿主失败"),
+                        detail: Self.sanitizeBetaErrorText(error.localizedDescription)
+                    )
+                )
+            }
+        }
+    }
+
+    /// 供视图层单次构建已安装油猴脚本与用户样式索引，避免每张卡片逐条 O(S) 扫描与重复文件名清洗。
     struct BetaInstalledUserscriptIndex {
         let filenames: Set<String>
         let normalizedNames: Set<String>
@@ -1171,15 +1234,42 @@ extension ManagerModel {
             let scriptCatToken: String? = item.id.hasPrefix("scriptcat:")
                 ? "/scripts/code/\(item.id.dropFirst("scriptcat:".count))/"
                 : nil
-            if remoteURLs.contains(where: { $0 == codeURL || (scriptCatToken.map($0.contains) ?? false) }) {
+            let greasyForkID: String? = {
+                if item.id.hasPrefix("greasyfork-css:") {
+                    return String(item.id.dropFirst("greasyfork-css:".count))
+                }
+                if item.id.hasPrefix("greasyfork:") {
+                    return String(item.id.dropFirst("greasyfork:".count))
+                }
+                return nil
+            }()
+            let userStylesWorldID: String? = item.id.hasPrefix("userstylesworld:")
+                ? String(item.id.dropFirst("userstylesworld:".count))
+                : nil
+            if remoteURLs.contains(where: { remote in
+                if remote == codeURL { return true }
+                if let scriptCatToken, remote.contains(scriptCatToken) { return true }
+                if let greasyForkID,
+                   remote.contains("/scripts/\(greasyForkID)/") || remote.contains("/scripts/\(greasyForkID)-") {
+                    return true
+                }
+                if let userStylesWorldID,
+                   remote.contains("/api/style/\(userStylesWorldID).user.css")
+                    || remote.hasSuffix("/style/\(userStylesWorldID)")
+                    || remote.contains("/style/\(userStylesWorldID)/") {
+                    return true
+                }
+                return false
+            }) {
                 return true
             }
             let targetName = item.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if normalizedNames.contains(targetName) {
                 return true
             }
-            let expectedFilename = UserscriptParser.sanitizedFilename(name: item.name, type: "js").lowercased()
-            return filenames.contains(expectedFilename)
+            let expectedJSFilename = UserscriptParser.sanitizedFilename(name: item.name, type: "js").lowercased()
+            let expectedCSSFilename = UserscriptParser.sanitizedFilename(name: item.name, type: "css").lowercased()
+            return filenames.contains(expectedJSFilename) || filenames.contains(expectedCSSFilename)
         }
     }
 
@@ -1201,15 +1291,117 @@ extension ManagerModel {
         )
     }
 
-    /// 判断某条平台油猴脚本是否已安装于本地 `Userscripts` 脚本库。
+    /// 判断某条平台油猴脚本或用户样式是否已安装于本地 `Userscripts` 脚本库。
     func isBetaUserscriptInstalled(_ item: BetaUserscriptMarketItem) -> Bool {
         buildBetaInstalledUserscriptIndex().contains(item)
     }
 
-    /// 拉取 ScriptCat 脚本猫热门或关键词搜索结果；网络不可用时平滑回退到内置精选脚本。
-    func loadBetaUserscripts(query: String = "", sort: BetaUserscriptSort = .todayDownload) {
+    /// 兼容旧入口：按当前所选来源（默认「全部来源」）拉取多源聚合或单源实时列表。
+    func loadBetaUserscripts(
+        query: String = "",
+        sort: BetaUserscriptSort = .todayDownload,
+        source: BetaUserscriptSource? = nil
+    ) {
+        fetchBetaUserscripts(query: query, sort: sort, source: source)
+    }
+
+    /// 按固定轮询顺序交错融合多源检索结果，并按条目 ID 与规范化下载链接去重。
+    nonisolated static func mergeMultiSourceUserscripts(
+        _ resultsBySource: [BetaUserscriptSource: [BetaUserscriptMarketItem]]
+    ) -> [BetaUserscriptMarketItem] {
+        let priorityOrder: [BetaUserscriptSource] = [.greasyFork, .scriptCat, .greasyForkCSS, .userStylesWorld]
+        let buckets = priorityOrder.compactMap { source -> [BetaUserscriptMarketItem]? in
+            guard let items = resultsBySource[source], !items.isEmpty else { return nil }
+            return items
+        }
+        guard !buckets.isEmpty else { return [] }
+
+        let maxCount = buckets.map(\.count).max() ?? 0
+        var seenIDs = Set<String>()
+        var seenCodeURLs = Set<String>()
+        var merged: [BetaUserscriptMarketItem] = []
+        merged.reserveCapacity(buckets.reduce(0) { $0 + $1.count })
+
+        for idx in 0..<maxCount {
+            for bucket in buckets where idx < bucket.count {
+                let item = bucket[idx]
+                let normalizedURL = item.scriptCodeURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard seenIDs.insert(item.id).inserted else { continue }
+                if !normalizedURL.isEmpty && !seenCodeURLs.insert(normalizedURL).inserted {
+                    continue
+                }
+                merged.append(item)
+            }
+        }
+        return merged
+    }
+
+    /// 后台拉取单个具体油猴脚本/样式源并解析为统一卡片条目。
+    nonisolated private static func fetchSingleUserscriptSource(
+        _ source: BetaUserscriptSource,
+        query: String,
+        sort: BetaUserscriptSort,
+        sessionConfiguration: URLSessionConfiguration?
+    ) async throws -> [BetaUserscriptMarketItem] {
+        let url: URL?
+        switch source {
+        case .all:
+            return []
+        case .scriptCat:
+            url = BetaScriptCatClient.searchURL(query: query, sort: sort, page: 1, size: 24)
+        case .greasyFork:
+            url = BetaGreasyForkClient.searchURL(query: query, sort: sort, page: 1)
+        case .greasyForkCSS:
+            url = BetaGreasyForkClient.searchURL(query: query, sort: sort, page: 1, language: "css")
+        case .userStylesWorld:
+            url = BetaUserStylesWorldClient.searchURL(query: query, page: 1)
+        }
+        guard let url else {
+            throw URLError(.badURL)
+        }
+
+        let data = try await Self.fetchBetaHTTPSData(
+            from: url,
+            maxBytes: 4 * 1024 * 1024,
+            timeout: 15,
+            sessionConfiguration: sessionConfiguration
+        )
+        try Task.checkCancellation()
+        return try await Task.detached(priority: .userInitiated) {
+            switch source {
+            case .all:
+                return []
+            case .scriptCat:
+                return try BetaScriptCatClient.parseListResponse(from: data)
+            case .greasyFork:
+                return try BetaGreasyForkClient.parseListResponse(from: data, isCSS: false)
+            case .greasyForkCSS:
+                return try BetaGreasyForkClient.parseListResponse(from: data, isCSS: true)
+            case .userStylesWorld:
+                return try BetaUserStylesWorldClient.parseExploreHTML(from: data)
+            }
+        }.value
+    }
+
+    /// 拉取全部公开来源（四源并发聚合 + 单源容错）或指定单源的实时脚本与样式列表：
+    /// - `.all` 并发请求 ScriptCat + Greasy Fork + Greasy Fork 样式 + UserStyles.world，任一源失败不拖垮其它成功源，
+    ///   仅 4 源全部失败时回退内置精选并展示可读错误；
+    /// - `.scriptCat` 离线/失败回退内置精选；其余单源失败展示可读错误与「切回全部来源」恢复入口。
+    func fetchBetaUserscripts(
+        query: String = "",
+        sort: BetaUserscriptSort = .todayDownload,
+        source: BetaUserscriptSource? = nil
+    ) {
+        let effectiveSource = source ?? selectedBetaUserscriptSource
+        if selectedBetaUserscriptSource != effectiveSource {
+            selectedBetaUserscriptSource = effectiveSource
+        }
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = BetaScriptCatClient.searchURL(query: trimmedQuery, sort: sort, page: 1, size: 24) else { return }
+
+        if betaUserscriptLoadedSource != effectiveSource {
+            betaUserscriptItems = []
+            hasLoadedLiveBetaUserscripts = false
+        }
 
         betaUserscriptFetchTask?.cancel()
         betaUserscriptFetchGeneration &+= 1
@@ -1220,33 +1412,92 @@ extension ManagerModel {
         let sessionConfig = betaDownloadSessionConfiguration
         betaUserscriptFetchTask = Task { [weak self] in
             guard let self else { return }
+
+            if effectiveSource == .all {
+                let targetSources: [BetaUserscriptSource] = [.greasyFork, .scriptCat, .greasyForkCSS, .userStylesWorld]
+                var resultsBySource: [BetaUserscriptSource: [BetaUserscriptMarketItem]] = [:]
+                var succeededCount = 0
+                var firstErrorMessage: String?
+
+                await withTaskGroup(of: (BetaUserscriptSource, Result<[BetaUserscriptMarketItem], Error>).self) { group in
+                    for subSource in targetSources {
+                        group.addTask {
+                            do {
+                                let items = try await Self.fetchSingleUserscriptSource(
+                                    subSource,
+                                    query: trimmedQuery,
+                                    sort: sort,
+                                    sessionConfiguration: sessionConfig
+                                )
+                                return (subSource, .success(items))
+                            } catch {
+                                return (subSource, .failure(error))
+                            }
+                        }
+                    }
+                    for await (subSource, outcome) in group {
+                        switch outcome {
+                        case .success(let items):
+                            succeededCount += 1
+                            resultsBySource[subSource] = items
+                        case .failure(let error):
+                            if firstErrorMessage == nil {
+                                firstErrorMessage = Self.sanitizeBetaErrorText(error.localizedDescription)
+                            }
+                        }
+                    }
+                }
+
+                guard !Task.isCancelled, self.betaUserscriptFetchGeneration == generation else { return }
+                if succeededCount > 0 {
+                    let merged = Self.mergeMultiSourceUserscripts(resultsBySource)
+                    self.betaUserscriptItems = merged
+                    self.betaUserscriptError = nil
+                    self.hasLoadedLiveBetaUserscripts = true
+                    self.betaUserscriptLoadedQuery = trimmedQuery
+                    self.betaUserscriptLoadedSource = .all
+                    self.isLoadingBetaUserscripts = false
+                } else {
+                    self.isLoadingBetaUserscripts = false
+                    self.betaUserscriptError = firstErrorMessage ?? L10n.text("网络请求失败")
+                    self.betaUserscriptLoadedSource = .all
+                    if self.betaUserscriptItems.isEmpty {
+                        self.betaUserscriptItems = BetaScriptCatClient.builtInFeaturedScripts()
+                    }
+                }
+                return
+            }
+
             do {
-                let data = try await Self.fetchBetaHTTPSData(
-                    from: url,
-                    maxBytes: 4 * 1024 * 1024,
-                    timeout: 15,
+                let remoteItems = try await Self.fetchSingleUserscriptSource(
+                    effectiveSource,
+                    query: trimmedQuery,
+                    sort: sort,
                     sessionConfiguration: sessionConfig
                 )
-                try Task.checkCancellation()
-                let remoteItems = try await Task.detached(priority: .userInitiated) {
-                    try BetaScriptCatClient.parseListResponse(from: data)
-                }.value
                 guard !Task.isCancelled, self.betaUserscriptFetchGeneration == generation else { return }
-                if trimmedQuery.isEmpty {
-                    var seenIDs = Set(remoteItems.map(\.id))
-                    let extras = BetaScriptCatClient.builtInFeaturedScripts().filter { seenIDs.insert($0.id).inserted }
-                    self.betaUserscriptItems = remoteItems + extras
-                } else {
+                switch effectiveSource {
+                case .scriptCat:
+                    if trimmedQuery.isEmpty {
+                        var seenIDs = Set(remoteItems.map(\.id))
+                        let extras = BetaScriptCatClient.builtInFeaturedScripts().filter { seenIDs.insert($0.id).inserted }
+                        self.betaUserscriptItems = remoteItems + extras
+                    } else {
+                        self.betaUserscriptItems = remoteItems
+                    }
+                case .all, .greasyFork, .greasyForkCSS, .userStylesWorld:
                     self.betaUserscriptItems = remoteItems
                 }
                 self.hasLoadedLiveBetaUserscripts = true
                 self.betaUserscriptLoadedQuery = trimmedQuery
+                self.betaUserscriptLoadedSource = effectiveSource
                 self.isLoadingBetaUserscripts = false
             } catch {
                 guard !Task.isCancelled, self.betaUserscriptFetchGeneration == generation else { return }
                 self.isLoadingBetaUserscripts = false
                 self.betaUserscriptError = Self.sanitizeBetaErrorText(error.localizedDescription)
-                if self.betaUserscriptItems.isEmpty {
+                self.betaUserscriptLoadedSource = effectiveSource
+                if effectiveSource == .scriptCat && self.betaUserscriptItems.isEmpty {
                     self.betaUserscriptItems = BetaScriptCatClient.builtInFeaturedScripts()
                 }
             }
@@ -1390,11 +1641,13 @@ extension ManagerModel {
     ) async -> Bool {
         guard let downloadURL = BetaUserscriptURLResolver.resolveScriptDownloadURL(rawURL) else {
             presentBetaFailure(
-                title: L10n.text("无法识别的油猴脚本链接"),
-                detail: L10n.text("支持 ScriptCat 脚本猫、Greasy Fork、OpenUserJS 或 GitHub Raw 的 HTTPS .user.js 链接。")
+                title: L10n.text("无法识别的脚本或样式链接"),
+                detail: L10n.text("支持 ScriptCat 脚本猫、Greasy Fork / Sleazy Fork、OpenUserJS、UserStyles.world 及 GitHub / Gist / GitLab / Codeberg 的 HTTPS .user.js / .user.css 链接。")
             )
             return false
         }
+        let isStyleURL = downloadURL.path.lowercased().hasSuffix(".user.css")
+            || (downloadURL.host?.lowercased().contains("userstyles.world") == true)
         let synthetic = BetaUserscriptMarketItem(
             id: "url:\(downloadURL.absoluteString)",
             name: downloadURL.lastPathComponent,
@@ -1403,8 +1656,8 @@ extension ManagerModel {
             sourceLabel: L10n.text("远程链接"),
             scene: .general,
             descriptionText: "",
-            iconSymbol: "JS",
-            iconTintHex: "#4F46E5",
+            iconSymbol: isStyleURL ? "CSS" : "JS",
+            iconTintHex: isStyleURL ? "#0F766E" : "#4F46E5",
             scriptCodeURL: downloadURL.absoluteString
         )
         return await installBetaUserscript(
@@ -1490,6 +1743,7 @@ extension ManagerModel {
 
         let allSites = Self.isAllSitesUserscriptPreview(preview)
         let needsConfirmation = !preview.highRiskGrants.isEmpty
+            || !preview.unsupportedSafariGrants.isEmpty
             || allSites
             || preview.willOverwriteExisting
             || preview.isDowngrade
@@ -1547,17 +1801,22 @@ extension ManagerModel {
             refreshUserscriptsDirectoryStatus(allowWithoutExtension: true)
             refreshUserscriptsState(allowWithoutExtension: true)
             guard !Task.isCancelled else { return true }
+            let isStyle = installed.type == "css"
             if isLocalImport {
                 showExtensionBanner(
                     ExtensionActionBanner(
-                        title: L10n.text("已导入本地油猴脚本「%@」", installed.name),
+                        title: isStyle
+                            ? L10n.text("已导入本地用户样式「%@」", installed.name)
+                            : L10n.text("已导入本地油猴脚本「%@」", installed.name),
                         detail: L10n.text("已归档为 %@，各浏览器环境可独立启停。", installed.filename)
                     )
                 )
             } else {
                 showExtensionBanner(
                     ExtensionActionBanner(
-                        title: L10n.text("已安装油猴脚本「%@」", installed.name),
+                        title: isStyle
+                            ? L10n.text("已安装用户样式「%@」", installed.name)
+                            : L10n.text("已安装油猴脚本「%@」", installed.name),
                         detail: isBetaUserscriptsHostInstalled
                             ? L10n.text("已写入脚本库（%@），可在各环境设置页独立开关或切白名单运行。", installed.filename)
                             : L10n.text("已写入脚本库（%@）；请先在「发现本机 Safari 扩展」启用免费开源的 Userscripts 宿主即可生效。", installed.filename)
@@ -1643,7 +1902,7 @@ extension ManagerModel {
         var request = URLRequest(url: url, timeoutInterval: timeout)
         let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? AboutAndUpdateController.fallbackVersion
         request.setValue("Safarier/\(appVer)", forHTTPHeaderField: "User-Agent")
-        request.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+        request.setValue("application/json, text/html, text/plain, */*", forHTTPHeaderField: "Accept")
 
         return try await BetaBoundedStreamDownloader.fetchData(
             request: request,

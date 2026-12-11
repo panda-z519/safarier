@@ -4,9 +4,9 @@ import UniformTypeIdentifiers
 import SafarierCore
 
 /// 测试版外接扩展市场与油猴脚本平台工作台：
-/// - 两层极简响应式顶部控制区（浏览器扩展 / 油猴脚本 / 本机发现 + 统一在线搜与链接体检，窄窗口自动折行）
+/// - 恒定单行频道栏 + 统一原生感搜索行（零 `ViewThatFits` 防失焦）+ 轻量胶囊筛选轨
 /// - 接入开放扩展库（AMO v5）实时在线检索与四层 Safari 兼容预检
-/// - 油猴脚本平台直连 ScriptCat 热门/搜索，安装前审阅高危权限/覆盖状态并串行写入 Userscripts 引擎
+/// - 油猴脚本平台支持四源并发聚合与单源检索，安装前审阅高危权限/兼容提醒并串行写入 Userscripts 引擎
 /// - 高质感方卡：受控白名单缓存图标、极简状态微点、左竖线单行说明、高对比度置灰态与胶囊主按钮
 struct BetaExtensionMarketplaceView: View {
     enum Channel: Hashable {
@@ -37,7 +37,8 @@ struct BetaExtensionMarketplaceView: View {
     @AppStorage(ManagerColorTheme.defaultsKey) private var colorThemeRawValue = ManagerColorTheme.defaultTheme.rawValue
 
     @State private var activeChannel: Channel = .extensions
-    @State private var compatibilityFilter: CompatibilityFilter = .compatibleOnly
+    @State private var compatibilityFilter: CompatibilityFilter = .all
+    @State private var localDiscoveryCompatibilityFilter: CompatibilityFilter = .all
     @State private var selectedOrigin: BetaMarketOrigin?
     @State private var selectedCategory: BetaMarketCategory?
     @State private var extensionSearchQuery = ""
@@ -45,11 +46,13 @@ struct BetaExtensionMarketplaceView: View {
     @State private var localDiscoverySearchQuery = ""
     @State private var selectedUserscriptScene: BetaUserscriptScene?
     @State private var selectedUserscriptSort: BetaUserscriptSort = .todayDownload
+    @State private var suggestedLocalBrowserDirectories: [BetaLocalBrowserDirectoryCandidate] = []
 
     @State private var inspectedItem: BetaMarketExtensionItem?
     @State private var inspectedUserscript: BetaUserscriptMarketItem?
     @State private var showingImportSheet = false
     @State private var importLinkInput = ""
+    @FocusState private var isSearchFieldFocused: Bool
 
     private var currentSidebarStyle: ManagerSidebarStyle {
         ManagerSidebarStyle.resolve(sidebarStyleRawValue)
@@ -83,11 +86,11 @@ struct BetaExtensionMarketplaceView: View {
     private var currentSearchPlaceholder: String {
         switch activeChannel {
         case .extensions:
-            return L10n.text("搜全网扩展（如 dark、cookie、translate），或粘贴商店链接回车体检…")
+            return L10n.text("搜扩展名、功能关键词，或粘贴商店链接回车…")
         case .userscripts:
-            return L10n.text("搜油猴脚本（如 B站、知乎、翻译），或粘贴 .user.js 链接回车安装…")
+            return L10n.text("搜索脚本或域名（如 bilibili.com），或粘贴脚本链接…")
         case .localDiscovery:
-            return L10n.text("筛选已发现的本机扩展，或粘贴本地扩展包路径回车体检…")
+            return L10n.text("筛选已发现的本机扩展，或粘贴本地路径回车…")
         }
     }
 
@@ -143,16 +146,18 @@ struct BetaExtensionMarketplaceView: View {
             }
         }
 
+        let sortedBase = BetaExtensionCompatibilityGate.sortByAvailability(baseFiltered)
+
         let visibleItems: [BetaMarketExtensionItem]
         switch compatibilityFilter {
         case .compatibleOnly:
-            visibleItems = baseFiltered.filter { $0.evaluation.verdict == .compatible }
+            visibleItems = sortedBase.filter { $0.evaluation.verdict == .compatible }
         case .partial:
-            visibleItems = baseFiltered.filter { $0.evaluation.verdict == .partial }
+            visibleItems = sortedBase.filter { $0.evaluation.verdict == .partial }
         case .incompatible:
-            visibleItems = baseFiltered.filter { $0.evaluation.verdict == .incompatible }
+            visibleItems = sortedBase.filter { $0.evaluation.verdict == .incompatible }
         case .all:
-            visibleItems = baseFiltered
+            visibleItems = sortedBase
         }
 
         let hiddenCount = (compatibilityFilter == .compatibleOnly && !query.isEmpty)
@@ -160,7 +165,7 @@ struct BetaExtensionMarketplaceView: View {
             : 0
 
         return ExtensionListingSnapshot(
-            baseFiltered: baseFiltered,
+            baseFiltered: sortedBase,
             compatibleCount: compatibleCount,
             partialCount: partialCount,
             blockedCount: blockedCount,
@@ -169,9 +174,41 @@ struct BetaExtensionMarketplaceView: View {
         )
     }
 
+    private func supportsSiteDomainLookup(_ source: BetaUserscriptSource) -> Bool {
+        switch source {
+        case .all, .greasyFork, .greasyForkCSS:
+            return true
+        case .scriptCat, .userStylesWorld:
+            return false
+        }
+    }
+
+    private func domainLookupBannerText(domain: String, count: Int) -> String {
+        switch model.selectedBetaUserscriptSource {
+        case .all:
+            return L10n.text("已按目标网站「%@」聚合反查到 %lld 条适用脚本与样式。", domain, count)
+        case .greasyForkCSS:
+            return L10n.text("已按目标网站「%@」从 Greasy Fork 样式反查到 %lld 条适用样式。", domain, count)
+        case .greasyFork, .scriptCat, .userStylesWorld:
+            return L10n.text("已按目标网站「%@」从 Greasy Fork 反查到 %lld 条适用脚本。", domain, count)
+        }
+    }
+
+    private func userscriptErrorBannerText(_ errorDetail: String) -> String {
+        switch model.selectedBetaUserscriptSource {
+        case .all:
+            return L10n.text("全部公开脚本与样式源拉取失败（%@），当前展示内置精选脚本。", errorDetail)
+        case .scriptCat:
+            return L10n.text("ScriptCat 实时拉取失败（%@），当前展示内置精选脚本。", errorDetail)
+        case .greasyFork, .greasyForkCSS, .userStylesWorld:
+            return L10n.text("%@ 实时拉取失败（%@），可重试或切回全部来源。", model.selectedBetaUserscriptSource.title, errorDetail)
+        }
+    }
+
     private func computeVisibleUserscripts() -> [BetaUserscriptMarketItem] {
         let query = userscriptSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let matchesServerQuery = model.hasLoadedLiveBetaUserscripts
+            && model.betaUserscriptLoadedSource == model.selectedBetaUserscriptSource
             && query.caseInsensitiveCompare(model.betaUserscriptLoadedQuery) == .orderedSame
         return model.betaUserscriptItems.filter { item in
             if let scene = selectedUserscriptScene, item.scene != scene {
@@ -187,15 +224,70 @@ struct BetaExtensionMarketplaceView: View {
         }
     }
 
-    private func computeVisibleLocalDiscoveredItems() -> [BetaMarketExtensionItem] {
+    private func computeLocalDiscoveryListingSnapshot() -> ExtensionListingSnapshot {
         let query = localDiscoverySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return model.betaLocalDiscoveredItems }
-        return model.betaLocalDiscoveredItems.filter { item in
-            item.name.localizedCaseInsensitiveContains(query)
-                || item.descriptionText.localizedCaseInsensitiveContains(query)
-                || item.sourceLabel.localizedCaseInsensitiveContains(query)
-                || item.category.title.localizedCaseInsensitiveContains(query)
+        var filtered: [BetaMarketExtensionItem] = []
+        filtered.reserveCapacity(model.betaLocalDiscoveredItems.count)
+        var compatibleCount = 0
+        var partialCount = 0
+        var blockedCount = 0
+
+        for item in model.betaLocalDiscoveredItems {
+            if !query.isEmpty {
+                let matched = item.name.localizedCaseInsensitiveContains(query)
+                    || item.descriptionText.localizedCaseInsensitiveContains(query)
+                    || item.sourceLabel.localizedCaseInsensitiveContains(query)
+                    || item.category.title.localizedCaseInsensitiveContains(query)
+                if !matched { continue }
+            }
+            filtered.append(item)
+            switch item.evaluation.verdict {
+            case .compatible: compatibleCount += 1
+            case .partial: partialCount += 1
+            case .incompatible: blockedCount += 1
+            }
         }
+
+        let sortedBase = BetaExtensionCompatibilityGate.sortByAvailability(filtered)
+        let visibleItems: [BetaMarketExtensionItem]
+        switch localDiscoveryCompatibilityFilter {
+        case .compatibleOnly:
+            visibleItems = sortedBase.filter { $0.evaluation.verdict == .compatible }
+        case .partial:
+            visibleItems = sortedBase.filter { $0.evaluation.verdict == .partial }
+        case .incompatible:
+            visibleItems = sortedBase.filter { $0.evaluation.verdict == .incompatible }
+        case .all:
+            visibleItems = sortedBase
+        }
+
+        return ExtensionListingSnapshot(
+            baseFiltered: sortedBase,
+            compatibleCount: compatibleCount,
+            partialCount: partialCount,
+            blockedCount: blockedCount,
+            visibleItems: visibleItems,
+            hiddenSearchHitCount: 0
+        )
+    }
+
+    private func refreshSuggestedLocalBrowserDirectories() {
+        Task {
+            let detected = await Task.detached(priority: .utility) {
+                BetaLocalChromiumDiscovery.detectSuggestedBrowserDirectories()
+            }.value
+            suggestedLocalBrowserDirectories = detected
+        }
+    }
+
+    private func candidateDisplayTitle(
+        _ candidate: BetaLocalBrowserDirectoryCandidate,
+        browserCounts: [String: Int]
+    ) -> String {
+        if (browserCounts[candidate.browserName] ?? 0) > 1 {
+            return "\(candidate.browserName) (\(candidate.profileName))"
+        }
+        return candidate.browserName
     }
 
     private func latestItem(matching fallback: BetaMarketExtensionItem) -> BetaMarketExtensionItem {
@@ -221,8 +313,6 @@ struct BetaExtensionMarketplaceView: View {
                         corruptedSettingsBanner
                     }
 
-                    systemNetworkTransparencyNotice
-
                     switch activeChannel {
                     case .extensions:
                         if let extSnapshot {
@@ -243,6 +333,7 @@ struct BetaExtensionMarketplaceView: View {
             model.ensureBetaMarketplaceReady()
             model.refreshUserscriptsDirectoryStatus(allowWithoutExtension: true)
             model.refreshUserscriptsState(allowWithoutExtension: true)
+            refreshSuggestedLocalBrowserDirectories()
             if extensionSearchQuery.isEmpty && !model.betaOnlineSearchQuery.isEmpty {
                 extensionSearchQuery = model.betaOnlineSearchQuery
             }
@@ -257,6 +348,8 @@ struct BetaExtensionMarketplaceView: View {
                 if !model.hasLoadedLiveBetaUserscripts && !model.isLoadingBetaUserscripts {
                     model.loadBetaUserscripts(query: "", sort: selectedUserscriptSort)
                 }
+            } else if newChannel == .localDiscovery {
+                refreshSuggestedLocalBrowserDirectories()
             }
         }
         .sheet(item: $inspectedItem) { snapshotItem in
@@ -329,7 +422,7 @@ struct BetaExtensionMarketplaceView: View {
         }
     }
 
-    // MARK: - 顶部提示条（配置损坏告警 + 系统网络透明提示）
+    // MARK: - 顶部提示条（配置损坏告警）
 
     private var corruptedSettingsBanner: some View {
         HStack(spacing: 10) {
@@ -360,22 +453,13 @@ struct BetaExtensionMarketplaceView: View {
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.dangerBadgeStroke, lineWidth: 0.75))
     }
 
-    private var systemNetworkTransparencyNotice: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "network")
-                .font(.system(size: 11))
-                .foregroundStyle(palette.tertiaryText)
-            Text("在线检索与下载走系统网络（不经单环境代理）")
-                .font(.system(size: 11))
-                .foregroundStyle(palette.secondaryText)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 2)
-    }
-
-    // MARK: - 两层极简顶部控制区（窄窗口自动折行防压瘪）
+    // MARK: - 恒定对称顶部控制区（第 1 行频道栏 + 第 2 行统一搜索行 + 第 3 行轻量筛选轨）
 
     private func slimTwoRowHeader(extensionSnapshot: ExtensionListingSnapshot?) -> some View {
+        let hasQuery = !currentSearchQuery.isEmpty
+        let isSearchingOnline = (activeChannel == .extensions && model.isSearchingBetaOnlineExtensions)
+            || (activeChannel == .userscripts && model.isLoadingBetaUserscripts)
+
         let channelSwitcher = HStack(spacing: 3) {
             channelSegmentButton(.extensions, title: L10n.text("浏览器扩展"), badge: nil)
             channelSegmentButton(.userscripts, title: L10n.text("油猴脚本"), badge: L10n.text("平台"))
@@ -385,62 +469,6 @@ struct BetaExtensionMarketplaceView: View {
         .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardSecondaryBackground))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 0.5))
         .fixedSize()
-
-        let searchBar = HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 12))
-                .foregroundStyle(palette.tertiaryText)
-            TextField(currentSearchPlaceholder, text: currentSearchQueryBinding)
-                .textFieldStyle(.plain)
-                .font(.system(size: 12))
-                .onSubmit {
-                    handleOmniSearchSubmit()
-                }
-            if !currentSearchQuery.isEmpty {
-                Button {
-                    currentSearchQueryBinding.wrappedValue = ""
-                    if activeChannel == .extensions {
-                        model.clearBetaOnlineSearch()
-                    } else if activeChannel == .userscripts {
-                        model.loadBetaUserscripts(query: "", sort: selectedUserscriptSort)
-                    }
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(palette.tertiaryText)
-                }
-                .buttonStyle(.plain)
-            }
-            if activeChannel != .localDiscovery {
-                Button {
-                    handleOmniSearchSubmit()
-                } label: {
-                    HStack(spacing: 4) {
-                        if (activeChannel == .extensions && model.isSearchingBetaOnlineExtensions)
-                            || (activeChannel == .userscripts && model.isLoadingBetaUserscripts) {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .scaleEffect(0.75)
-                        }
-                        Text("在线搜")
-                            .font(.system(size: 11, weight: .semibold))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(palette.accentForeground)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(RoundedRectangle(cornerRadius: 7).fill(palette.accentColor))
-                    .fixedSize()
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.leading, 10)
-        .padding(.trailing, 5)
-        .frame(minWidth: 240, maxWidth: .infinity)
-        .frame(height: 32)
-        .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardSecondaryBackground))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 0.5))
 
         let trailingActions = HStack(spacing: 8) {
             Button {
@@ -456,12 +484,12 @@ struct BetaExtensionMarketplaceView: View {
                 .foregroundStyle(palette.primaryText)
                 .padding(.horizontal, 10)
                 .frame(height: 32)
-                .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardBackground))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 0.5))
+                .background(RoundedRectangle(cornerRadius: 9).fill(palette.cardBackground))
+                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(palette.borderColor, lineWidth: 0.5))
                 .fixedSize()
             }
             .buttonStyle(.plain)
-            .help("导入本地扩展包（.crx / .zip / .xpi / 目录）、.user.js 脚本或粘贴链接体检")
+            .help("导入本地扩展包（.crx / .zip / .xpi / 目录）、.user.js / .user.css 脚本样式或粘贴链接体检")
 
             Button {
                 model.showingBetaModuleSheet = true
@@ -470,33 +498,120 @@ struct BetaExtensionMarketplaceView: View {
                     .font(.system(size: 12.5))
                     .foregroundStyle(palette.secondaryText)
                     .frame(width: 32, height: 32)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardBackground))
-                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 0.5))
+                    .background(RoundedRectangle(cornerRadius: 9).fill(palette.cardBackground))
+                    .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(palette.borderColor, lineWidth: 0.5))
             }
             .buttonStyle(.plain)
             .help("测试版外接市场设置、规则基线与模块开关")
         }
         .fixedSize()
 
-        return VStack(spacing: 10) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) {
-                    channelSwitcher
-                    searchBar
-                    trailingActions
-                }
+        // 唯一恒定结构身份的搜索框：严禁置于 ViewThatFits 或随输入切换的分支中，确保打字与中文 IME 选词永不失焦。
+        let unifiedSearchField = HStack(spacing: 7) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(isSearchFieldFocused ? palette.accentColor.opacity(0.85) : palette.tertiaryText)
 
-                VStack(spacing: 8) {
-                    HStack(spacing: 8) {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            channelSwitcher
-                        }
-                        trailingActions
-                    }
-                    searchBar
-                }
+            TextField(
+                "",
+                text: currentSearchQueryBinding,
+                prompt: Text(currentSearchPlaceholder).foregroundColor(palette.tertiaryText)
+            )
+            .focused($isSearchFieldFocused)
+            .textFieldStyle(.plain)
+            .font(.system(size: 12.5))
+            .foregroundStyle(palette.primaryText)
+            .onSubmit {
+                handleOmniSearchSubmit()
             }
 
+            Button {
+                currentSearchQueryBinding.wrappedValue = ""
+                if activeChannel == .extensions {
+                    model.clearBetaOnlineSearch()
+                } else if activeChannel == .userscripts {
+                    model.loadBetaUserscripts(query: "", sort: selectedUserscriptSort)
+                }
+                isSearchFieldFocused = true
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.tertiaryText)
+                    .frame(width: 18, height: 18)
+            }
+            .buttonStyle(.plain)
+            .opacity(hasQuery ? 1 : 0)
+            .allowsHitTesting(hasQuery)
+            .accessibilityHidden(!hasQuery)
+
+            if activeChannel != .localDiscovery {
+                Button {
+                    handleOmniSearchSubmit()
+                } label: {
+                    ZStack {
+                        Text("搜索")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
+                            .opacity(isSearchingOnline ? 0 : 1)
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.75)
+                            .opacity(isSearchingOnline ? 1 : 0)
+                    }
+                    .foregroundStyle(palette.accentColor)
+                    .padding(.horizontal, 10)
+                    .frame(height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6.5)
+                            .fill(palette.accentSoftBackground)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6.5)
+                            .strokeBorder(palette.accentColor.opacity(0.2), lineWidth: 0.5)
+                    )
+                    .fixedSize()
+                }
+                .buttonStyle(.plain)
+                .disabled(isSearchingOnline)
+            }
+        }
+        .padding(.leading, 11)
+        .padding(.trailing, 5)
+        .frame(minWidth: 180, maxWidth: .infinity)
+        .frame(height: 34)
+        .background(RoundedRectangle(cornerRadius: 9).fill(palette.cardSecondaryBackground))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9)
+                .strokeBorder(
+                    isSearchFieldFocused ? palette.accentColor.opacity(0.65) : palette.borderColor,
+                    lineWidth: isSearchFieldFocused ? 1.25 : 0.75
+                )
+        )
+
+        return VStack(spacing: 10) {
+            // 第 1 行：频道切换 + 全局操作（全频道 100% 恒定单行）
+            HStack(spacing: 10) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    channelSwitcher
+                }
+                Spacer(minLength: 8)
+                trailingActions
+            }
+            .frame(height: 32)
+
+            // 第 2 行：统一原生感搜索行 + 右侧频道核心筛选/操作（恒定单行高 34pt）
+            HStack(spacing: 8) {
+                unifiedSearchField
+
+                if activeChannel == .extensions {
+                    extensionsSearchRowControls
+                } else if activeChannel == .userscripts {
+                    userscriptsSearchRowControls
+                }
+            }
+            .frame(height: 34)
+
+            // 第 3 行：轻量胶囊筛选轨（扩展页与油猴页视觉完全对称）
             if activeChannel == .extensions, let extensionSnapshot {
                 extensionsFilterRow(snapshot: extensionSnapshot)
             } else if activeChannel == .userscripts {
@@ -506,6 +621,105 @@ struct BetaExtensionMarketplaceView: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
         .background(palette.cardBackground)
+    }
+
+    private var extensionsSearchRowControls: some View {
+        HStack(spacing: 6) {
+            Menu {
+                Button(L10n.text("全部分类")) { selectedCategory = nil }
+                Divider()
+                ForEach(BetaMarketCategory.allCases, id: \.self) { cat in
+                    Button(cat.title) { selectedCategory = cat }
+                }
+            } label: {
+                filterDropdownLabel(
+                    title: selectedCategory.map { L10n.text("分类：%@", $0.title) } ?? L10n.text("分类：全部分类"),
+                    height: 34,
+                    cornerRadius: 9
+                )
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+
+            Menu {
+                Button(L10n.text("全部生态")) { selectedOrigin = nil }
+                Divider()
+                ForEach(BetaMarketOrigin.allCases, id: \.self) { origin in
+                    Button(origin.title) { selectedOrigin = origin }
+                }
+            } label: {
+                filterDropdownLabel(
+                    title: selectedOrigin.map { L10n.text("来源：%@", $0.title) } ?? L10n.text("来源：全部生态"),
+                    height: 34,
+                    cornerRadius: 9
+                )
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+        }
+        .fixedSize()
+    }
+
+    private var userscriptsSearchRowControls: some View {
+        HStack(spacing: 6) {
+            Menu {
+                ForEach(BetaUserscriptSource.allCases, id: \.self) { source in
+                    Button {
+                        model.fetchBetaUserscripts(
+                            query: userscriptSearchQuery,
+                            sort: selectedUserscriptSort,
+                            source: source
+                        )
+                    } label: {
+                        if model.selectedBetaUserscriptSource == source {
+                            Label(source.title, systemImage: "checkmark")
+                        } else {
+                            Text(source.title)
+                        }
+                    }
+                }
+            } label: {
+                filterDropdownLabel(
+                    title: L10n.text("来源：%@", model.selectedBetaUserscriptSource.title),
+                    height: 34,
+                    cornerRadius: 9
+                )
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+
+            Menu {
+                ForEach(BetaUserscriptSort.allCases, id: \.self) { sort in
+                    Button(sort.title) {
+                        selectedUserscriptSort = sort
+                        model.fetchBetaUserscripts(query: userscriptSearchQuery, sort: sort)
+                    }
+                }
+            } label: {
+                filterDropdownLabel(
+                    title: L10n.text("排序：%@", selectedUserscriptSort.title),
+                    height: 34,
+                    cornerRadius: 9
+                )
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+
+            Button {
+                model.fetchBetaUserscripts(query: userscriptSearchQuery, sort: selectedUserscriptSort)
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.secondaryText)
+                    .frame(width: 34, height: 34)
+                    .background(RoundedRectangle(cornerRadius: 9).fill(palette.cardSecondaryBackground))
+                    .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(palette.borderColor, lineWidth: 0.75))
+            }
+            .buttonStyle(.plain)
+            .disabled(model.isLoadingBetaUserscripts)
+            .help("刷新当前来源实时脚本列表")
+        }
+        .fixedSize()
     }
 
     private func channelSegmentButton(_ channel: Channel, title: String, badge: String?) -> some View {
@@ -541,50 +755,33 @@ struct BetaExtensionMarketplaceView: View {
     }
 
     private func extensionsFilterRow(snapshot: ExtensionListingSnapshot) -> some View {
+        compatibilityFilterRow(snapshot: snapshot, selection: $compatibilityFilter)
+    }
+
+    private func compatibilityFilterRow(
+        snapshot: ExtensionListingSnapshot,
+        selection: Binding<CompatibilityFilter>
+    ) -> some View {
         HStack(spacing: 8) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
-                    compatFilterButton(.compatibleOnly, title: L10n.text("仅看可用 (%lld)", snapshot.compatibleCount))
-                    compatFilterButton(.partial, title: L10n.text("部分受限 (%lld)", snapshot.partialCount))
-                    compatFilterButton(.incompatible, title: L10n.text("已置灰 (%lld)", snapshot.blockedCount))
-                    compatFilterButton(.all, title: L10n.text("全部 (%lld)", snapshot.baseFiltered.count))
+                    compatFilterButton(.all, title: L10n.text("全部 (%lld)", snapshot.baseFiltered.count), selection: selection)
+                    compatFilterButton(.compatibleOnly, title: L10n.text("仅看可用 (%lld)", snapshot.compatibleCount), selection: selection)
+                    compatFilterButton(.partial, title: L10n.text("部分受限 (%lld)", snapshot.partialCount), selection: selection)
+                    compatFilterButton(.incompatible, title: L10n.text("已置灰 (%lld)", snapshot.blockedCount), selection: selection)
                 }
             }
-
-            Menu {
-                Button(L10n.text("全部分类")) { selectedCategory = nil }
-                Divider()
-                ForEach(BetaMarketCategory.allCases, id: \.self) { cat in
-                    Button(cat.title) { selectedCategory = cat }
-                }
-            } label: {
-                filterDropdownLabel(
-                    title: selectedCategory.map { L10n.text("分类：%@", $0.title) } ?? L10n.text("分类：全部分类")
-                )
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-
-            Menu {
-                Button(L10n.text("全部生态")) { selectedOrigin = nil }
-                Divider()
-                ForEach(BetaMarketOrigin.allCases, id: \.self) { origin in
-                    Button(origin.title) { selectedOrigin = origin }
-                }
-            } label: {
-                filterDropdownLabel(
-                    title: selectedOrigin.map { L10n.text("来源：%@", $0.title) } ?? L10n.text("来源：全部生态")
-                )
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
         }
     }
 
-    private func compatFilterButton(_ filter: CompatibilityFilter, title: String) -> some View {
-        let isActive = compatibilityFilter == filter
+    private func compatFilterButton(
+        _ filter: CompatibilityFilter,
+        title: String,
+        selection: Binding<CompatibilityFilter>
+    ) -> some View {
+        let isActive = selection.wrappedValue == filter
         return Button {
-            compatibilityFilter = filter
+            selection.wrappedValue = filter
         } label: {
             Text(title)
                 .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
@@ -603,7 +800,8 @@ struct BetaExtensionMarketplaceView: View {
     }
 
     private var userscriptsFilterRow: some View {
-        HStack(spacing: 8) {
+        let hostRecord = model.userscriptsExtensionRecord
+        return HStack(spacing: 8) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
                     sceneFilterButton(nil, title: L10n.text("全部脚本"))
@@ -613,32 +811,33 @@ struct BetaExtensionMarketplaceView: View {
                 }
             }
 
-            Menu {
-                ForEach(BetaUserscriptSort.allCases, id: \.self) { sort in
-                    Button(sort.title) {
-                        selectedUserscriptSort = sort
-                        model.loadBetaUserscripts(query: userscriptSearchQuery, sort: sort)
+            if model.isBetaUserscriptsHostInstalled {
+                Button {
+                    if let hostRecord {
+                        model.openExtensionsWorkspace(tab: .installed, selecting: hostRecord.id)
+                    } else {
+                        model.openUserscriptsDirectory()
                     }
-                }
-            } label: {
-                filterDropdownLabel(title: L10n.text("排序：%@", selectedUserscriptSort.title))
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-
-            Button {
-                model.loadBetaUserscripts(query: userscriptSearchQuery, sort: selectedUserscriptSort)
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 11.5))
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(palette.runningDotColor)
+                            .frame(width: 6, height: 6)
+                        Text(L10n.text("脚本库 (%lld)", model.userscriptsList.count))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
                     .foregroundStyle(palette.secondaryText)
-                    .frame(width: 26, height: 26)
-                    .background(RoundedRectangle(cornerRadius: 7).fill(palette.cardSecondaryBackground))
-                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(palette.borderColor, lineWidth: 0.5))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4.5)
+                    .background(Capsule().fill(palette.cardSecondaryBackground))
+                    .overlay(Capsule().strokeBorder(palette.borderColor, lineWidth: 0.5))
+                    .fixedSize()
+                }
+                .buttonStyle(.plain)
+                .help("管理本地已安装脚本与宿主扩展")
             }
-            .buttonStyle(.plain)
-            .disabled(model.isLoadingBetaUserscripts)
-            .help("刷新 ScriptCat 实时脚本列表")
         }
     }
 
@@ -662,7 +861,7 @@ struct BetaExtensionMarketplaceView: View {
         .buttonStyle(.plain)
     }
 
-    private func filterDropdownLabel(title: String) -> some View {
+    private func filterDropdownLabel(title: String, height: CGFloat = 26, cornerRadius: CGFloat = 7) -> some View {
         HStack(spacing: 4) {
             Text(title)
                 .font(.system(size: 11.5, weight: .medium))
@@ -672,10 +871,10 @@ struct BetaExtensionMarketplaceView: View {
                 .font(.system(size: 9.5, weight: .semibold))
                 .foregroundStyle(palette.tertiaryText)
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4.5)
-        .background(RoundedRectangle(cornerRadius: 7).fill(palette.cardSecondaryBackground))
-        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(palette.borderColor, lineWidth: 0.5))
+        .padding(.horizontal, 10)
+        .frame(height: height)
+        .background(RoundedRectangle(cornerRadius: cornerRadius).fill(palette.cardSecondaryBackground))
+        .overlay(RoundedRectangle(cornerRadius: cornerRadius).strokeBorder(palette.borderColor, lineWidth: 0.75))
         .fixedSize()
     }
 
@@ -842,82 +1041,185 @@ struct BetaExtensionMarketplaceView: View {
     private var userscriptsContent: some View {
         let visibleScripts = computeVisibleUserscripts()
         let installedIndex = model.buildBetaInstalledUserscriptIndex()
-        let hostRecord = model.userscriptsExtensionRecord
 
-        HStack(spacing: 10) {
-            Circle()
-                .fill(model.isBetaUserscriptsHostInstalled ? palette.runningDotColor : palette.startingDotColor)
-                .frame(width: 8, height: 8)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(
-                    model.isBetaUserscriptsHostInstalled
-                        ? L10n.text("Userscripts 原生宿主已就绪 · 已管理 %lld 个脚本", model.userscriptsList.count)
-                        : L10n.text("尚未启用 Userscripts 原生运行宿主 · 已收藏 %lld 个脚本", model.userscriptsList.count)
-                )
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(palette.primaryText)
-                Text(
-                    model.isBetaUserscriptsHostInstalled
-                        ? L10n.text("安装后的 .user.js 自动落盘至 Safarier 脚本库，并在各浏览器环境独立开关生效（零 Chrome API 限制）。")
-                        : L10n.text("现在仍可先下载收藏脚本；前往「发现本机 Safari 扩展」启用免费开源 Userscripts 后即刻在网页生效。")
-                )
-                .font(.system(size: 11))
-                .foregroundStyle(palette.secondaryText)
-            }
-            Spacer(minLength: 8)
-            if !model.isBetaUserscriptsHostInstalled {
-                Button {
-                    model.extensionsWorkspaceTab = .discover
-                } label: {
-                    Text("去发现宿主")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(palette.warningBadgeText)
+        if !model.isBetaUserscriptsHostInstalled {
+            if model.detectedNativeUserscriptsAppURL != nil {
+                // 态 B：本机已装 Userscripts.app，但尚未导入 Safarier 扩展库
+                HStack(spacing: 10) {
+                    Circle()
+                        .fill(palette.runningDotColor)
+                        .frame(width: 7, height: 7)
+                    Text(L10n.text("检测到本机已安装 Userscripts，一键导入后脚本即刻生效（已收藏 %lld 个）。", model.userscriptsList.count))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.primaryText)
                         .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 8)
+                    Button {
+                        model.importDetectedNativeUserscriptsHost()
+                    } label: {
+                        HStack(spacing: 5) {
+                            if model.isImportingExtension {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.75)
+                            }
+                            Text("一键导入启用")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(palette.accentForeground)
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Capsule().fill(palette.warningBadgeBackground))
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(palette.accentColor))
                         .fixedSize()
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.isImportingExtension)
+
+                    if !model.userscriptsList.isEmpty {
+                        Button {
+                            model.openUserscriptsDirectory()
+                        } label: {
+                            Text("打开脚本目录")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .lineLimit(1)
+                                .foregroundStyle(palette.secondaryText)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(Capsule().fill(palette.cardSecondaryBackground))
+                                .overlay(Capsule().strokeBorder(palette.borderColor, lineWidth: 0.5))
+                                .fixedSize()
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .buttonStyle(.plain)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardBackground))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 0.5))
+            } else {
+                // 态 C：本机尚未安装 Userscripts，引导直达官方免费 Mac App Store 页面
+                HStack(spacing: 10) {
+                    Circle()
+                        .fill(palette.startingDotColor)
+                        .frame(width: 7, height: 7)
+                    Text(L10n.text("油猴脚本需搭配免费开源 Userscripts 扩展运行（已收藏 %lld 个）。", model.userscriptsList.count))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.primaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 8)
+                    Button {
+                        _ = model.openUserscriptsAppStorePage()
+                    } label: {
+                        Text("安装免费 Userscripts")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(palette.accentForeground)
+                            .lineLimit(1)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(palette.accentColor))
+                            .fixedSize()
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        model.refreshUserscriptsDirectoryStatus(allowWithoutExtension: true)
+                        model.refreshUserscriptsState(allowWithoutExtension: true)
+                    } label: {
+                        Text("重新检测")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
+                            .foregroundStyle(palette.accentColor)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(palette.accentSoftBackground))
+                            .fixedSize()
+                    }
+                    .buttonStyle(.plain)
+
+                    if !model.userscriptsList.isEmpty {
+                        Button {
+                            model.openUserscriptsDirectory()
+                        } label: {
+                            Text("打开脚本目录")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .lineLimit(1)
+                                .foregroundStyle(palette.secondaryText)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(Capsule().fill(palette.cardSecondaryBackground))
+                                .overlay(Capsule().strokeBorder(palette.borderColor, lineWidth: 0.5))
+                                .fixedSize()
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 10).fill(palette.cardBackground))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.borderColor, lineWidth: 0.5))
             }
-            Button {
-                if let hostRecord {
-                    model.openExtensionsWorkspace(tab: .installed, selecting: hostRecord.id)
-                } else {
-                    model.openUserscriptsDirectory()
+        }
+
+        if supportsSiteDomainLookup(model.selectedBetaUserscriptSource),
+           model.hasLoadedLiveBetaUserscripts,
+           model.betaUserscriptLoadedSource == model.selectedBetaUserscriptSource,
+           let matchedDomain = BetaGreasyForkClient.extractSiteDomainQuery(from: model.betaUserscriptLoadedQuery) {
+            HStack(spacing: 8) {
+                Image(systemName: "globe")
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.accentColor)
+                Text(domainLookupBannerText(domain: matchedDomain, count: visibleScripts.count))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.accentColor)
+                Spacer(minLength: 8)
+                Button("查看全部热门") {
+                    userscriptSearchQuery = ""
+                    model.fetchBetaUserscripts(
+                        query: "",
+                        sort: selectedUserscriptSort,
+                        source: model.selectedBetaUserscriptSource
+                    )
                 }
-            } label: {
-                Text(
-                    hostRecord != nil
-                        ? L10n.text("管理脚本 (%lld)", model.userscriptsList.count)
-                        : L10n.text("打开脚本目录 (%lld)", model.userscriptsList.count)
-                )
-                .font(.system(size: 11.5, weight: .medium))
-                .monospacedDigit()
-                .lineLimit(1)
+                .font(.system(size: 11.5, weight: .semibold))
+                .buttonStyle(.plain)
                 .foregroundStyle(palette.accentColor)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(palette.accentSoftBackground))
                 .fixedSize()
             }
-            .buttonStyle(.plain)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(RoundedRectangle(cornerRadius: 10).fill(palette.accentSoftBackground))
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(RoundedRectangle(cornerRadius: 12).fill(palette.cardBackground))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(palette.borderColor, lineWidth: 0.5))
 
         if let usError = model.betaUserscriptError {
             HStack(spacing: 8) {
                 Image(systemName: "wifi.exclamationmark")
                     .foregroundStyle(palette.warningBadgeText)
-                Text(L10n.text("ScriptCat 实时拉取失败（%@），当前展示内置精选脚本。", usError))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(palette.warningBadgeText)
+                Text(userscriptErrorBannerText(usError))
+                .font(.system(size: 11.5))
+                .foregroundStyle(palette.warningBadgeText)
                 Spacer(minLength: 8)
+                if model.selectedBetaUserscriptSource != .all {
+                    Button("切回全部来源") {
+                        model.fetchBetaUserscripts(
+                            query: userscriptSearchQuery,
+                            sort: selectedUserscriptSort,
+                            source: .all
+                        )
+                    }
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(palette.accentColor)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(palette.cardBackground))
+                    .buttonStyle(.plain)
+                    .disabled(model.isLoadingBetaUserscripts)
+                    .fixedSize()
+                }
                 Button("重试") {
-                    model.loadBetaUserscripts(query: userscriptSearchQuery, sort: selectedUserscriptSort)
+                    model.fetchBetaUserscripts(query: userscriptSearchQuery, sort: selectedUserscriptSort)
                 }
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(palette.warningBadgeText)
@@ -936,7 +1238,9 @@ struct BetaExtensionMarketplaceView: View {
         if visibleScripts.isEmpty && model.isLoadingBetaUserscripts {
             loadingPlaceholderView(
                 title: L10n.text("正在拉取油猴脚本列表…"),
-                subtitle: L10n.text("正在检索 ScriptCat 社区脚本并解析元信息，请稍候。")
+                subtitle: model.selectedBetaUserscriptSource == .all
+                    ? L10n.text("正在并发检索全部公开脚本与样式源并融合结果，请稍候。")
+                    : L10n.text("正在检索 %@ 社区脚本并解析元信息，请稍候。", model.selectedBetaUserscriptSource.title)
             )
         } else if visibleScripts.isEmpty {
             VStack(spacing: 10) {
@@ -946,10 +1250,21 @@ struct BetaExtensionMarketplaceView: View {
                 Text("未找到匹配的油猴脚本")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(palette.primaryText)
-                Text("试试搜索「B站」「知乎」「GitHub」「翻译」，或直接在顶部搜索栏粘贴 ScriptCat / Greasy Fork .user.js 链接回车安装。")
+                Text("试试搜索关键词或网站域名（如「B站」「bilibili.com」「site:github.com」），或在顶部搜索栏粘贴 Greasy Fork / ScriptCat / OpenUserJS / UserStyles.world 链接（.user.js / .user.css）回车安装。")
                     .font(.system(size: 12))
                     .foregroundStyle(palette.secondaryText)
                     .multilineTextAlignment(.center)
+                if model.selectedBetaUserscriptSource != .all {
+                    Button("切回全部来源") {
+                        model.fetchBetaUserscripts(
+                            query: userscriptSearchQuery,
+                            sort: selectedUserscriptSort,
+                            source: .all
+                        )
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 44)
@@ -972,37 +1287,93 @@ struct BetaExtensionMarketplaceView: View {
         }
     }
 
-    // MARK: - 本机 Chrome / Edge 发现视图
+    // MARK: - 本机浏览器扩展发现视图
 
     @ViewBuilder
     private var localDiscoveryContent: some View {
-        let visibleLocal = computeVisibleLocalDiscoveredItems()
+        let localSnapshot = computeLocalDiscoveryListingSnapshot()
+        let visibleLocal = localSnapshot.visibleItems
         let inaccessibleSet = Set(model.betaLocalInaccessibleDirectories)
+        let authorizedPathSet = Set(
+            model.betaMarketplaceSettings.authorizedLocalDirectories.map {
+                URL(fileURLWithPath: $0).standardizedFileURL.path
+            }
+        )
+        let browserCounts = Dictionary(grouping: suggestedLocalBrowserDirectories, by: \.browserName).mapValues(\.count)
+        let unauthorizedCandidates = suggestedLocalBrowserDirectories.filter {
+            !authorizedPathSet.contains($0.directoryURL.standardizedFileURL.path)
+        }
+        let authorizeButtonTitle = model.betaMarketplaceSettings.authorizedLocalDirectories.isEmpty
+            ? L10n.text("授权选择目录…")
+            : L10n.text("添加目录…")
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("本机 Chrome / Edge 扩展按需只读发现")
+                    Text("本机浏览器扩展按需只读发现")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(palette.primaryText)
-                    Text("绝不静默扫描；仅在你显式授权目录后读取清单、自动版本去重并执行四层 Safari 兼容性体检。")
+                    Text("支持 Chrome / Edge / Brave / Arc 等 Chromium 浏览器；绝不静默扫描，仅在你显式授权目录后读取清单并执行四层 Safari 兼容性体检。")
                         .font(.system(size: 11.5))
                         .foregroundStyle(palette.secondaryText)
                 }
                 Spacer()
-                Button {
-                    presentLocalBrowserDirectoryPicker()
-                } label: {
-                    Text(model.betaMarketplaceSettings.authorizedLocalDirectories.isEmpty ? L10n.text("授权选择目录…") : L10n.text("添加目录…"))
-                        .font(.system(size: 12, weight: .semibold))
+                if !suggestedLocalBrowserDirectories.isEmpty {
+                    Menu {
+                        ForEach(suggestedLocalBrowserDirectories) { candidate in
+                            let title = candidateDisplayTitle(candidate, browserCounts: browserCounts)
+                            let isAuthorized = authorizedPathSet.contains(candidate.directoryURL.standardizedFileURL.path)
+                            Button {
+                                presentLocalBrowserDirectoryPicker(
+                                    initialDirectory: candidate.directoryURL,
+                                    suggestedBrowserName: title
+                                )
+                            } label: {
+                                if isAuthorized {
+                                    Label(title, systemImage: "checkmark")
+                                } else {
+                                    Label(title, systemImage: "folder")
+                                }
+                            }
+                        }
+                        Divider()
+                        Button("选择其他目录…") {
+                            presentLocalBrowserDirectoryPicker(
+                                initialDirectory: FileManager.default.homeDirectoryForCurrentUser
+                                    .appendingPathComponent("Library/Application Support", isDirectory: true)
+                            )
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(authorizeButtonTitle)
+                                .font(.system(size: 12, weight: .semibold))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9.5, weight: .bold))
+                        }
                         .foregroundStyle(palette.accentForeground)
-                        .lineLimit(1)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6.5)
                         .background(Capsule().fill(palette.accentColor))
                         .fixedSize()
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                } else {
+                    Button {
+                        presentLocalBrowserDirectoryPicker()
+                    } label: {
+                        Text(authorizeButtonTitle)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(palette.accentForeground)
+                            .lineLimit(1)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6.5)
+                            .background(Capsule().fill(palette.accentColor))
+                            .fixedSize()
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
 
                 if !model.betaMarketplaceSettings.authorizedLocalDirectories.isEmpty {
                     Button {
@@ -1019,6 +1390,44 @@ struct BetaExtensionMarketplaceView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(model.isScanningBetaLocalExtensions)
+                }
+            }
+
+            if !unauthorizedCandidates.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("检测到本机浏览器扩展目录（点击定位授权）")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.secondaryText)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(unauthorizedCandidates) { candidate in
+                                let title = candidateDisplayTitle(candidate, browserCounts: browserCounts)
+                                Button {
+                                    presentLocalBrowserDirectoryPicker(
+                                        initialDirectory: candidate.directoryURL,
+                                        suggestedBrowserName: title
+                                    )
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "folder.badge.plus")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(palette.accentColor)
+                                        Text(verbatim: title)
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(palette.primaryText)
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Capsule().fill(palette.accentSoftBackground))
+                                    .overlay(Capsule().strokeBorder(palette.accentColor.opacity(0.22), lineWidth: 0.5))
+                                    .fixedSize()
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1095,6 +1504,10 @@ struct BetaExtensionMarketplaceView: View {
             .background(RoundedRectangle(cornerRadius: 10).fill(palette.warningBadgeBackground))
         }
 
+        if !localSnapshot.baseFiltered.isEmpty {
+            compatibilityFilterRow(snapshot: localSnapshot, selection: $localDiscoveryCompatibilityFilter)
+        }
+
         if visibleLocal.isEmpty && model.isScanningBetaLocalExtensions {
             loadingPlaceholderView(
                 title: L10n.text("正在扫描已授权本机扩展目录…"),
@@ -1107,13 +1520,20 @@ struct BetaExtensionMarketplaceView: View {
                     .foregroundStyle(palette.tertiaryText)
                 Text(
                     model.betaMarketplaceSettings.authorizedLocalDirectories.isEmpty
-                        ? L10n.text("尚未授权本机 Chrome 或 Edge 扩展目录")
+                        ? L10n.text("尚未授权本机浏览器扩展目录")
                         : (model.betaLocalDiscoveredItems.isEmpty
                            ? L10n.text("在已授权目录中未发现可解析的 Web 扩展")
                            : L10n.text("未找到匹配的本机扩展"))
                 )
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(palette.secondaryText)
+                if !localSnapshot.baseFiltered.isEmpty && localDiscoveryCompatibilityFilter != .all {
+                    Button("查看全部") {
+                        localDiscoveryCompatibilityFilter = .all
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 44)
@@ -1176,6 +1596,14 @@ struct BetaExtensionMarketplaceView: View {
         if trimmed.lowercased().hasPrefix("https://") || trimmed.lowercased().hasPrefix("http://") {
             if BetaUserscriptURLResolver.resolveScriptDownloadURL(trimmed) != nil {
                 model.startInstallBetaUserscript(fromURLString: trimmed)
+            } else if activeChannel == .userscripts,
+                      supportsSiteDomainLookup(model.selectedBetaUserscriptSource),
+                      BetaGreasyForkClient.extractSiteDomainQuery(from: trimmed) != nil {
+                model.fetchBetaUserscripts(
+                    query: trimmed,
+                    sort: selectedUserscriptSort,
+                    source: model.selectedBetaUserscriptSource
+                )
             } else {
                 importLinkInput = trimmed
                 showingImportSheet = true
@@ -1184,12 +1612,12 @@ struct BetaExtensionMarketplaceView: View {
             return
         }
 
-        // 支持直接粘贴本地文件路径（含 ~/ 展开）回车安装油猴脚本或启动四层扩展体检
+        // 支持直接粘贴本地文件路径（含 ~/ 展开）回车安装油猴脚本 / 用户样式或启动四层扩展体检
         if trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") {
             let expanded = (trimmed as NSString).expandingTildeInPath
             if FileManager.default.fileExists(atPath: expanded) {
                 let localURL = URL(fileURLWithPath: expanded)
-                if localURL.lastPathComponent.lowercased().hasSuffix(".user.js") {
+                if BetaUserscriptURLResolver.isSupportedScriptFileExtension(localURL.lastPathComponent) {
                     model.startInstallBetaUserscript(fromLocalFile: localURL)
                 } else {
                     importLinkInput = expanded
@@ -1207,24 +1635,48 @@ struct BetaExtensionMarketplaceView: View {
                 compatibilityFilter = .all
             }
         case .userscripts:
-            model.loadBetaUserscripts(query: trimmed, sort: selectedUserscriptSort)
+            model.fetchBetaUserscripts(query: trimmed, sort: selectedUserscriptSort)
         case .localDiscovery:
             break
         }
     }
 
-    /// 非阻塞异步选择本机 Chrome / Edge 扩展目录（禁止模态 `runModal()` 阻塞主线程）。
-    private func presentLocalBrowserDirectoryPicker() {
+    /// 非阻塞异步选择本机浏览器扩展目录（禁止模态 `runModal()` 阻塞主线程）。
+    private func presentLocalBrowserDirectoryPicker(
+        initialDirectory: URL? = nil,
+        suggestedBrowserName: String? = nil
+    ) {
         let panel = NSOpenPanel()
-        panel.title = L10n.text("选择本机 Chrome / Edge 扩展目录（仅只读发现）")
+        if let suggestedBrowserName, !suggestedBrowserName.isEmpty {
+            panel.title = L10n.text("授权只读发现 %@ 扩展目录", suggestedBrowserName)
+        } else {
+            panel.title = L10n.text("选择本机浏览器扩展目录（仅只读发现）")
+        }
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
-        let chromeDefault = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Google/Chrome/Default/Extensions", isDirectory: true)
-        if FileManager.default.fileExists(atPath: chromeDefault.path) {
-            panel.directoryURL = chromeDefault
+        panel.showsHiddenFiles = true
+
+        let fm = FileManager.default
+        let authorizedPathSet = Set(
+            model.betaMarketplaceSettings.authorizedLocalDirectories.map {
+                URL(fileURLWithPath: $0).standardizedFileURL.path
+            }
+        )
+        let firstUnauthorized = suggestedLocalBrowserDirectories.first {
+            !authorizedPathSet.contains($0.directoryURL.standardizedFileURL.path)
+        }?.directoryURL
+        let appSupport = fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support", isDirectory: true)
+
+        if let initialDirectory, fm.fileExists(atPath: initialDirectory.path) {
+            panel.directoryURL = initialDirectory
+        } else if let firstUnauthorized, fm.fileExists(atPath: firstUnauthorized.path) {
+            panel.directoryURL = firstUnauthorized
+        } else if fm.fileExists(atPath: appSupport.path) {
+            panel.directoryURL = appSupport
         }
+
         let handleResponse: (NSApplication.ModalResponse) -> Void = { response in
             guard response == .OK, let url = panel.url else { return }
             Task { @MainActor in
@@ -1795,12 +2247,12 @@ private struct BetaImportAndCheckSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("粘贴扩展商店、GitHub 发布包或油猴脚本链接")
+                Text("粘贴扩展商店、GitHub 发布包或油猴脚本 / 用户样式链接")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(palette.secondaryText)
                 HStack(spacing: 8) {
                     TextField(
-                        "支持 Chrome / Edge / AMO / GitHub .zip / .xpi / ScriptCat & Greasy Fork .user.js",
+                        "支持 Chrome / Edge / AMO / GitHub / Greasy Fork / OpenUserJS / UserStyles.world（.user.js / .user.css）",
                         text: $linkInput
                     )
                     .textFieldStyle(.roundedBorder)
@@ -1817,10 +2269,10 @@ private struct BetaImportAndCheckSheet: View {
 
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("选择本地扩展包或油猴脚本文件")
+                    Text("选择本地扩展包或油猴脚本 / 用户样式文件")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(palette.primaryText)
-                    Text("自动识别 .crx / .zip / .xpi / 扩展目录（走四层体检）或 .user.js（预览权限后写入脚本库）")
+                    Text("自动识别 .crx / .zip / .xpi / 扩展目录（走四层体检）或 .user.js / .user.css（预览权限后写入脚本库）")
                         .font(.caption2)
                         .foregroundStyle(palette.secondaryText)
                 }
@@ -1837,7 +2289,7 @@ private struct BetaImportAndCheckSheet: View {
             if isInstallingUserscript {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("正在解析并导入油猴脚本，请稍候…")
+                    Text("正在解析并导入脚本或样式，请稍候…")
                         .font(.caption)
                         .foregroundStyle(palette.secondaryText)
                 }
@@ -1907,7 +2359,7 @@ private struct BetaImportAndCheckSheet: View {
             let expanded = (trimmed as NSString).expandingTildeInPath
             if FileManager.default.fileExists(atPath: expanded) {
                 let localURL = URL(fileURLWithPath: expanded)
-                if localURL.lastPathComponent.lowercased().hasSuffix(".user.js") {
+                if BetaUserscriptURLResolver.isSupportedScriptFileExtension(localURL.lastPathComponent) {
                     model.startInstallBetaUserscript(fromLocalFile: localURL) {
                         dismiss()
                     }
@@ -1927,7 +2379,7 @@ private struct BetaImportAndCheckSheet: View {
     /// 非阻塞异步打开本地文件选择器，避免在已打开 Sheet 内执行同步 `runModal()` 阻塞主线程。
     private func presentUnifiedLocalFilePicker() {
         let panel = NSOpenPanel()
-        panel.title = L10n.text("选择扩展包（.crx / .zip / .xpi / 目录）或油猴脚本（.user.js）")
+        panel.title = L10n.text("选择扩展包（.crx / .zip / .xpi / 目录）或脚本样式（.user.js / .user.css）")
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
@@ -1935,12 +2387,13 @@ private struct BetaImportAndCheckSheet: View {
         if let crx = UTType(filenameExtension: "crx") { types.append(crx) }
         if let xpi = UTType(filenameExtension: "xpi") { types.append(xpi) }
         if let js = UTType(filenameExtension: "js") { types.append(js) }
+        if let css = UTType(filenameExtension: "css") { types.append(css) }
         panel.allowedContentTypes = types
 
         let handleResponse: (NSApplication.ModalResponse) -> Void = { response in
             guard response == .OK, let url = panel.url else { return }
             Task { @MainActor in
-                if url.lastPathComponent.lowercased().hasSuffix(".user.js") {
+                if BetaUserscriptURLResolver.isSupportedScriptFileExtension(url.lastPathComponent) {
                     model.startInstallBetaUserscript(fromLocalFile: url) {
                         dismiss()
                     }
@@ -2195,20 +2648,40 @@ private struct BetaUserscriptInstallConfirmSheet: View {
 
     var body: some View {
         let preview = pending.preview
+        let isUserStyle = preview.scriptType == "css"
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: preview.isDowngrade || !preview.highRiskGrants.isEmpty ? "exclamationmark.shield.fill" : "exclamationmark.triangle.fill")
                     .font(.title2)
                     .foregroundStyle(palette.warningBadgeText)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(L10n.text("确认安装油猴脚本「%@」", preview.name))
+                    HStack(spacing: 8) {
+                        Text(
+                            isUserStyle
+                                ? L10n.text("确认安装用户样式「%@」", preview.name)
+                                : L10n.text("确认安装油猴脚本「%@」", preview.name)
+                        )
                         .font(.title3.weight(.semibold))
                         .foregroundStyle(palette.primaryText)
-                    Text(L10n.text("版本 v%@ · 请在写入脚本库前核对以下真实解析出的权限与生效范围。", preview.version.isEmpty ? "1.0" : preview.version))
-                        .font(.callout)
-                        .lineSpacing(2)
-                        .foregroundStyle(palette.secondaryText)
-                        .fixedSize(horizontal: false, vertical: true)
+                        if isUserStyle {
+                            Text("用户样式 (.user.css)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(palette.accentColor)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(palette.accentSoftBackground))
+                                .fixedSize()
+                        }
+                    }
+                    Text(
+                        isUserStyle
+                            ? L10n.text("用户样式（.user.css）· 版本 v%@ · 请在写入脚本库前核对生效站点与覆盖信息。", preview.version.isEmpty ? "1.0" : preview.version)
+                            : L10n.text("版本 v%@ · 请在写入脚本库前核对以下真实解析出的权限、兼容提示与生效范围。", preview.version.isEmpty ? "1.0" : preview.version)
+                    )
+                    .font(.callout)
+                    .lineSpacing(2)
+                    .foregroundStyle(palette.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -2231,6 +2704,26 @@ private struct BetaUserscriptInstallConfirmSheet: View {
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(RoundedRectangle(cornerRadius: 10).fill(preview.isDowngrade ? palette.dangerBadgeFill : palette.warningBadgeBackground))
+                    }
+
+                    if !preview.unsupportedSafariGrants.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "info.circle.fill")
+                                    .foregroundStyle(palette.accentColor)
+                                Text("Safari Userscripts 兼容提醒")
+                                    .font(.callout.weight(.semibold))
+                                    .foregroundStyle(palette.primaryText)
+                            }
+                            Text(L10n.text("该脚本声明了以下 Tampermonkey 专属接口，在 Safari Userscripts 宿主中可能暂不受支持或部分受限：%@", preview.unsupportedSafariGrants.joined(separator: ", ")))
+                                .font(.callout)
+                                .lineSpacing(2)
+                                .foregroundStyle(palette.secondaryText)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(palette.accentSoftBackground))
                     }
 
                     if !preview.highRiskGrants.isEmpty || pending.hasAllSitesMatch {
@@ -2290,8 +2783,13 @@ private struct BetaUserscriptInstallConfirmSheet: View {
                 Spacer()
                 Button("取消", action: onCancel)
                     .buttonStyle(.bordered)
-                Button(preview.willOverwriteExisting ? L10n.text("确认覆盖并安装") : L10n.text("知情并安装脚本"), action: onConfirm)
-                    .buttonStyle(.borderedProminent)
+                Button(
+                    preview.willOverwriteExisting
+                        ? L10n.text("确认覆盖并安装")
+                        : (isUserStyle ? L10n.text("知情并安装样式") : L10n.text("知情并安装脚本")),
+                    action: onConfirm
+                )
+                .buttonStyle(.borderedProminent)
             }
         }
         .padding(20)

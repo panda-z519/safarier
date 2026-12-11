@@ -329,9 +329,11 @@ struct ProfileUserscriptsSection: View {
             }
             .padding(.vertical, 6)
         } else {
-            VStack(spacing: 6) {
-                ForEach(filteredScripts, id: \.filename) { script in
-                    scriptGridCard(script)
+            UserscriptsBoundedScrollArea(maxHeight: 300, fadeBackground: palette.cardBackground) {
+                VStack(spacing: 6) {
+                    ForEach(filteredScripts, id: \.filename) { script in
+                        scriptGridCard(script)
+                    }
                 }
             }
         }

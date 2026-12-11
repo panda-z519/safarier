@@ -7,7 +7,7 @@ import SafarierCore
 /// 浏览器（Runner）进程仅使用无状态入口且绝不直连 GitHub API（防止绕过环境代理泄露真实 IP）。
 @MainActor
 enum AboutAndUpdateController {
-    nonisolated static let fallbackVersion = "1.5.22-beta.3"
+    nonisolated static let fallbackVersion = "1.5.22-beta.4"
     static let notesLimit = 600
 
     /// 当前进程是否从正式 `.app` 应用包启动；开发构建与单元测试运行态返回 `false`。

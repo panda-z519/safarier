@@ -382,7 +382,26 @@ public enum BetaAMOExtensionClient {
     }
 }
 
-// MARK: - 油猴脚本平台（ScriptCat v2 实时接口 + 直链识别 + 精选脚本）
+// MARK: - 油猴脚本与用户样式平台（ScriptCat v2 / Greasy Fork 实时接口 + 全站点直链解析 + 精选脚本）
+
+/// 油猴脚本与网页样式在线检索来源。
+public enum BetaUserscriptSource: String, Codable, Equatable, Hashable, CaseIterable, Sendable {
+    case all
+    case scriptCat
+    case greasyFork
+    case greasyForkCSS
+    case userStylesWorld
+
+    public var title: String {
+        switch self {
+        case .all: return L10n.text("全部来源")
+        case .scriptCat: return L10n.text("ScriptCat 脚本猫")
+        case .greasyFork: return "Greasy Fork"
+        case .greasyForkCSS: return L10n.text("Greasy Fork 样式")
+        case .userStylesWorld: return "UserStyles.world"
+        }
+    }
+}
 
 public enum BetaUserscriptScene: String, Codable, Equatable, Hashable, CaseIterable, Sendable {
     case general
@@ -475,32 +494,58 @@ public struct BetaUserscriptMarketItem: Codable, Equatable, Identifiable, Sendab
 }
 
 public enum BetaUserscriptURLResolver {
+    /// 判断路径或文件名是否具有受支持的用户脚本或用户样式后缀（`.user.js` / `.user.css`）。
+    public static func isSupportedScriptFileExtension(_ pathOrFilename: String) -> Bool {
+        let lower = pathOrFilename.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.hasSuffix(".user.js") || lower.hasSuffix(".user.css")
+    }
+
     public static func isAllowedUserscriptHost(_ host: String) -> Bool {
-        let lower = host.lowercased()
+        var lower = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while lower.hasSuffix(".") {
+            lower.removeLast()
+        }
+        guard !BetaMarketURLResolver.isDisallowedLocalOrPrivateHost(lower) else { return false }
         return lower == "scriptcat.org"
             || lower == "www.scriptcat.org"
             || lower == "greasyfork.org"
+            || lower == "www.greasyfork.org"
+            || lower == "api.greasyfork.org"
             || lower == "update.greasyfork.org"
             || lower == "sleazyfork.org"
+            || lower == "www.sleazyfork.org"
+            || lower == "update.sleazyfork.org"
             || lower == "openuserjs.org"
             || lower == "raw.githubusercontent.com"
             || lower == "gist.githubusercontent.com"
             || lower == "github.com"
+            || lower == "gist.github.com"
             || lower == "gitlab.com"
             || lower == "codeberg.org"
+            || lower == "userstyles.world"
+            || lower == "www.userstyles.world"
     }
 
-    /// 将用户粘贴的油猴脚本详情页或源码直链解析为可安全下载的 HTTPS `.user.js` 地址。
+    /// 将用户粘贴的油猴脚本 / UserCSS 详情页或源码直链解析为可安全下载的 HTTPS `.user.js` / `.user.css` 地址。
     public static func resolveScriptDownloadURL(_ rawInput: String) -> URL? {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let url = URL(string: trimmed),
               BetaMarketURLResolver.isSafeHTTPSURL(url),
-              let host = url.host?.lowercased(),
-              isAllowedUserscriptHost(host),
+              let rawHost = url.host else {
+            return nil
+        }
+        var host = rawHost.lowercased()
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        guard isAllowedUserscriptHost(host),
               !url.path.contains("..") else {
             return nil
         }
+
+        let encodedPath = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? url.path
+        guard !encodedPath.contains("..") else { return nil }
 
         // 1. ScriptCat 详情页：https://scriptcat.org/zh-CN/script-show-page/522 -> /scripts/code/522/script.user.js
         if host == "scriptcat.org" || host == "www.scriptcat.org" {
@@ -510,30 +555,50 @@ public enum BetaUserscriptURLResolver {
                let scriptID = Int(segments[showIdx + 1]), scriptID > 0 {
                 return URL(string: "https://scriptcat.org/scripts/code/\(scriptID)/script.user.js")
             }
-            if url.path.hasSuffix(".user.js") {
+            if isSupportedScriptFileExtension(url.path) {
                 return url
             }
             return nil
         }
 
-        // 2. Greasy Fork 详情页：https://greasyfork.org/zh-CN/scripts/12345-name -> /scripts/12345/code/script.user.js
-        if host == "greasyfork.org" || host == "sleazyfork.org" {
-            if url.path.hasSuffix(".user.js") { return url }
+        // 2. Greasy Fork / Sleazy Fork 详情页及主站 /scripts/<id>/code/... 直链：
+        // 统一改写至官方直出更新域 update.greasyfork.org / update.sleazyfork.org，避免主站 Cloudflare 403 拦截。
+        if host == "greasyfork.org" || host == "www.greasyfork.org"
+            || host == "sleazyfork.org" || host == "www.sleazyfork.org" {
+            let updateHost = (host == "sleazyfork.org" || host == "www.sleazyfork.org")
+                ? "update.sleazyfork.org"
+                : "update.greasyfork.org"
+            let fileSuffix = url.path.lowercased().hasSuffix(".user.css") ? "script.user.css" : "script.user.js"
             let segments = url.path.split(separator: "/").map(String.init)
             if let idx = segments.firstIndex(of: "scripts"), idx + 1 < segments.count {
                 let rawID = segments[idx + 1].split(separator: "-").first.map(String.init) ?? ""
                 if let scriptID = Int(rawID), scriptID > 0 {
-                    return URL(string: "https://\(host)/scripts/\(scriptID)/code/script.user.js")
+                    return URL(string: "https://\(updateHost)/scripts/\(scriptID)/\(fileSuffix)")
                 }
+            }
+            if isSupportedScriptFileExtension(url.path) { return url }
+            return nil
+        }
+
+        // 3. OpenUserJS 详情页：https://openuserjs.org/scripts/<author>/<name> -> /install/<author>/<name>.user.js
+        if host == "openuserjs.org" {
+            if isSupportedScriptFileExtension(url.path) { return url }
+            let segments = encodedPath.split(separator: "/").map(String.init)
+            if segments.count >= 3 && segments[0] == "scripts" && !segments[1].isEmpty && !segments[2].isEmpty {
+                let scriptSlug = segments[2].lowercased().hasSuffix(".user.js") ? segments[2] : "\(segments[2]).user.js"
+                var installComponents = URLComponents()
+                installComponents.scheme = "https"
+                installComponents.host = "openuserjs.org"
+                installComponents.percentEncodedPath = "/install/\(segments[1])/\(scriptSlug)"
+                return installComponents.url
             }
             return nil
         }
 
-        // 3. GitHub 网页版链接处理：基于未解码的 percentEncodedPath 保留 %23 / %3F / %2F 等编码字符，
-        // 自动将 /blob/ 或 /raw/ 转为 raw.githubusercontent.com 直链，放行 /releases/download/ 与 /releases/latest/download/ 直链。
+        // 4. GitHub 网页版链接：基于未解码 percentEncodedPath 保留 %23 / %3F / %2F 等编码字符，
+        // 自动将 /blob/ 或 /raw/ 转为 raw.githubusercontent.com 直链，放行 /releases/download/ 与 /releases/latest/download/ 直链（同时支持 .user.js 与 .user.css）。
         if host == "github.com" {
-            guard url.path.lowercased().hasSuffix(".user.js"),
-                  let encodedPath = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath else {
+            guard isSupportedScriptFileExtension(url.path) else {
                 return nil
             }
             let segments = encodedPath.split(separator: "/").map(String.init)
@@ -553,8 +618,67 @@ public enum BetaUserscriptURLResolver {
             return nil
         }
 
-        // 4. 通用白名单直链（以 .user.js 结尾）
-        if url.path.lowercased().hasSuffix(".user.js") {
+        // 5. GitHub Gist：https://gist.github.com/<user>/<gistID>/raw/.../*.user.{js,css} -> gist.githubusercontent.com
+        if host == "gist.github.com" {
+            guard isSupportedScriptFileExtension(url.path) else { return nil }
+            let segments = encodedPath.split(separator: "/").map(String.init)
+            if segments.count >= 4 && segments[2] == "raw" {
+                var rawComponents = URLComponents()
+                rawComponents.scheme = "https"
+                rawComponents.host = "gist.githubusercontent.com"
+                rawComponents.percentEncodedPath = encodedPath
+                return rawComponents.url
+            }
+            return nil
+        }
+
+        // 6. GitLab：支持 /-/blob/ 自动转换为 /-/raw/，并直接放行 /-/raw/ 直链（.user.js 与 .user.css）
+        if host == "gitlab.com" {
+            guard isSupportedScriptFileExtension(url.path) else { return nil }
+            if let blobRange = encodedPath.range(of: "/-/blob/") {
+                var rawComponents = URLComponents()
+                rawComponents.scheme = "https"
+                rawComponents.host = "gitlab.com"
+                rawComponents.percentEncodedPath = encodedPath.replacingCharacters(in: blobRange, with: "/-/raw/")
+                return rawComponents.url
+            }
+            if encodedPath.contains("/-/raw/") || encodedPath.contains("/raw/") {
+                return url
+            }
+            return nil
+        }
+
+        // 7. Codeberg：支持 /src/branch/ 自动转换为 /raw/branch/，并放行 /raw/branch/ 与 /releases/download/ 直链
+        if host == "codeberg.org" {
+            guard isSupportedScriptFileExtension(url.path) else { return nil }
+            if let srcRange = encodedPath.range(of: "/src/branch/") {
+                var rawComponents = URLComponents()
+                rawComponents.scheme = "https"
+                rawComponents.host = "codeberg.org"
+                rawComponents.percentEncodedPath = encodedPath.replacingCharacters(in: srcRange, with: "/raw/branch/")
+                return rawComponents.url
+            }
+            if encodedPath.contains("/raw/branch/") || encodedPath.contains("/releases/download/") {
+                return url
+            }
+            return nil
+        }
+
+        // 8. UserStyles.world：详情页 /style/<id>(/...) -> /api/style/<id>.user.css，同时放行 /api/style/<id>.user.css 直链
+        if host == "userstyles.world" || host == "www.userstyles.world" {
+            if url.path.lowercased().hasSuffix(".user.css") {
+                return url
+            }
+            let segments = url.path.split(separator: "/").map(String.init)
+            if segments.count >= 2 && segments[0] == "style",
+               let styleID = Int(segments[1]), styleID > 0 {
+                return URL(string: "https://userstyles.world/api/style/\(styleID).user.css")
+            }
+            return nil
+        }
+
+        // 9. 通用白名单直链（以 .user.js 或 .user.css 结尾）
+        if isSupportedScriptFileExtension(url.path) {
             return url
         }
 
@@ -789,7 +913,7 @@ public enum BetaScriptCatClient {
         )
     }
 
-    private static func inferScene(name: String, description: String, tags: [String], matches: [String]) -> BetaUserscriptScene {
+    internal static func inferScene(name: String, description: String, tags: [String], matches: [String]) -> BetaUserscriptScene {
         let text = "\(name) \(description) \(tags.joined(separator: " ")) \(matches.joined(separator: " "))".lowercased()
         if text.contains("bilibili") || text.contains("youtube") || text.contains("视频") || text.contains("弹幕") || text.contains("douyin") || text.contains("vip") {
             return .video
@@ -804,5 +928,427 @@ public enum BetaScriptCatClient {
             return .reading
         }
         return .general
+    }
+}
+
+// MARK: - Greasy Fork 公开 JSON 检索与按站点反查客户端
+
+public enum BetaGreasyForkClient {
+    /// 从用户输入中识别目标网站域名（支持 `site:youtube.com`、`bilibili.com`、`https://www.github.com/...`），
+    /// 自动剥离前导 `www.` 并拒绝本机/私网与纯数字版本号误判。
+    public static func extractSiteDomainQuery(from rawQuery: String) -> String? {
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let candidate: String
+        if trimmed.lowercased().hasPrefix("site:") {
+            candidate = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            candidate = trimmed
+        }
+        guard !candidate.isEmpty,
+              !candidate.contains(where: \.isWhitespace) else {
+            return nil
+        }
+
+        var rawHost: String
+        if candidate.contains("://"), let parsed = URL(string: candidate), let host = parsed.host {
+            rawHost = host
+        } else {
+            let beforeSlash = candidate.split(separator: "/", maxSplits: 1).first.map(String.init) ?? candidate
+            let beforeQuery = beforeSlash.split(separator: "?", maxSplits: 1).first.map(String.init) ?? beforeSlash
+            let beforeFragment = beforeQuery.split(separator: "#", maxSplits: 1).first.map(String.init) ?? beforeQuery
+            if let colonIdx = beforeFragment.firstIndex(of: ":") {
+                rawHost = String(beforeFragment[..<colonIdx])
+            } else {
+                rawHost = beforeFragment
+            }
+        }
+
+        rawHost = rawHost.lowercased()
+        while rawHost.hasSuffix(".") {
+            rawHost.removeLast()
+        }
+        if rawHost.hasPrefix("www.") {
+            let stripped = String(rawHost.dropFirst(4))
+            if stripped.contains(".") {
+                rawHost = stripped
+            }
+        }
+
+        guard !rawHost.isEmpty,
+              rawHost.contains("."),
+              !rawHost.contains(".."),
+              !BetaMarketURLResolver.isDisallowedLocalOrPrivateHost(rawHost) else {
+            return nil
+        }
+
+        let labels = rawHost.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2 else { return nil }
+        for label in labels {
+            guard !label.isEmpty,
+                  label.count <= 63,
+                  label.first != "-",
+                  label.last != "-",
+                  label.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }) else {
+                return nil
+            }
+        }
+        // 顶级域名须为长度 ≥ 2 的纯字母，防止把版本号（如 `1.5.22`）误判为网站域名。
+        guard let tld = labels.last,
+              tld.count >= 2,
+              tld.allSatisfy({ $0.isASCII && $0.isLetter }) else {
+            return nil
+        }
+
+        return rawHost
+    }
+
+    /// 构造 Greasy Fork 公开 JSON 列表与搜索接口地址（支持按语言路径、排序、关键词、`language=css` 样式筛选及目标站点 `site=` 反查）。
+    public static func searchURL(
+        query: String,
+        sort: BetaUserscriptSort = .todayDownload,
+        page: Int = 1,
+        site: String? = nil,
+        language: String? = nil,
+        languageCode: String? = nil
+    ) -> URL? {
+        let langSegment = greasyForkLanguageSegment(for: languageCode ?? BetaAMOExtensionClient.currentAppLanguageCode)
+        var components = URLComponents(string: "https://api.greasyfork.org/\(langSegment)/scripts.json")
+        let sortValue: String
+        switch sort {
+        case .todayDownload: sortValue = "daily_installs"
+        case .totalDownload: sortValue = "total_installs"
+        case .score: sortValue = "ratings"
+        }
+
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "page", value: String(max(1, page))),
+            URLQueryItem(name: "filter_locale", value: "0"),
+            URLQueryItem(name: "sort", value: sortValue),
+        ]
+
+        if let rawLang = language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !rawLang.isEmpty {
+            items.append(URLQueryItem(name: "language", value: rawLang))
+        }
+
+        let resolvedSite: String? = {
+            if let explicit = site, let normalized = extractSiteDomainQuery(from: explicit) {
+                return normalized
+            }
+            return extractSiteDomainQuery(from: query)
+        }()
+
+        if let resolvedSite {
+            items.append(URLQueryItem(name: "site", value: resolvedSite))
+        } else {
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                items.append(URLQueryItem(name: "q", value: trimmed))
+            }
+        }
+        components?.queryItems = items
+        return components?.url
+    }
+
+    /// 解析 Greasy Fork 返回的 JSON 脚本/样式数组，强校验 `code_url` 白名单并采用安全缩写徽章（不请求第三方图标外链）。
+    public static func parseListResponse(
+        from data: Data,
+        isCSS: Bool = false,
+        languageCode: String? = nil
+    ) throws -> [BetaUserscriptMarketItem] {
+        guard let list = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            throw WorkspaceError.invalidExtensionManifest
+        }
+
+        let effectiveLanguage = languageCode ?? BetaAMOExtensionClient.currentAppLanguageCode
+        let paletteHexes = ["#0F766E", "#2563EB", "#D97706", "#7C3AED", "#E11D48", "#0284C7", "#15803D", "#4F46E5"]
+        var result: [BetaUserscriptMarketItem] = []
+        result.reserveCapacity(list.count)
+
+        for (idx, item) in list.enumerated() {
+            guard let scriptID = item["id"] as? Int, scriptID > 0,
+                  let rawName = item["name"] as? String else {
+                continue
+            }
+            let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty,
+                  let rawCodeURL = item["code_url"] as? String,
+                  let codeURL = URL(string: rawCodeURL),
+                  BetaMarketURLResolver.isSafeHTTPSURL(codeURL),
+                  let codeHost = codeURL.host,
+                  BetaUserscriptURLResolver.isAllowedUserscriptHost(codeHost),
+                  !codeURL.path.contains("..") else {
+                continue
+            }
+
+            let desc = (item["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let version = (item["version"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let safeVersion = (version?.isEmpty == false ? version! : "1.0")
+
+            let users = item["users"] as? [[String: Any]]
+            let rawAuthor = (users?.first?["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let author = rawAuthor.isEmpty ? L10n.text("社区作者") : rawAuthor
+
+            let detailPageURL: String? = {
+                guard let raw = item["url"] as? String,
+                      let url = URL(string: raw),
+                      BetaMarketURLResolver.isSafeHTTPSURL(url),
+                      let detailHost = url.host?.lowercased(),
+                      detailHost == "greasyfork.org" || detailHost == "www.greasyfork.org" else {
+                    return nil
+                }
+                return raw
+            }()
+
+            let totalInstalls = (item["total_installs"] as? Int) ?? 0
+            let dailyInstalls = (item["daily_installs"] as? Int) ?? 0
+            let goodRatings = (item["good_ratings"] as? Int) ?? 0
+            let okRatings = (item["ok_ratings"] as? Int) ?? 0
+            let badRatings = (item["bad_ratings"] as? Int) ?? 0
+            let ratingText = formatRating(good: goodRatings, ok: okRatings, bad: badRatings, fanScoreRaw: item["fan_score"])
+
+            let matches = (item["applies_to"] as? [String]) ?? []
+            let inferredScene = BetaScriptCatClient.inferScene(name: name, description: desc, tags: [], matches: matches)
+            let scene: BetaUserscriptScene = (isCSS && inferredScene == .general) ? .reading : inferredScene
+
+            let fallbackDescription = isCSS
+                ? L10n.text("来自 Greasy Fork 社区的网页样式（.user.css）")
+                : L10n.text("来自 Greasy Fork 社区的油猴用户脚本")
+
+            result.append(
+                BetaUserscriptMarketItem(
+                    id: isCSS ? "greasyfork-css:\(scriptID)" : "greasyfork:\(scriptID)",
+                    name: name,
+                    version: safeVersion,
+                    author: author,
+                    sourceLabel: isCSS ? L10n.text("Greasy Fork 样式") : "Greasy Fork",
+                    scene: scene,
+                    descriptionText: desc.isEmpty ? fallbackDescription : desc,
+                    iconSymbol: isCSS ? "CSS" : String(name.prefix(2)).uppercased(),
+                    iconTintHex: paletteHexes[idx % paletteHexes.count],
+                    iconImageURL: nil,
+                    ratingText: ratingText,
+                    installCountText: BetaScriptCatClient.formatInstallCount(totalInstalls, languageCode: effectiveLanguage),
+                    todayInstallText: dailyInstalls > 0 ? "+\(dailyInstalls)" : nil,
+                    matches: Array(matches.prefix(4)),
+                    grants: [],
+                    scriptCodeURL: rawCodeURL,
+                    detailPageURL: detailPageURL
+                )
+            )
+        }
+        return result
+    }
+
+    private static func greasyForkLanguageSegment(for languageCode: String) -> String {
+        let lower = languageCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.hasPrefix("zh") { return "zh-CN" }
+        if lower.hasPrefix("ru") { return "ru" }
+        return "en"
+    }
+
+    private static func formatRating(good: Int, ok: Int, bad: Int, fanScoreRaw: Any?) -> String? {
+        let total = good + ok + bad
+        if total > 0 {
+            let weighted = (Double(good) * 5.0 + Double(ok) * 3.0 + Double(bad) * 1.0) / Double(total)
+            return String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), min(5.0, max(1.0, weighted)))
+        }
+        let parsedFanScore: Double? = {
+            if let num = fanScoreRaw as? Double { return num }
+            if let num = fanScoreRaw as? Int { return Double(num) }
+            if let str = fanScoreRaw as? String { return Double(str.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            return nil
+        }()
+        if let fan = parsedFanScore, fan > 0, fan <= 5.0 {
+            return String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), fan)
+        }
+        return nil
+    }
+}
+
+// MARK: - UserStyles.world 网页样式在线探索与解析客户端
+
+public enum BetaUserStylesWorldClient {
+    private static let maxResultCount = 24
+
+    /// 构造 UserStyles.world 探索与关键词检索地址（`https://userstyles.world/explore`）。
+    public static func searchURL(query: String, page: Int = 1) -> URL? {
+        var components = URLComponents(string: "https://userstyles.world/explore")
+        var items: [URLQueryItem] = []
+        if page > 1 {
+            items.append(URLQueryItem(name: "page", value: String(page)))
+        }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            items.append(URLQueryItem(name: "search", value: trimmed))
+        }
+        if !items.isEmpty {
+            components?.queryItems = items
+        }
+        return components?.url
+    }
+
+    /// 解析 `userstyles.world/explore` 返回的卡片 HTML，按 ID 去重并最多返回前 24 条安全 `.user.css` 条目。
+    /// 仅空数据或非 UTF-8 响应抛错；不含合法卡片的有效 HTML 返回空数组。
+    public static func parseExploreHTML(from data: Data, languageCode: String? = nil) throws -> [BetaUserscriptMarketItem] {
+        guard !data.isEmpty, let html = String(data: data, encoding: .utf8) else {
+            throw WorkspaceError.invalidExtensionManifest
+        }
+
+        let effectiveLanguage = languageCode ?? BetaAMOExtensionClient.currentAppLanguageCode
+        let paletteHexes = ["#7C3AED", "#4F46E5", "#0F766E", "#0284C7", "#D97706", "#E11D48", "#15803D", "#334155"]
+        let cardChunks = html.components(separatedBy: "<div class=\"card")
+        guard cardChunks.count > 1 else {
+            return []
+        }
+
+        var seenIDs = Set<Int>()
+        var result: [BetaUserscriptMarketItem] = []
+        result.reserveCapacity(min(cardChunks.count - 1, maxResultCount))
+
+        for chunk in cardChunks.dropFirst() {
+            if result.count >= maxResultCount { break }
+            guard let matched = extractNameLink(in: chunk),
+                  seenIDs.insert(matched.id).inserted else {
+                continue
+            }
+
+            let decodedName = decodeHTMLEntities(matched.rawTitle).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !decodedName.isEmpty else { continue }
+
+            let codeURLString = "https://userstyles.world/api/style/\(matched.id).user.css"
+            guard let codeURL = URL(string: codeURLString),
+                  BetaMarketURLResolver.isSafeHTTPSURL(codeURL),
+                  let codeHost = codeURL.host,
+                  BetaUserscriptURLResolver.isAllowedUserscriptHost(codeHost) else {
+                continue
+            }
+
+            let detailPageURL: String? = {
+                guard let slug = matched.slug, isSafeSlug(slug) else {
+                    return "https://userstyles.world/style/\(matched.id)"
+                }
+                let candidate = "https://userstyles.world/style/\(matched.id)/\(slug)"
+                guard let url = URL(string: candidate),
+                      BetaMarketURLResolver.isSafeHTTPSURL(url),
+                      !url.path.contains("..") else {
+                    return nil
+                }
+                return candidate
+            }()
+
+            let author: String = {
+                if let rawAuthor = extractFirstGroup(pattern: #"href="/user/[^"]+">([^<]+)</a>"#, in: chunk) {
+                    let decoded = decodeHTMLEntities(rawAuthor).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !decoded.isEmpty { return decoded }
+                }
+                return L10n.text("社区作者")
+            }()
+
+            let viewsCount: Int = {
+                guard let rawViews = extractFirstGroup(pattern: #"data-tooltip="([\d,]+)\s+total views""#, in: chunk) else {
+                    return 0
+                }
+                return Int(rawViews.replacingOccurrences(of: ",", with: "")) ?? 0
+            }()
+
+            let scene = BetaScriptCatClient.inferScene(name: decodedName, description: "", tags: [], matches: [])
+
+            result.append(
+                BetaUserscriptMarketItem(
+                    id: "userstylesworld:\(matched.id)",
+                    name: decodedName,
+                    version: "latest",
+                    author: author,
+                    sourceLabel: "UserStyles.world",
+                    scene: scene,
+                    descriptionText: L10n.text("来自 UserStyles.world 社区的网页主题样式（.user.css）"),
+                    iconSymbol: "CSS",
+                    iconTintHex: paletteHexes[result.count % paletteHexes.count],
+                    iconImageURL: nil,
+                    ratingText: nil,
+                    installCountText: BetaScriptCatClient.formatInstallCount(viewsCount, languageCode: effectiveLanguage),
+                    todayInstallText: nil,
+                    matches: [],
+                    grants: [],
+                    scriptCodeURL: codeURLString,
+                    detailPageURL: detailPageURL
+                )
+            )
+        }
+        return result
+    }
+
+    private static let classBeforeHrefRegex = try? NSRegularExpression(
+        pattern: #"<a\b[^>]*\bclass="[^"]*\bname\b[^"]*"[^>]*\bhref="/style/(\d+)(?:/([^"?#<>]+))?"[^>]*>([^<]+)</a>"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let hrefBeforeClassRegex = try? NSRegularExpression(
+        pattern: #"<a\b[^>]*\bhref="/style/(\d+)(?:/([^"?#<>]+))?"[^>]*\bclass="[^"]*\bname\b[^"]*"[^>]*>([^<]+)</a>"#,
+        options: [.caseInsensitive]
+    )
+
+    private static func extractNameLink(in htmlChunk: String) -> (id: Int, slug: String?, rawTitle: String)? {
+        let nsRange = NSRange(htmlChunk.startIndex..., in: htmlChunk)
+        for regex in [classBeforeHrefRegex, hrefBeforeClassRegex] {
+            guard let regex,
+                  let match = regex.firstMatch(in: htmlChunk, options: [], range: nsRange),
+                  match.numberOfRanges >= 4,
+                  let idRange = Range(match.range(at: 1), in: htmlChunk),
+                  let titleRange = Range(match.range(at: 3), in: htmlChunk),
+                  let styleID = Int(htmlChunk[idRange]), styleID > 0 else {
+                continue
+            }
+            let slug: String?
+            if match.range(at: 2).location != NSNotFound,
+               let slugRange = Range(match.range(at: 2), in: htmlChunk) {
+                slug = String(htmlChunk[slugRange])
+            } else {
+                slug = nil
+            }
+            return (styleID, slug, String(htmlChunk[titleRange]))
+        }
+        return nil
+    }
+
+    private static func extractFirstGroup(pattern: String, in text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let nsRange = NSRange(text.startIndex..., in: text)
+        guard let match = regex.firstMatch(in: text, options: [], range: nsRange),
+              match.numberOfRanges >= 2,
+              let groupRange = Range(match.range(at: 1), in: text) else {
+            return nil
+        }
+        return String(text[groupRange])
+    }
+
+    private static func isSafeSlug(_ slug: String) -> Bool {
+        guard !slug.isEmpty,
+              !slug.contains(".."),
+              !slug.contains("/"),
+              !slug.contains("\\"),
+              !slug.contains(where: \.isWhitespace) else {
+            return false
+        }
+        let lowered = slug.lowercased()
+        return !lowered.contains("%2e%2e") && !lowered.contains("%2f") && !lowered.contains("%5c")
+    }
+
+    private static func decodeHTMLEntities(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&#x27;", with: "'")
+            .replacingOccurrences(of: "&#X27;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&nbsp;", with: " ")
     }
 }

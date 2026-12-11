@@ -113,6 +113,8 @@ final class ManagerModel: ObservableObject {
     @Published var betaOnlineSearchQuery = ""
     @Published var betaOnlineSearchError: String?
     @Published var betaUserscriptItems: [BetaUserscriptMarketItem] = []
+    @Published var selectedBetaUserscriptSource: BetaUserscriptSource = .all
+    @Published var betaUserscriptLoadedSource: BetaUserscriptSource = .all
     @Published var isLoadingBetaUserscripts = false
     @Published var hasLoadedLiveBetaUserscripts = false
     @Published var betaUserscriptLoadedQuery = ""

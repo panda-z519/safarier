@@ -36,7 +36,7 @@ internal actor UserscriptsAsyncGate {
     }
 }
 
-/// 待安装油猴脚本的静态元数据、高危权限声明与覆盖状态预览，供上层安装确认弹窗展示。
+/// 待安装油猴脚本或用户样式（`.user.js` / `.user.css`）的静态元数据、高危权限声明、Safari 兼容提示与覆盖状态预览，供上层安装确认弹窗展示。
 public struct UserscriptInstallPreview: Equatable, Sendable {
     public let name: String
     public let namespace: String?
@@ -57,6 +57,10 @@ public struct UserscriptInstallPreview: Equatable, Sendable {
     public let existingVersion: String?
     /// 当覆盖已有脚本且新版本号低于已有版本号时为 `true`。
     public let isDowngrade: Bool
+    /// 脚本类型：`"js"`（`==UserScript==`）或 `"css"`（`==UserStyle==`）。
+    public let scriptType: String
+    /// 静态识别出的 Tampermonkey 专属且在 Safari Userscripts 宿主中可能暂不受支持的 `GM_*` 接口清单（去重且保留原始大小写）。
+    public let unsupportedSafariGrants: [String]
 
     public init(
         name: String,
@@ -72,7 +76,9 @@ public struct UserscriptInstallPreview: Equatable, Sendable {
         willOverwriteExisting: Bool,
         existingFilename: String?,
         existingVersion: String?,
-        isDowngrade: Bool
+        isDowngrade: Bool,
+        scriptType: String = "js",
+        unsupportedSafariGrants: [String] = []
     ) {
         self.name = name
         self.namespace = namespace
@@ -88,6 +94,8 @@ public struct UserscriptInstallPreview: Equatable, Sendable {
         self.existingFilename = existingFilename
         self.existingVersion = existingVersion
         self.isDowngrade = isDowngrade
+        self.scriptType = scriptType
+        self.unsupportedSafariGrants = unsupportedSafariGrants
     }
 }
 
@@ -198,6 +206,22 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         "window.focus",
     ]
 
+    /// Safari Userscripts 宿主暂未完整实现的 Tampermonkey 专属 `GM_*` 权限集合（小写比对）。
+    public static let unsupportedSafariGrantNames: Set<String> = [
+        "gm_cookie",
+        "gm.cookie",
+        "gm_webrequest",
+        "gm.webrequest",
+        "gm_download",
+        "gm.download",
+        "gm_notification",
+        "gm.notification",
+        "gm_registermenucommand",
+        "gm.registermenucommand",
+        "gm_unregistermenucommand",
+        "gm.unregistermenucommand",
+    ]
+
     /// 统一严格判定某扩展是否为 Safarier 内置原生宿主支持的官方 Userscripts 扩展：
     /// 1. 当 `logicalID` 非空时，仅允许精确命中或锚定前缀命中官方 Bundle ID（阻断第三方或 `chromium:` / `amo:` 扩展同名冒充）；
     /// 2. 仅当 `logicalID` 缺失时（如纯清单静态检查或手动解包导入），要求扩展名称精确命中官方白名单，不再使用宽松子串匹配。
@@ -240,12 +264,29 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
     }
     public func loadAllScripts() throws -> [ParsedUserscriptFile] { try store.loadAllScripts() }
 
-    /// 解析候选 `.user.js` 油猴脚本的元数据、高危权限声明及与当前脚本库的覆盖关系（纯只读，绝不创建目录或改写配置）。
+    /// 解析候选 `.user.js` / `.user.css` 油猴脚本或样式的元数据、高危权限声明、Safari `GM_*` 兼容提示及覆盖关系（纯只读，绝不创建目录或改写配置）。
     public func previewUserscript(content: String, maxBytes: Int = 5 * 1024 * 1024) throws -> UserscriptInstallPreview {
         let preview = try validateInstallableUserscript(content: content, maxBytes: maxBytes)
         let connects = preview.rawMetadata["connect"] ?? []
         let highRiskGrants = preview.grants.filter {
             Self.highRiskGrantNames.contains($0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        }
+        let unsupportedSafariGrants: [String]
+        if preview.type == "css" {
+            unsupportedSafariGrants = []
+        } else {
+            var seenLower = Set<String>()
+            var matched: [String] = []
+            for rawGrant in preview.grants {
+                let trimmed = rawGrant.trimmingCharacters(in: .whitespacesAndNewlines)
+                let lowered = trimmed.lowercased()
+                guard Self.unsupportedSafariGrantNames.contains(lowered),
+                      seenLower.insert(lowered).inserted else {
+                    continue
+                }
+                matched.append(trimmed)
+            }
+            unsupportedSafariGrants = matched
         }
 
         let existing: ParsedUserscriptFile? = try? store.withReadOnlyLock {
@@ -275,12 +316,14 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
             willOverwriteExisting: existing != nil,
             existingFilename: existing?.filename,
             existingVersion: existing?.version,
-            isDowngrade: isDowngrade
+            isDowngrade: isDowngrade,
+            scriptType: preview.type,
+            unsupportedSafariGrants: unsupportedSafariGrants
         )
     }
 
-    /// 校验并原子安装（或按同一身份原地升级）一条 `.user.js` 油猴脚本至当前工作区脚本目录：
-    /// - 强制校验必填 `@name` 元数据，杜绝缺名脚本按占位名互相覆写；
+    /// 校验并原子安装（或按同一身份原地升级）一条 `.user.js` / `.user.css` 油猴脚本或用户样式至当前工作区脚本目录：
+    /// - 自动识别 `==UserScript==`（`.user.js`）与 `==UserStyle==`（`.user.css`），均强制校验必填 `@name` 元数据，杜绝缺名脚本按占位名互相覆写；
     /// - 当用户尚未显式配置外部 `saveLocationPath` 时，直接落盘至 Safarier 私有隔离默认目录 `userscripts/`，
     ///   绝不未经用户确认就将 `saveLocationPath` 隐式劫持改写为原版 Safari 或 iCloud 目录；
     /// - 写入成功后自动清理其全局禁用旧记录并广播跨进程配置刷新。
@@ -311,7 +354,7 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
                 targetFilename = try store.allocateFilenameUnlocked(
                     name: preview.name,
                     namespace: preview.namespace,
-                    type: "js",
+                    type: preview.type,
                     in: dir
                 )
             }
@@ -337,11 +380,19 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         guard !utf8Data.isEmpty, utf8Data.count <= maxBytes else {
             throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: L10n.text("脚本内容为空或超出 5 MB 安全上限")])
         }
-        let summary = UserscriptParser.parseMetadataSummary(from: content, isCSS: false)
-        guard content.contains("==UserScript=="),
-              content.contains("==/UserScript=="),
+        let isCSS = UserscriptParser.detectIsCSS(content)
+        let expectedStartMarker = isCSS ? "==UserStyle==" : "==UserScript=="
+        let expectedEndMarker = isCSS ? "==/UserStyle==" : "==/UserScript=="
+        let expectedType = isCSS ? "css" : "js"
+        let candidateFilename = isCSS ? "candidate.user.css" : "candidate.user.js"
+        let summary = UserscriptParser.parseMetadataSummary(from: content, isCSS: isCSS)
+        guard content.contains(expectedStartMarker),
+              content.contains(expectedEndMarker),
               !summary.metadata.isEmpty else {
-            throw CocoaError(.fileReadCorruptFile, userInfo: [NSLocalizedDescriptionKey: L10n.text("不是有效的油猴脚本（缺少 // ==UserScript== 元数据头）")])
+            throw CocoaError(
+                .fileReadCorruptFile,
+                userInfo: [NSLocalizedDescriptionKey: L10n.text("不是有效的油猴脚本或样式（缺少 ==UserScript== / ==UserStyle== 元数据头）")]
+            )
         }
         guard let declaredName = summary.name?.trimmingCharacters(in: .whitespacesAndNewlines),
               !declaredName.isEmpty else {
@@ -349,11 +400,14 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         }
         guard let preview = UserscriptParser.parse(
             content: content,
-            filename: "candidate.user.js",
-            fileURL: URL(fileURLWithPath: "/candidate.user.js"),
+            filename: candidateFilename,
+            fileURL: URL(fileURLWithPath: "/\(candidateFilename)"),
             lastModified: Date()
-        ), preview.type == "js" else {
-            throw CocoaError(.fileReadCorruptFile, userInfo: [NSLocalizedDescriptionKey: L10n.text("不是有效的油猴脚本（缺少 // ==UserScript== 元数据头）")])
+        ), preview.type == expectedType else {
+            throw CocoaError(
+                .fileReadCorruptFile,
+                userInfo: [NSLocalizedDescriptionKey: L10n.text("不是有效的油猴脚本或样式（缺少 ==UserScript== / ==UserStyle== 元数据头）")]
+            )
         }
         return preview
     }

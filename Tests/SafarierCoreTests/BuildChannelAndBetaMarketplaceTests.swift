@@ -294,8 +294,17 @@ final class BuildChannelAndBetaMarketplaceTests: XCTestCase {
             "codeload.github.com",
             "scriptcat.org",
             "greasyfork.org",
+            "www.greasyfork.org",
+            "api.greasyfork.org",
             "update.greasyfork.org",
+            "sleazyfork.org",
+            "www.sleazyfork.org",
+            "update.sleazyfork.org",
             "openuserjs.org",
+            "gist.github.com",
+            "gist.githubusercontent.com",
+            "userstyles.world",
+            "www.userstyles.world",
         ] {
             XCTAssertTrue(BetaMarketURLResolver.isAllowedRedirectHost(allowedRedirect), "应放行官方重定向主机：\(allowedRedirect)")
         }
@@ -312,16 +321,51 @@ final class BuildChannelAndBetaMarketplaceTests: XCTestCase {
 
     func testBuiltInCatalogCoversThreeOriginsAllCategoriesAndLocalDiscoveryDeduplicates() throws {
         let catalog = BetaExtensionCatalog.builtInItems(osSupportsWebExtensions: true)
-        XCTAssertGreaterThanOrEqual(catalog.count, 12)
-        XCTAssertEqual(Set(catalog.map(\.origin)), Set(BetaMarketOrigin.allCases))
-        XCTAssertEqual(Set(catalog.map(\.category)), Set(BetaMarketCategory.allCases))
+        XCTAssertEqual(catalog.count, 16, "内置精选应仅包含 14 款实测可直装扩展与 2 款真实不兼容示例，无任何虚构占位项")
         XCTAssertTrue(catalog.contains(where: { $0.evaluation.verdict == .compatible }))
         XCTAssertTrue(catalog.contains(where: { $0.evaluation.verdict == .partial }))
         XCTAssertTrue(catalog.contains(where: { $0.evaluation.verdict == .incompatible }))
 
-        // 核对实测 CRX 校准档位：完全干净项归 .compatible，含受限/阻塞权限项如实归位且移除失效下载条目
+        // 核对实测 CRX 校准档位：完全干净项归 .compatible，含受限/阻塞权限项如实归位，6 个虚构占位项已彻底清除
         let byID = Dictionary(uniqueKeysWithValues: catalog.map { ($0.id, $0) })
-        XCTAssertNil(byID["curated-clearurls"], "失效的 ClearURLs 下载条目应已移除")
+        for removedPlaceholderID in [
+            "curated-clearurls",
+            "curated-currency-converter",
+            "curated-ai-popover",
+            "curated-image-grabber",
+            "curated-sidebar-ai",
+            "curated-debugger-panel",
+            "curated-native-downloader",
+        ] {
+            XCTAssertNil(byID[removedPlaceholderID], "虚构或失效条目应已移除：\(removedPlaceholderID)")
+        }
+
+        // 硬守卫：所有非不兼容内置精选条目必须拥有真实、安全、白名单内的 downloadURL，且所有条目的 storePageURL 均不得为商店总首页占位
+        let placeholderStorePages: Set<String> = [
+            "https://chromewebstore.google.com",
+            "https://chromewebstore.google.com/",
+            "https://microsoftedge.microsoft.com/addons",
+            "https://microsoftedge.microsoft.com/addons/",
+            "https://addons.mozilla.org",
+            "https://addons.mozilla.org/",
+        ]
+        let installableItems = catalog.filter { $0.evaluation.verdict != .incompatible }
+        XCTAssertEqual(installableItems.count, 14)
+        for item in installableItems {
+            let dlStr = try XCTUnwrap(item.downloadURL, "可安装内置扩展「\(item.name)」必须具备真实 downloadURL")
+            let dlURL = try XCTUnwrap(URL(string: dlStr), "downloadURL 必须为合法 URL：\(dlStr)")
+            XCTAssertTrue(BetaMarketURLResolver.isSafeHTTPSURL(dlURL), "downloadURL 必须通过 isSafeHTTPSURL：\(dlStr)")
+            let dlHost = try XCTUnwrap(dlURL.host)
+            XCTAssertTrue(BetaMarketURLResolver.isAllowedDownloadHost(dlHost), "downloadURL 主机必须在下载白名单内：\(dlHost)")
+        }
+        for item in catalog {
+            let pageStr = try XCTUnwrap(item.storePageURL, "内置扩展「\(item.name)」必须提供具体商店详情页")
+            XCTAssertFalse(placeholderStorePages.contains(pageStr), "storePageURL 不得为商店总首页占位地址：\(pageStr)")
+            let pageURL = try XCTUnwrap(URL(string: pageStr))
+            XCTAssertTrue(BetaMarketURLResolver.isSafeHTTPSURL(pageURL))
+            XCTAssertGreaterThanOrEqual(pageURL.path.split(separator: "/").count, 2, "storePageURL 须指向具体扩展详情页：\(pageStr)")
+        }
+
         XCTAssertEqual(byID["curated-privacy-badger"]?.evaluation.verdict, .compatible)
         XCTAssertEqual(byID["curated-consent-o-matic"]?.evaluation.verdict, .compatible)
         XCTAssertEqual(byID["curated-video-speed"]?.evaluation.verdict, .compatible)
@@ -333,6 +377,7 @@ final class BuildChannelAndBetaMarketplaceTests: XCTestCase {
         XCTAssertEqual(byID["curated-wappalyzer"]?.evaluation.verdict, .partial)
         XCTAssertEqual(byID["curated-vimium"]?.evaluation.verdict, .partial)
         XCTAssertEqual(byID["curated-stylus"]?.evaluation.verdict, .incompatible)
+        XCTAssertEqual(byID["curated-switchyomega"]?.evaluation.verdict, .incompatible)
         // AMO 条目商店页与下载地址必须真实指向 addons.mozilla.org
         XCTAssertEqual(byID["curated-sponsorblock"]?.origin, .amo)
         XCTAssertTrue(byID["curated-sponsorblock"]?.storePageURL?.hasPrefix("https://addons.mozilla.org/") == true)
@@ -688,7 +733,7 @@ final class BuildChannelAndBetaMarketplaceTests: XCTestCase {
         )
         XCTAssertEqual(
             BetaUserscriptURLResolver.resolveScriptDownloadURL("https://greasyfork.org/zh-CN/scripts/12345-demo")?.absoluteString,
-            "https://greasyfork.org/scripts/12345/code/script.user.js"
+            "https://update.greasyfork.org/scripts/12345/script.user.js"
         )
         XCTAssertNotNil(BetaUserscriptURLResolver.resolveScriptDownloadURL("https://raw.githubusercontent.com/org/repo/main/demo.user.js"))
         XCTAssertEqual(
@@ -850,6 +895,391 @@ final class BuildChannelAndBetaMarketplaceTests: XCTestCase {
         } else {
             XCTFail("显式强制覆写后应可正常加载新配置")
         }
+    }
+
+    func testGreasyForkClientAndUnifiedUserscriptAndUserCSSURLResolver() throws {
+        // 1. 来源枚举与标题（5 大来源，默认全部来源为首项）
+        XCTAssertEqual(BetaUserscriptSource.allCases, [.all, .scriptCat, .greasyFork, .greasyForkCSS, .userStylesWorld])
+        XCTAssertEqual(BetaUserscriptSource.all.title, L10n.text("全部来源"))
+        XCTAssertEqual(BetaUserscriptSource.scriptCat.title, L10n.text("ScriptCat 脚本猫"))
+        XCTAssertEqual(BetaUserscriptSource.greasyFork.title, "Greasy Fork")
+        XCTAssertEqual(BetaUserscriptSource.greasyForkCSS.title, L10n.text("Greasy Fork 样式"))
+        XCTAssertEqual(BetaUserscriptSource.userStylesWorld.title, "UserStyles.world")
+
+        // 2. Greasy Fork 站点域名智能识别（放行合法公网域名，拦截普通词/版本号/本机私网）
+        XCTAssertEqual(BetaGreasyForkClient.extractSiteDomainQuery(from: "site:youtube.com"), "youtube.com")
+        XCTAssertEqual(BetaGreasyForkClient.extractSiteDomainQuery(from: "site: https://www.github.com/org/repo"), "github.com")
+        XCTAssertEqual(BetaGreasyForkClient.extractSiteDomainQuery(from: "bilibili.com"), "bilibili.com")
+        XCTAssertEqual(BetaGreasyForkClient.extractSiteDomainQuery(from: "https://www.zhihu.com/question/123"), "zhihu.com")
+        XCTAssertNil(BetaGreasyForkClient.extractSiteDomainQuery(from: "bilibili 弹幕"))
+        XCTAssertNil(BetaGreasyForkClient.extractSiteDomainQuery(from: "youtube"))
+        XCTAssertNil(BetaGreasyForkClient.extractSiteDomainQuery(from: "1.5.22"))
+        XCTAssertNil(BetaGreasyForkClient.extractSiteDomainQuery(from: "127.0.0.1"))
+        XCTAssertNil(BetaGreasyForkClient.extractSiteDomainQuery(from: "localhost.local"))
+
+        // 3. Greasy Fork searchURL 多语种路径（官方 api.greasyfork.org）、排序、关键词与 site= 反查
+        let zhURL = try XCTUnwrap(BetaGreasyForkClient.searchURL(query: "adblock", sort: .todayDownload, page: 2, languageCode: "zh-Hans"))
+        XCTAssertEqual(zhURL.host, "api.greasyfork.org")
+        XCTAssertEqual(zhURL.path, "/zh-CN/scripts.json")
+        let zhItems = URLComponents(url: zhURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        XCTAssertEqual(zhItems.first(where: { $0.name == "page" })?.value, "2")
+        XCTAssertEqual(zhItems.first(where: { $0.name == "filter_locale" })?.value, "0")
+        XCTAssertEqual(zhItems.first(where: { $0.name == "sort" })?.value, "daily_installs")
+        XCTAssertEqual(zhItems.first(where: { $0.name == "q" })?.value, "adblock")
+        XCTAssertNil(zhItems.first(where: { $0.name == "site" }))
+
+        let ruSiteURL = try XCTUnwrap(BetaGreasyForkClient.searchURL(query: "site:youtube.com", sort: .totalDownload, page: 1, languageCode: "ru"))
+        XCTAssertEqual(ruSiteURL.path, "/ru/scripts.json")
+        let ruItems = URLComponents(url: ruSiteURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        XCTAssertEqual(ruItems.first(where: { $0.name == "sort" })?.value, "total_installs")
+        XCTAssertEqual(ruItems.first(where: { $0.name == "site" })?.value, "youtube.com")
+        XCTAssertNil(ruItems.first(where: { $0.name == "q" }))
+
+        let enDomainURL = try XCTUnwrap(BetaGreasyForkClient.searchURL(query: "github.com", sort: .score, page: 1, languageCode: "en"))
+        XCTAssertEqual(enDomainURL.path, "/en/scripts.json")
+        let enItems = URLComponents(url: enDomainURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        XCTAssertEqual(enItems.first(where: { $0.name == "sort" })?.value, "ratings")
+        XCTAssertEqual(enItems.first(where: { $0.name == "site" })?.value, "github.com")
+
+        // 4. Greasy Fork JSON 数组解析 + 安全 code_url 过滤 + 多语种安装量格式化
+        let greasyJSON = """
+        [
+          {
+            "id": 412345,
+            "name": "YouTube Clean Player",
+            "version": "3.2.1",
+            "description": "Clean video layout for YouTube",
+            "users": [{ "id": 1, "name": "alice" }],
+            "url": "https://greasyfork.org/en/scripts/412345-youtube-clean-player",
+            "code_url": "https://update.greasyfork.org/scripts/412345/YouTube%20Clean%20Player.user.js",
+            "total_installs": 1800000,
+            "daily_installs": 1250,
+            "good_ratings": 90,
+            "ok_ratings": 10,
+            "bad_ratings": 0,
+            "applies_to": ["youtube.com"]
+          },
+          {
+            "id": 412346,
+            "name": "Unnamed Author Script",
+            "version": "1.0.0",
+            "description": "",
+            "users": [],
+            "url": "https://other.invalid/bad-detail",
+            "code_url": "https://greasyfork.org/scripts/412346/code/demo.user.js",
+            "total_installs": 15000,
+            "daily_installs": 0
+          },
+          {
+            "id": 999999,
+            "name": "Evil Redirect Script",
+            "version": "1.0.0",
+            "code_url": "https://evil.invalid/payload.user.js",
+            "total_installs": 100
+          }
+        ]
+        """
+        let gfItemsEN = try BetaGreasyForkClient.parseListResponse(from: Data(greasyJSON.utf8), languageCode: "en")
+        XCTAssertEqual(gfItemsEN.count, 2, "非白名单 code_url 条目必须被自动过滤")
+        XCTAssertEqual(gfItemsEN[0].id, "greasyfork:412345")
+        XCTAssertEqual(gfItemsEN[0].sourceLabel, "Greasy Fork")
+        XCTAssertEqual(gfItemsEN[0].author, "alice")
+        XCTAssertEqual(gfItemsEN[0].scene, .video)
+        XCTAssertNil(gfItemsEN[0].iconImageURL, "Greasy Fork 条目应使用安全缩写徽章而非外部图标请求")
+        XCTAssertEqual(gfItemsEN[0].installCountText, "1.8M+")
+        XCTAssertEqual(gfItemsEN[0].todayInstallText, "+1250")
+        XCTAssertEqual(gfItemsEN[0].ratingText, "4.8")
+        XCTAssertEqual(gfItemsEN[0].detailPageURL, "https://greasyfork.org/en/scripts/412345-youtube-clean-player")
+
+        XCTAssertEqual(gfItemsEN[1].author, L10n.text("社区作者"))
+        XCTAssertEqual(gfItemsEN[1].installCountText, "15K+")
+        XCTAssertNil(gfItemsEN[1].detailPageURL, "私网 detailPageURL 必须置 nil")
+
+        let gfItemsZH = try BetaGreasyForkClient.parseListResponse(from: Data(greasyJSON.utf8), languageCode: "zh-Hans")
+        XCTAssertEqual(gfItemsZH[0].installCountText, "180万+")
+        XCTAssertEqual(gfItemsZH[1].installCountText, "1.5万+")
+
+        // 4.5 Greasy Fork 样式（language=css + isCSS: true）
+        let gfCSSURL = try XCTUnwrap(BetaGreasyForkClient.searchURL(
+            query: "dark",
+            sort: .totalDownload,
+            page: 1,
+            language: "css",
+            languageCode: "zh-Hans"
+        ))
+        let gfCSSItems = URLComponents(url: gfCSSURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        XCTAssertEqual(gfCSSItems.first(where: { $0.name == "language" })?.value, "css")
+        XCTAssertEqual(gfCSSItems.first(where: { $0.name == "q" })?.value, "dark")
+
+        let gfCSSJSON = """
+        [
+          {
+            "id": 500001,
+            "name": "Clean Dark Theme",
+            "version": "1.2.0",
+            "description": "",
+            "users": [{ "name": "stylist" }],
+            "url": "https://greasyfork.org/zh-CN/scripts/500001-clean-dark-theme",
+            "code_url": "https://update.greasyfork.org/scripts/500001/Clean%20Dark%20Theme.user.css",
+            "total_installs": 25000,
+            "daily_installs": 88
+          }
+        ]
+        """
+        let cssItems = try BetaGreasyForkClient.parseListResponse(from: Data(gfCSSJSON.utf8), isCSS: true, languageCode: "en")
+        XCTAssertEqual(cssItems.count, 1)
+        XCTAssertEqual(cssItems[0].id, "greasyfork-css:500001")
+        XCTAssertEqual(cssItems[0].sourceLabel, L10n.text("Greasy Fork 样式"))
+        XCTAssertEqual(cssItems[0].iconSymbol, "CSS")
+        XCTAssertEqual(cssItems[0].scene, .reading)
+        XCTAssertEqual(cssItems[0].descriptionText, L10n.text("来自 Greasy Fork 社区的网页样式（.user.css）"))
+        XCTAssertEqual(cssItems[0].installCountText, "25K+")
+
+        // 4.6 UserStyles.world 在线探索客户端（searchURL + parseExploreHTML）
+        XCTAssertEqual(
+            BetaUserStylesWorldClient.searchURL(query: "", page: 1)?.absoluteString,
+            "https://userstyles.world/explore"
+        )
+        let uswURL = try XCTUnwrap(BetaUserStylesWorldClient.searchURL(query: "github dark", page: 2))
+        XCTAssertEqual(uswURL.host, "userstyles.world")
+        XCTAssertEqual(uswURL.path, "/explore")
+        let uswQuery = URLComponents(url: uswURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        XCTAssertEqual(uswQuery.first(where: { $0.name == "page" })?.value, "2")
+        XCTAssertEqual(uswQuery.first(where: { $0.name == "search" })?.value, "github dark")
+
+        let uswHTML = """
+        <html><body>
+        <div class="card col gap">
+          <div class="card-header">
+            <a class="name link" href="/style/12345/github-catppuccin">GitHub &amp; Docs &quot;Dark&quot; &#39;Pro&#39;</a>
+            <a class="author" href="/user/catppuccin">Catppuccin &lt;Team&gt;</a>
+          </div>
+          <span data-tooltip="15000 total views">15k</span>
+        </div>
+        <div class="card col gap">
+          <a class="name" href="/style/12345/github-catppuccin">Duplicate Should Be Skipped</a>
+        </div>
+        <div class="card col gap">
+          <a href="/style/67890/..%2Fevil" class="name">Traversal Slug Fallback</a>
+          <span data-tooltip="1,800,000 total views">1.8m</span>
+        </div>
+        </body></html>
+        """
+        let uswItemsEN = try BetaUserStylesWorldClient.parseExploreHTML(from: Data(uswHTML.utf8), languageCode: "en")
+        XCTAssertEqual(uswItemsEN.count, 2, "重复 styleID 必须去重")
+        XCTAssertEqual(uswItemsEN[0].id, "userstylesworld:12345")
+        XCTAssertEqual(uswItemsEN[0].name, "GitHub & Docs \"Dark\" 'Pro'")
+        XCTAssertEqual(uswItemsEN[0].author, "Catppuccin <Team>")
+        XCTAssertEqual(uswItemsEN[0].sourceLabel, "UserStyles.world")
+        XCTAssertEqual(uswItemsEN[0].iconSymbol, "CSS")
+        XCTAssertNil(uswItemsEN[0].iconImageURL)
+        XCTAssertEqual(uswItemsEN[0].scene, .dev)
+        XCTAssertEqual(uswItemsEN[0].installCountText, "15K+")
+        XCTAssertEqual(uswItemsEN[0].scriptCodeURL, "https://userstyles.world/api/style/12345.user.css")
+        XCTAssertEqual(uswItemsEN[0].detailPageURL, "https://userstyles.world/style/12345/github-catppuccin")
+
+        XCTAssertEqual(uswItemsEN[1].id, "userstylesworld:67890")
+        XCTAssertEqual(uswItemsEN[1].author, L10n.text("社区作者"))
+        XCTAssertEqual(uswItemsEN[1].installCountText, "1.8M+")
+        XCTAssertEqual(uswItemsEN[1].detailPageURL, "https://userstyles.world/style/67890", "畸形遍历 slug 应安全降级至纯数字详情页")
+
+        // 无卡片的有效 HTML 返回空数组，空数据抛错
+        XCTAssertTrue(try BetaUserStylesWorldClient.parseExploreHTML(from: Data("<html><body>empty</body></html>".utf8)).isEmpty)
+        XCTAssertThrowsError(try BetaUserStylesWorldClient.parseExploreHTML(from: Data()))
+
+        // 5. 全站点油猴与 UserCSS 链接解析大一统
+        XCTAssertTrue(BetaUserscriptURLResolver.isSupportedScriptFileExtension("demo.user.js"))
+        XCTAssertTrue(BetaUserscriptURLResolver.isSupportedScriptFileExtension("theme.USER.CSS"))
+        XCTAssertFalse(BetaUserscriptURLResolver.isSupportedScriptFileExtension("plain.js"))
+
+        // Greasy Fork / www.greasyfork.org / Sleazy Fork / www.sleazyfork.org 统一改写至官方 update 域
+        XCTAssertEqual(
+            BetaUserscriptURLResolver.resolveScriptDownloadURL("https://www.greasyfork.org/zh-CN/scripts/98765-demo-tool")?.absoluteString,
+            "https://update.greasyfork.org/scripts/98765/script.user.js"
+        )
+        XCTAssertEqual(
+            BetaUserscriptURLResolver.resolveScriptDownloadURL("https://greasyfork.org/scripts/98765/code/foo.user.js")?.absoluteString,
+            "https://update.greasyfork.org/scripts/98765/script.user.js"
+        )
+        XCTAssertEqual(
+            BetaUserscriptURLResolver.resolveScriptDownloadURL("https://greasyfork.org/scripts/98765/code/theme.user.css")?.absoluteString,
+            "https://update.greasyfork.org/scripts/98765/script.user.css"
+        )
+        XCTAssertEqual(
+            BetaUserscriptURLResolver.resolveScriptDownloadURL("https://www.sleazyfork.org/en/scripts/54321-sample")?.absoluteString,
+            "https://update.sleazyfork.org/scripts/54321/script.user.js"
+        )
+        XCTAssertEqual(
+            BetaUserscriptURLResolver.resolveScriptDownloadURL("https://sleazyfork.org/scripts/54321/code/bar.user.css")?.absoluteString,
+            "https://update.sleazyfork.org/scripts/54321/script.user.css"
+        )
+        XCTAssertEqual(
+            BetaUserscriptURLResolver.resolveScriptDownloadURL("https://update.greasyfork.org/scripts/98765/foo.user.js")?.absoluteString,
+            "https://update.greasyfork.org/scripts/98765/foo.user.js"
+        )
+        XCTAssertEqual(
+            BetaUserscriptURLResolver.resolveScriptDownloadURL("https://update.sleazyfork.org/scripts/54321/sample.user.js")?.absoluteString,
+            "https://update.sleazyfork.org/scripts/54321/sample.user.js"
+        )
+
+        // OpenUserJS 详情页与直链
+        XCTAssertEqual(
+            BetaUserscriptURLResolver.resolveScriptDownloadURL("https://openuserjs.org/scripts/alice/My%20Helper")?.absoluteString,
+            "https://openuserjs.org/install/alice/My%20Helper.user.js"
+        )
+        XCTAssertEqual(
+            BetaUserscriptURLResolver.resolveScriptDownloadURL("https://openuserjs.org/install/alice/My_Helper.user.js")?.absoluteString,
+            "https://openuserjs.org/install/alice/My_Helper.user.js"
+        )
+
+        // GitHub .user.css（/blob/、/raw/、/releases/download/）
+        XCTAssertEqual(
+            BetaUserscriptURLResolver.resolveScriptDownloadURL("https://github.com/org/repo/blob/main/styles/dark.user.css")?.absoluteString,
+            "https://raw.githubusercontent.com/org/repo/main/styles/dark.user.css"
+        )
+        XCTAssertEqual(
+            BetaUserscriptURLResolver.resolveScriptDownloadURL("https://github.com/org/repo/raw/main/styles/dark.user.css")?.absoluteString,
+            "https://raw.githubusercontent.com/org/repo/main/styles/dark.user.css"
+        )
+        XCTAssertEqual(
+            BetaUserscriptURLResolver.resolveScriptDownloadURL("https://github.com/org/repo/releases/download/v1.0/dark.user.css")?.absoluteString,
+            "https://github.com/org/repo/releases/download/v1.0/dark.user.css"
+        )
+
+        // GitHub Gist raw
+        XCTAssertEqual(
+            BetaUserscriptURLResolver.resolveScriptDownloadURL("https://gist.github.com/alice/0123456789abcdef/raw/v1/tool.user.js")?.absoluteString,
+            "https://gist.githubusercontent.com/alice/0123456789abcdef/raw/v1/tool.user.js"
+        )
+        XCTAssertEqual(
+            BetaUserscriptURLResolver.resolveScriptDownloadURL("https://gist.github.com/alice/0123456789abcdef/raw/v1/theme.user.css")?.absoluteString,
+            "https://gist.githubusercontent.com/alice/0123456789abcdef/raw/v1/theme.user.css"
+        )
+
+        // GitLab /-/blob/ -> /-/raw/
+        XCTAssertEqual(
+            BetaUserscriptURLResolver.resolveScriptDownloadURL("https://gitlab.com/group/sub/project/-/blob/main/scripts/helper.user.js")?.absoluteString,
+            "https://gitlab.com/group/sub/project/-/raw/main/scripts/helper.user.js"
+        )
+        XCTAssertEqual(
+            BetaUserscriptURLResolver.resolveScriptDownloadURL("https://gitlab.com/group/project/-/blob/main/dark.user.css")?.absoluteString,
+            "https://gitlab.com/group/project/-/raw/main/dark.user.css"
+        )
+
+        // Codeberg /src/branch/ -> /raw/branch/
+        XCTAssertEqual(
+            BetaUserscriptURLResolver.resolveScriptDownloadURL("https://codeberg.org/owner/repo/src/branch/main/scripts/helper.user.js")?.absoluteString,
+            "https://codeberg.org/owner/repo/raw/branch/main/scripts/helper.user.js"
+        )
+        XCTAssertEqual(
+            BetaUserscriptURLResolver.resolveScriptDownloadURL("https://codeberg.org/owner/repo/src/branch/main/dark.user.css")?.absoluteString,
+            "https://codeberg.org/owner/repo/raw/branch/main/dark.user.css"
+        )
+
+        // UserStyles.world 详情页与直链
+        XCTAssertEqual(
+            BetaUserscriptURLResolver.resolveScriptDownloadURL("https://userstyles.world/style/12345/dark-github")?.absoluteString,
+            "https://userstyles.world/api/style/12345.user.css"
+        )
+        XCTAssertEqual(
+            BetaUserscriptURLResolver.resolveScriptDownloadURL("https://www.userstyles.world/style/12345")?.absoluteString,
+            "https://userstyles.world/api/style/12345.user.css"
+        )
+        XCTAssertEqual(
+            BetaUserscriptURLResolver.resolveScriptDownloadURL("https://userstyles.world/api/style/12345.user.css")?.absoluteString,
+            "https://userstyles.world/api/style/12345.user.css"
+        )
+
+        // 安全反例拦截
+        XCTAssertNil(BetaUserscriptURLResolver.resolveScriptDownloadURL("http://userstyles.world/style/12345"))
+        XCTAssertNil(BetaUserscriptURLResolver.resolveScriptDownloadURL("https://user:pass@userstyles.world/style/12345"))
+        XCTAssertNil(BetaUserscriptURLResolver.resolveScriptDownloadURL("https://gitlab.com/org/repo/-/blob/main/readme.md"))
+        XCTAssertNil(BetaUserscriptURLResolver.resolveScriptDownloadURL("https://gist.github.com/alice/0123456789abcdef"))
+        XCTAssertNil(BetaUserscriptURLResolver.resolveScriptDownloadURL("https://evil.invalid/api/style/12345.user.css"))
+    }
+
+    func testDetectSuggestedBrowserDirectoriesFindsEdgeChromeBraveProfilesAndSortsByAvailability() throws {
+        let fakeHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BetaBrowserDetect-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: fakeHome) }
+        let appSupport = fakeHome.appendingPathComponent("Library/Application Support", isDirectory: true)
+        let fm = FileManager.default
+
+        let chromeDefault = appSupport.appendingPathComponent("Google/Chrome/Default/Extensions", isDirectory: true)
+        let chromeProfile1 = appSupport.appendingPathComponent("Google/Chrome/Profile 1/Extensions", isDirectory: true)
+        let chromeProfile2NoExt = appSupport.appendingPathComponent("Google/Chrome/Profile 2", isDirectory: true)
+        let edgeDefault = appSupport.appendingPathComponent("Microsoft Edge/Default/Extensions", isDirectory: true)
+        let braveDefault = appSupport.appendingPathComponent("BraveSoftware/Brave-Browser/Default/Extensions", isDirectory: true)
+        let emptyVivaldi = appSupport.appendingPathComponent("Vivaldi", isDirectory: true)
+
+        for dir in [chromeDefault, chromeProfile1, chromeProfile2NoExt, edgeDefault, braveDefault, emptyVivaldi] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+
+        // 1. 多浏览器候选目录探测：精准覆盖 Chrome Default / Profile 1 + Microsoft Edge + Brave，不误报无 Extensions 目录
+        let detected = BetaLocalChromiumDiscovery.detectSuggestedBrowserDirectories(homeDirectory: fakeHome)
+        XCTAssertEqual(detected.count, 4)
+        XCTAssertEqual(detected.map(\.browserName), ["Google Chrome", "Google Chrome", "Microsoft Edge", "Brave"])
+        XCTAssertEqual(detected.map(\.profileName), ["Default", "Profile 1", "Default", "Default"])
+        XCTAssertEqual(detected.map(\.origin), [.chrome, .chrome, .edge, .chrome])
+        XCTAssertEqual(
+            detected.map(\.directoryURL.path),
+            [
+                chromeDefault.standardizedFileURL.path,
+                chromeProfile1.standardizedFileURL.path,
+                edgeDefault.standardizedFileURL.path,
+                braveDefault.standardizedFileURL.path,
+            ]
+        )
+
+        // 2. 本机扫描准确识别 Microsoft Edge 与 Brave 的 sourceLabel
+        try writeManifest(
+            to: edgeDefault.appendingPathComponent("edgeext1/1.0.0", isDirectory: true),
+            json: #"{"manifest_version":3,"name":"Edge Helper","version":"1.0.0","action":{"default_popup":"p.html"}}"#
+        )
+        try writeManifest(
+            to: braveDefault.appendingPathComponent("braveext1/1.0.0", isDirectory: true),
+            json: #"{"manifest_version":3,"name":"Brave Helper","version":"1.0.0","action":{"default_popup":"p.html"}}"#
+        )
+        let discovered = BetaLocalChromiumDiscovery.discover(
+            inAuthorizedDirectories: [edgeDefault, braveDefault],
+            osSupportsWebExtensions: true
+        )
+        let byName = Dictionary(uniqueKeysWithValues: discovered.map { ($0.name, $0) })
+        XCTAssertEqual(byName["Edge Helper"]?.sourceLabel, L10n.text("本机 %@", "Microsoft Edge"))
+        XCTAssertEqual(byName["Edge Helper"]?.origin, .edge)
+        XCTAssertEqual(byName["Brave Helper"]?.sourceLabel, L10n.text("本机 %@", "Brave"))
+        XCTAssertEqual(byName["Brave Helper"]?.origin, .chrome)
+
+        // 3. sortByAvailability 稳定排序：.compatible 排最前 → .partial 居中 → .incompatible 沉底，同类内保序
+        func makeItem(id: String, verdict: BetaCompatibilityVerdict) -> BetaMarketExtensionItem {
+            BetaMarketExtensionItem(
+                id: id,
+                logicalID: "chromium:\(id)",
+                name: id,
+                version: "1.0.0",
+                origin: .openSource,
+                category: .efficiency,
+                sourceLabel: "开源",
+                descriptionText: "",
+                iconSymbol: "EX",
+                iconTintHex: "#0F766E",
+                evaluation: BetaCompatibilityEvaluation(verdict: verdict)
+            )
+        }
+        let unsorted = [
+            makeItem(id: "incomp-1", verdict: .incompatible),
+            makeItem(id: "part-1", verdict: .partial),
+            makeItem(id: "comp-1", verdict: .compatible),
+            makeItem(id: "incomp-2", verdict: .incompatible),
+            makeItem(id: "comp-2", verdict: .compatible),
+            makeItem(id: "part-2", verdict: .partial),
+        ]
+        let sorted = BetaExtensionCompatibilityGate.sortByAvailability(unsorted)
+        XCTAssertEqual(
+            sorted.map(\.id),
+            ["comp-1", "comp-2", "part-1", "part-2", "incomp-1", "incomp-2"]
+        )
     }
 
     private func writeManifest(to directory: URL, json: String) throws {

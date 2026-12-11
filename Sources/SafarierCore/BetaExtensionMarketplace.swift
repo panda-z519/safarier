@@ -688,6 +688,28 @@ public enum BetaExtensionCompatibilityGate {
         return .installed(existing)
     }
 
+    /// 按可用性执行稳定排序：完全符合（`.compatible`）优先，其次部分受限（`.partial`），不可用置灰（`.incompatible`）永远沉底；
+    /// 同档位内严格保持原有相对顺序。
+    public static func sortByAvailability(_ items: [BetaMarketExtensionItem]) -> [BetaMarketExtensionItem] {
+        func priority(_ verdict: BetaCompatibilityVerdict) -> Int {
+            switch verdict {
+            case .compatible: return 0
+            case .partial: return 1
+            case .incompatible: return 2
+            }
+        }
+        return items.enumerated()
+            .sorted { lhs, rhs in
+                let leftRank = priority(lhs.element.evaluation.verdict)
+                let rightRank = priority(rhs.element.evaluation.verdict)
+                if leftRank != rightRank {
+                    return leftRank < rightRank
+                }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
+    }
+
     private static func isNativeSafariRecord(_ record: SafarierExtensionRecord) -> Bool {
         if let rawSource = record.sourceKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !rawSource.isEmpty {
@@ -960,7 +982,28 @@ public enum BetaMarketURLResolver {
     }
 }
 
-// MARK: - 本机 Chrome / Edge 按需只读发现（仅用户显式授权目录后执行）
+// MARK: - 本机 Chromium 系浏览器按需只读发现（仅用户显式授权目录后执行）
+
+/// 本机已检测到存在扩展子目录的常见 Chromium 系浏览器候选目录（仅作引导定位，用户仍须经系统文件选择器显式授权）。
+public struct BetaLocalBrowserDirectoryCandidate: Equatable, Identifiable, Sendable {
+    public var id: String { directoryURL.path }
+    public let browserName: String
+    public let profileName: String
+    public let directoryURL: URL
+    public let origin: BetaMarketOrigin
+
+    public init(
+        browserName: String,
+        profileName: String,
+        directoryURL: URL,
+        origin: BetaMarketOrigin
+    ) {
+        self.browserName = browserName
+        self.profileName = profileName
+        self.directoryURL = directoryURL
+        self.origin = origin
+    }
+}
 
 public struct BetaLocalDiscoveryReport: Equatable, Sendable {
     public let items: [BetaMarketExtensionItem]
@@ -973,6 +1016,108 @@ public struct BetaLocalDiscoveryReport: Equatable, Sendable {
 }
 
 public enum BetaLocalChromiumDiscovery {
+    private static let knownBrowserLocations: [(relativePath: String, browserName: String, origin: BetaMarketOrigin)] = [
+        ("Google/Chrome", "Google Chrome", .chrome),
+        ("Microsoft Edge", "Microsoft Edge", .edge),
+        ("BraveSoftware/Brave-Browser", "Brave", .chrome),
+        ("Arc/User Data", "Arc", .chrome),
+        ("Vivaldi", "Vivaldi", .chrome),
+        ("Chromium", "Chromium", .chrome),
+        ("com.operasoftware.Opera", "Opera", .chrome),
+    ]
+
+    /// 仅做只读目录存在性探测，发现本机 `Library/Application Support` 下常见 Chromium 系浏览器存在的 `<Profile>/Extensions` 候选目录。
+    /// 严禁读取任何 `manifest.json` 或枚举 `Extensions` 内部文件；返回项仅供引导用户打开 `NSOpenPanel` 显式授权。
+    public static func detectSuggestedBrowserDirectories(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [BetaLocalBrowserDirectoryCandidate] {
+        let fm = FileManager.default
+        let appSupport = homeDirectory
+            .appendingPathComponent("Library/Application Support", isDirectory: true)
+            .standardizedFileURL
+        var candidates: [BetaLocalBrowserDirectoryCandidate] = []
+        var seenPaths = Set<String>()
+
+        func appendIfValid(browserName: String, profileName: String, extensionsDir: URL, browserRoot: URL, origin: BetaMarketOrigin) {
+            let standardized = extensionsDir.standardizedFileURL
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: standardized.path, isDirectory: &isDir),
+                  isDir.boolValue,
+                  FileSystemSecurity.isWithinCanonicalRoot(standardized, root: browserRoot),
+                  seenPaths.insert(standardized.path).inserted else {
+                return
+            }
+            candidates.append(
+                BetaLocalBrowserDirectoryCandidate(
+                    browserName: browserName,
+                    profileName: profileName,
+                    directoryURL: standardized,
+                    origin: origin
+                )
+            )
+        }
+
+        for entry in knownBrowserLocations {
+            let browserRoot = appSupport.appendingPathComponent(entry.relativePath, isDirectory: true).standardizedFileURL
+            var isRootDir: ObjCBool = false
+            guard fm.fileExists(atPath: browserRoot.path, isDirectory: &isRootDir), isRootDir.boolValue else {
+                continue
+            }
+
+            // 1. 优先检测 Default/Extensions
+            let defaultExtDir = browserRoot.appendingPathComponent("Default/Extensions", isDirectory: true)
+            appendIfValid(
+                browserName: entry.browserName,
+                profileName: "Default",
+                extensionsDir: defaultExtDir,
+                browserRoot: browserRoot,
+                origin: entry.origin
+            )
+
+            // 2. 轻量检查顶层名为 "Profile <N>" 的目录中存在 Extensions 子目录的项（不深扫）
+            guard let topEntries = try? fm.contentsOfDirectory(
+                at: browserRoot,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                continue
+            }
+            let numberedProfiles: [(number: Int, name: String, url: URL)] = topEntries.compactMap { child in
+                let name = child.lastPathComponent
+                guard name.hasPrefix("Profile ") else { return nil }
+                let numPart = name.dropFirst("Profile ".count)
+                guard !numPart.isEmpty,
+                      numPart.allSatisfy({ $0.isASCII && $0.isNumber }),
+                      let num = Int(numPart), num > 0 else {
+                    return nil
+                }
+                var isProfileDir: ObjCBool = false
+                guard fm.fileExists(atPath: child.path, isDirectory: &isProfileDir),
+                      isProfileDir.boolValue,
+                      FileSystemSecurity.isWithinCanonicalRoot(child, root: browserRoot) else {
+                    return nil
+                }
+                return (num, name, child)
+            }.sorted { lhs, rhs in
+                if lhs.number != rhs.number { return lhs.number < rhs.number }
+                return lhs.name < rhs.name
+            }
+
+            for profile in numberedProfiles {
+                let extDir = profile.url.appendingPathComponent("Extensions", isDirectory: true)
+                appendIfValid(
+                    browserName: entry.browserName,
+                    profileName: profile.name,
+                    extensionsDir: extDir,
+                    browserRoot: browserRoot,
+                    origin: entry.origin
+                )
+            }
+        }
+
+        return candidates
+    }
+
     /// 按用户显式授权的外部浏览器扩展根目录执行后台只读扫描，返回发现结果与无权限目录清单（S11）。
     public static func discoverWithReport(
         inAuthorizedDirectories directories: [URL],
@@ -989,8 +1134,7 @@ public enum BetaLocalChromiumDiscovery {
                 inaccessible.append(standardizedRoot.path)
                 continue
             }
-            let origin: BetaMarketOrigin = isEdgeBrowserPath(standardizedRoot) ? .edge : .chrome
-            let browserName = origin == .edge ? "Edge" : "Chrome"
+            let (browserName, origin) = detectBrowserIdentity(for: standardizedRoot)
 
             let extFolders: [URL]
             do {
@@ -1077,10 +1221,28 @@ public enum BetaLocalChromiumDiscovery {
         ).items
     }
 
-    /// 按路径段精确识别 Edge 目录，避免因父目录或用户名包含 `edge` 字样而误判。
-    private static func isEdgeBrowserPath(_ url: URL) -> Bool {
+    /// 按路径段精确识别常见 Chromium 系浏览器名称与来源渠道，避免因用户名或无关父目录撞词误判。
+    private static func detectBrowserIdentity(for url: URL) -> (browserName: String, origin: BetaMarketOrigin) {
         let components = url.pathComponents.map { $0.lowercased() }
-        return components.contains(where: { $0 == "microsoft edge" || $0 == "edge" || $0.hasPrefix("microsoft edge ") })
+        if components.contains(where: { $0 == "microsoft edge" || $0 == "edge" || $0.hasPrefix("microsoft edge ") }) {
+            return ("Microsoft Edge", .edge)
+        }
+        if components.contains(where: { $0 == "brave-browser" || $0 == "bravesoftware" || $0 == "brave" }) {
+            return ("Brave", .chrome)
+        }
+        if components.contains("arc") {
+            return ("Arc", .chrome)
+        }
+        if components.contains("vivaldi") {
+            return ("Vivaldi", .chrome)
+        }
+        if components.contains(where: { $0 == "com.operasoftware.opera" || $0 == "opera" }) {
+            return ("Opera", .chrome)
+        }
+        if components.contains("chromium") {
+            return ("Chromium", .chrome)
+        }
+        return ("Chrome", .chrome)
     }
 
     private static func inferCategory(name: String, description: String) -> BetaMarketCategory {
@@ -1374,49 +1536,9 @@ public enum BetaExtensionCatalog {
                     core: [L10n.text("清晰度锁定与音量滚轮调节"), L10n.text("自定义快捷键与影院模式")]
                 )
             ),
-            // 10. 跨境与运营（Edge 商店 · 符合要求）
-            BetaMarketExtensionItem(
-                id: "curated-currency-converter",
-                logicalID: "edge:fx-currency-converter",
-                canonicalKey: "currency-converter",
-                name: L10n.text("跨境汇率自动换算"),
-                version: "3.8.4",
-                origin: .edge,
-                category: .ops,
-                sourceLabel: L10n.text("Edge 商店"),
-                descriptionText: L10n.text("自动识别海外电商页面中的美元、欧元、英镑与日元价格，悬停即时换算人民币并支持自定义加点估算。"),
-                iconSymbol: "¥$",
-                iconTintHex: "#0284C7",
-                storePageURL: "https://microsoftedge.microsoft.com/addons",
-                downloadURL: nil,
-                permissionsSummary: [L10n.text("网页文本识别脚本"), L10n.text("工具栏设置")],
-                evaluation: fullEval(
-                    core: [L10n.text("自动识别主流外币价格"), L10n.text("悬停实时换算显示")]
-                )
-            ),
-            // 11. AI 辅助（Edge 商店 · 符合要求）
-            BetaMarketExtensionItem(
-                id: "curated-ai-popover",
-                logicalID: "edge:ai-quick-reader-popover",
-                canonicalKey: "ai-quick-reader",
-                name: L10n.text("网页划词 AI 速读胶囊"),
-                version: "2.4.1",
-                origin: .edge,
-                category: .ai,
-                sourceLabel: L10n.text("Edge 商店"),
-                descriptionText: L10n.text("采用网页悬浮胶囊与工具栏弹窗交互，支持划词解释与长文要点提炼，无需侧边栏即可流畅使用。"),
-                iconSymbol: "AI",
-                iconTintHex: "#7C3AED",
-                storePageURL: "https://microsoftedge.microsoft.com/addons",
-                downloadURL: nil,
-                permissionsSummary: [L10n.text("网页划词脚本"), L10n.text("工具栏弹窗设置")],
-                evaluation: fullEval(
-                    core: [L10n.text("网页划词悬浮摘要"), L10n.text("工具栏整页速读总结")]
-                )
-            ),
 
             // === 二、部分受限（2A 两栏知情确认，已与真实扩展包权限逐条核对）===
-            // 12. 跨境与运营（开源 · 部分受限：实测含 sidePanel + devtools_page，工具栏弹窗核心完整可用）
+            // 10. 跨境与运营（开源 · 部分受限：实测含 sidePanel + devtools_page，工具栏弹窗核心完整可用）
             BetaMarketExtensionItem(
                 id: "curated-cookie-editor",
                 logicalID: "chromium:hlkenndednhfkekhgcdicdfddnkalmdm",
@@ -1542,36 +1664,9 @@ public enum BetaExtensionCatalog {
                     step3Summary: L10n.text("侧边栏与离屏文档辅助权限受限，核心网页双语对照翻译与划词释义可正常使用")
                 )
             ),
-            // 17. 媒体与提取（Edge 商店 · 部分受限 2A）
-            BetaMarketExtensionItem(
-                id: "curated-image-grabber",
-                logicalID: "edge:ecommerce-image-grabber",
-                canonicalKey: "image-grabber",
-                name: L10n.text("商品主图批量提取助手"),
-                version: "4.2.0",
-                origin: .edge,
-                category: .media,
-                sourceLabel: L10n.text("Edge 商店"),
-                descriptionText: L10n.text("一键解析电商详情页高清主图、规格色块图与视频封面，支持按分辨率筛选并打包保存。"),
-                iconSymbol: L10n.text("图"),
-                iconTintHex: "#EA580C",
-                storePageURL: "https://microsoftedge.microsoft.com/addons",
-                downloadURL: nil,
-                permissionsSummary: [L10n.text("网页图片解析"), L10n.text("下载目录接管（受限）")],
-                evaluation: partialEval(
-                    core: [
-                        L10n.text("提取页面高清原图与尺寸过滤"),
-                        L10n.text("弹窗内批量勾选预览"),
-                    ],
-                    degraded: [
-                        L10n.text("自动分目录静默下载（当前内核暂不支持，改由标准保存流程处理）"),
-                    ],
-                    step3Summary: L10n.text("下载目录接管权限受限，自动降级为标准保存")
-                )
-            ),
 
             // === 三、不满足已置灰（核心依赖不支持，禁止加载）===
-            // 18. 外观与阅读（开源 · 不满足置灰：实测必选 webRequestBlocking）
+            // 15. 外观与阅读（开源 · 不满足置灰：实测必选 webRequestBlocking）
             BetaMarketExtensionItem(
                 id: "curated-stylus",
                 logicalID: "chromium:clngdbkpkpeebahjckkjfobafhncgmne",
@@ -1592,28 +1687,7 @@ public enum BetaExtensionCatalog {
                     altHint: L10n.text("护眼暗色排版建议使用同分类下完全兼容的 Dark Reader，或启用 Safarier 顶栏原生深浅色模式。")
                 )
             ),
-            // 19. AI 辅助（Edge 商店 · 不满足置灰）
-            BetaMarketExtensionItem(
-                id: "curated-sidebar-ai",
-                logicalID: "edge:sidebar-only-ai-assistant",
-                canonicalKey: "sidebar-ai",
-                name: L10n.text("纯侧边栏 AI 助手"),
-                version: "5.3.1",
-                origin: .edge,
-                category: .ai,
-                sourceLabel: L10n.text("Edge / Chrome 商店"),
-                descriptionText: L10n.text("常驻浏览器右侧栏的对话与网页总结工具，强依赖侧边栏视图与离屏长连接文档。"),
-                iconSymbol: "SB",
-                iconTintHex: "#6D28D9",
-                storePageURL: "https://microsoftedge.microsoft.com/addons",
-                downloadURL: nil,
-                permissionsSummary: [L10n.text("侧边栏专属视图（不支持）"), L10n.text("离屏文档（不支持）")],
-                evaluation: blockedEval(
-                    reason: L10n.text("该扩展仅提供侧边栏视图入口，当前 Safari 内核暂不支持侧边栏扩展，安装后无法打开主界面。"),
-                    altHint: L10n.text("建议使用同分类下符合要求的「网页划词 AI 速读胶囊」。")
-                )
-            ),
-            // 20. 跨境与运营（Chrome 商店 · 不满足置灰：代理冲突）
+            // 16. 跨境与运营（Chrome 商店 · 不满足置灰：代理冲突）
             BetaMarketExtensionItem(
                 id: "curated-switchyomega",
                 logicalID: "chromium:padekgcemlokbadohgkifijomclgjgif",
@@ -1632,49 +1706,6 @@ public enum BetaExtensionCatalog {
                 evaluation: blockedEval(
                     reason: L10n.text("强依赖浏览器全局代理接管权限，当前 Safari 内核不支持且会与 Safarier 单环境独立代理隔离冲突。"),
                     altHint: L10n.text("无需此扩展：请直接使用 Safarier 左侧「代理与订阅」工作台按环境独立配置代理。")
-                )
-            ),
-            // 21. 开发调试（Chrome 商店 · 不满足置灰：远程调试器）
-            BetaMarketExtensionItem(
-                id: "curated-debugger-panel",
-                logicalID: "chromium:debugger-devtools-panel",
-                canonicalKey: "debugger-panel",
-                name: "DevTools Protocol Inspector",
-                version: "3.0.0",
-                origin: .chrome,
-                category: .dev,
-                sourceLabel: L10n.text("Chrome 商店"),
-                descriptionText: L10n.text("通过附着远程调试协议在开发者工具面板内抓包与拦截请求。"),
-                iconSymbol: "DP",
-                iconTintHex: "#0F766E",
-                storePageURL: "https://chromewebstore.google.com",
-                downloadURL: nil,
-                permissionsSummary: [L10n.text("远程调试器附着（不支持）"), L10n.text("开发者工具面板（不支持）")],
-                evaluation: blockedEval(
-                    reason: L10n.text("声明了远程调试器附着与纯开发者工具面板入口，当前 Safari 内核暂不支持调试协议附着。"),
-                    altHint: L10n.text("请直接使用 Safari 原生网页检查器（⌥⌘I）。")
-                )
-            ),
-            // 22. 媒体与提取（Edge 商店 · 不满足置灰：外部桌面伴侣宿主）
-            BetaMarketExtensionItem(
-                id: "curated-native-downloader",
-                logicalID: "edge:desktop-downloader-companion",
-                canonicalKey: "desktop-downloader",
-                name: L10n.text("桌面多线程下载器伴侣"),
-                version: "6.42.18",
-                origin: .edge,
-                category: .media,
-                sourceLabel: L10n.text("Edge 商店"),
-                descriptionText: L10n.text("拦截浏览器下载链接并转发至外部桌面多线程下载器客户端。"),
-                iconSymbol: "DL",
-                iconTintHex: "#0284C7",
-                storePageURL: "https://microsoftedge.microsoft.com/addons",
-                downloadURL: nil,
-                permissionsSummary: [L10n.text("外部桌面宿主（不支持）"), L10n.text("下载接管（不支持）")],
-                evaluation: blockedEval(
-                    reason: L10n.text("必须与外部桌面下载器客户端通信且无独立网页能力，无法在独立沙盒内运行。"),
-                    altHint: L10n.text("建议右键复制下载链接后，直接交给本机下载软件处理。"),
-                    requiresNativeHost: true
                 )
             ),
         ]

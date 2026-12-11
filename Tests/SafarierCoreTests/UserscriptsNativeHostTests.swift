@@ -1398,4 +1398,144 @@ final class UserscriptsNativeHostTests: XCTestCase {
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: extDocs.path)
         }
     }
+
+    func testUserStyleCSSPreviewAtomicInstallUpgradeAndMissingNameRejection() throws {
+        let wsRoot = tempRoot.appendingPathComponent("ws-userstyle-install", isDirectory: true)
+        let fakeHome = tempRoot.appendingPathComponent("fake-home-userstyle", isDirectory: true)
+        let nativeScriptsDir = fakeHome.appendingPathComponent(
+            "Library/Containers/com.userscripts.macos.Userscripts-Extension/Data/Documents/scripts",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: nativeScriptsDir, withIntermediateDirectories: true)
+        try """
+        // ==UserScript==
+        // @name Existing Native Script
+        // @match *://*/*
+        // ==/UserScript==
+        console.log('native');
+        """.write(to: nativeScriptsDir.appendingPathComponent("Existing_Native.user.js"), atomically: true, encoding: .utf8)
+
+        let host = UserscriptsNativeHost(workspaceRoot: wsRoot, homeDirectory: fakeHome)
+
+        // 1. 合法 ==UserStyle== 预览（纯只读，scriptType == "css"，unsupportedSafariGrants 为空）
+        let styleV1 = """
+        /* ==UserStyle==
+        @name         Clean Reader Theme
+        @namespace    https://example.org/styles
+        @version      1.0.0
+        @description  Dark reading theme
+        @match        https://example.com/*
+        ==/UserStyle== */
+        body { background: #111 !important; color: #eee !important; }
+        """
+        let previewV1 = try host.previewUserscript(content: styleV1)
+        XCTAssertEqual(previewV1.scriptType, "css")
+        XCTAssertEqual(previewV1.name, "Clean Reader Theme")
+        XCTAssertEqual(previewV1.version, "1.0.0")
+        XCTAssertTrue(previewV1.unsupportedSafariGrants.isEmpty)
+        XCTAssertFalse(previewV1.willOverwriteExisting)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: wsRoot.appendingPathComponent("userscripts").path))
+
+        // 2. 原子落盘至 Safarier 默认私有目录，后缀为 .user.css，权限 0600，绝不隐式劫持外部目录
+        let installedV1 = try host.installUserscript(content: styleV1)
+        XCTAssertEqual(installedV1.type, "css")
+        XCTAssertTrue(installedV1.filename.hasSuffix(".user.css"), "样式文件必须使用 .user.css 后缀，实际：\(installedV1.filename)")
+        let defaultDir = wsRoot.appendingPathComponent("userscripts", isDirectory: true).standardizedFileURL
+        XCTAssertTrue(installedV1.fileURL.standardizedFileURL.path.hasPrefix(defaultDir.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: nativeScriptsDir.appendingPathComponent(installedV1.filename).path))
+        XCTAssertNil(host.loadSettings().saveLocationPath, "安装 .user.css 不得隐式改写 saveLocationPath")
+        let fileMode = (try FileManager.default.attributesOfItem(atPath: installedV1.fileURL.path)[.posixPermissions] as? Int) ?? 0
+        XCTAssertEqual(fileMode & 0o777, 0o600)
+
+        // 3. 同身份原地升级覆盖保持同一文件名
+        let styleV2 = styleV1
+            .replacingOccurrences(of: "1.0.0", with: "2.0.0")
+            .replacingOccurrences(of: "#111", with: "#000")
+        let previewV2 = try host.previewUserscript(content: styleV2)
+        XCTAssertEqual(previewV2.scriptType, "css")
+        XCTAssertTrue(previewV2.willOverwriteExisting)
+        XCTAssertEqual(previewV2.existingFilename, installedV1.filename)
+        XCTAssertEqual(previewV2.existingVersion, "1.0.0")
+        XCTAssertFalse(previewV2.isDowngrade)
+
+        let installedV2 = try host.installUserscript(content: styleV2)
+        XCTAssertEqual(installedV2.filename, installedV1.filename)
+        XCTAssertEqual(installedV2.version, "2.0.0")
+        XCTAssertTrue(installedV2.content.contains("#000"))
+
+        // 4. 缺少 @name 的 ==UserStyle== 必须被拒绝
+        let namelessStyle = """
+        /* ==UserStyle==
+        @version      1.0.0
+        @match        https://example.com/*
+        ==/UserStyle== */
+        body { color: red; }
+        """
+        XCTAssertThrowsError(try host.previewUserscript(content: namelessStyle))
+        XCTAssertThrowsError(try host.installUserscript(content: namelessStyle))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: defaultDir.appendingPathComponent("candidate.user.css").path))
+
+        // 5. 缺少元数据头的文本应报错
+        XCTAssertThrowsError(try host.installUserscript(content: "body { color: blue; }"))
+    }
+
+    func testPreviewUserscriptDetectsUnsupportedSafariGrantsWithoutFalsePositives() throws {
+        let wsRoot = tempRoot.appendingPathComponent("ws-safari-grants", isDirectory: true)
+        let host = UserscriptsNativeHost(workspaceRoot: wsRoot)
+
+        let script = """
+        // ==UserScript==
+        // @name         Tampermonkey Heavy Script
+        // @version      3.1.0
+        // @match        https://example.com/*
+        // @grant        GM_getValue
+        // @grant        GM_setValue
+        // @grant        GM_xmlhttpRequest
+        // @grant        GM_addStyle
+        // @grant        GM_cookie
+        // @grant        GM_download
+        // @grant        GM_registerMenuCommand
+        // @grant        GM.cookie
+        // @grant        gm_cookie
+        // @grant        GM_download
+        // @grant        GM_notification
+        // @grant        GM.unregisterMenuCommand
+        // ==/UserScript==
+        console.log('demo');
+        """
+
+        let preview = try host.previewUserscript(content: script)
+        XCTAssertEqual(preview.scriptType, "js")
+        XCTAssertEqual(
+            preview.unsupportedSafariGrants,
+            [
+                "GM_cookie",
+                "GM_download",
+                "GM_registerMenuCommand",
+                "GM.cookie",
+                "GM_notification",
+                "GM.unregisterMenuCommand",
+            ],
+            "必须精确提取并按大小写不敏感去重保留首次原始声明，且不误报 GM_getValue / GM_xmlhttpRequest / GM_addStyle"
+        )
+        XCTAssertFalse(preview.unsupportedSafariGrants.contains("GM_getValue"))
+        XCTAssertFalse(preview.unsupportedSafariGrants.contains("GM_xmlhttpRequest"))
+        XCTAssertFalse(preview.unsupportedSafariGrants.contains("GM_addStyle"))
+
+        // 仅使用标准 Safari 支持接口时 unsupportedSafariGrants 应为空
+        let standardScript = """
+        // ==UserScript==
+        // @name         Standard Safari Script
+        // @version      1.0.0
+        // @match        https://example.com/*
+        // @grant        GM_getValue
+        // @grant        GM_xmlhttpRequest
+        // @grant        GM_addStyle
+        // ==/UserScript==
+        console.log('ok');
+        """
+        let standardPreview = try host.previewUserscript(content: standardScript)
+        XCTAssertEqual(standardPreview.scriptType, "js")
+        XCTAssertTrue(standardPreview.unsupportedSafariGrants.isEmpty)
+    }
 }

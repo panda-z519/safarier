@@ -132,6 +132,20 @@ private final class AtomicIntBox: @unchecked Sendable {
     }
 }
 
+/// 线程安全请求 URL 收集器，供测试桩校验实际发出的查询参数。
+private final class AtomicURLListBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var urls: [URL] = []
+
+    func append(_ url: URL) {
+        lock.withLock { urls.append(url) }
+    }
+
+    func snapshot() -> [URL] {
+        lock.withLock { urls }
+    }
+}
+
 /// 异步信号门闩，供 `async` 闭包安全等待与释放，避免在异步上下文调用 `DispatchSemaphore.wait`。
 private actor AsyncGateLatch {
     private var signalled = false
@@ -886,5 +900,504 @@ final class BetaMarketplaceManagerTests: XCTestCase {
         let cachedLoad = await BetaSafeIconLoader.shared.loadImage(from: allowedIconURL)
         XCTAssertNotNil(cachedLoad)
         XCTAssertEqual(BetaStubURLProtocol.requestCount, 1, "命中 NSCache 后不得重复发网络请求")
+    }
+
+    // MARK: - beta.4：Greasy Fork 双源切换、按域名反查、.user.css 导入与 Safari GM_* 兼容确认
+
+    /// 验证切换 Greasy Fork 源后按域名 `site=` 反查脚本、`greasyfork:<id>` 已安装识别，以及失败后切回 ScriptCat 恢复。
+    func testGreasyForkDualSourceDomainLookupAndInstalledRecognition() async throws {
+        AboutAndUpdateController.prereleaseOverrideForTesting = true
+        let root = try makeTempRoot("BetaGreasyForkDualSourceTests")
+        let workspace = SafarierWorkspace(root: root)
+        let model = makeModel(workspace: workspace)
+        model.betaDownloadSessionConfiguration = BetaStubURLProtocol.makeConfiguration()
+
+        let capturedURLs = AtomicURLListBox()
+        let greasyForkPayload = """
+        [
+          {
+            "id": 491001,
+            "name": "Bili Player Plus",
+            "version": "3.4.0",
+            "description": "增强视频播放快捷键与清晰度记忆",
+            "code_url": "https://update.greasyfork.org/scripts/491001/Bili%20Player%20Plus.user.js",
+            "url": "https://greasyfork.org/zh-CN/scripts/491001-bili-player-plus",
+            "users": [{ "name": "BiliDev" }],
+            "total_installs": 125000,
+            "daily_installs": 860,
+            "good_ratings": 95,
+            "ok_ratings": 4,
+            "bad_ratings": 1,
+            "applies_to": ["bilibili.com"]
+          }
+        ]
+        """
+
+        BetaStubURLProtocol.setHandler { req in
+            if let url = req.url {
+                capturedURLs.append(url)
+            }
+            return .data(
+                statusCode: 200,
+                headers: ["Content-Type": "application/json; charset=utf-8"],
+                chunks: [Data(greasyForkPayload.utf8)]
+            )
+        }
+
+        XCTAssertEqual(model.selectedBetaUserscriptSource, .all, "新建模型默认应选择全部来源")
+        XCTAssertEqual(model.betaUserscriptLoadedSource, .all)
+
+        model.selectedBetaUserscriptSource = .greasyFork
+        model.fetchBetaUserscripts(query: "bilibili.com", sort: .todayDownload)
+        try await waitUntil { !model.isLoadingBetaUserscripts && model.betaUserscriptItems.count == 1 }
+
+        XCTAssertEqual(model.betaUserscriptLoadedSource, .greasyFork)
+        XCTAssertNil(model.betaUserscriptError)
+        let firstURL = try XCTUnwrap(capturedURLs.snapshot().first)
+        XCTAssertEqual(firstURL.host?.lowercased(), "api.greasyfork.org")
+        let firstComponents = try XCTUnwrap(URLComponents(url: firstURL, resolvingAgainstBaseURL: false))
+        let firstQueryItems = Dictionary(uniqueKeysWithValues: (firstComponents.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        XCTAssertEqual(firstQueryItems["site"], "bilibili.com")
+        XCTAssertEqual(firstQueryItems["sort"], "daily_installs")
+
+        let item = try XCTUnwrap(model.betaUserscriptItems.first)
+        XCTAssertEqual(item.id, "greasyfork:491001")
+        XCTAssertFalse(model.isBetaUserscriptInstalled(item))
+
+        // 验证 `site:github.com` 语法也会转换为 `site=github.com`
+        model.fetchBetaUserscripts(query: "site:github.com", sort: .totalDownload, source: .greasyFork)
+        try await waitUntil { !model.isLoadingBetaUserscripts && capturedURLs.snapshot().count >= 2 }
+        let secondURL = try XCTUnwrap(capturedURLs.snapshot().last)
+        let secondComponents = try XCTUnwrap(URLComponents(url: secondURL, resolvingAgainstBaseURL: false))
+        let secondQueryItems = Dictionary(uniqueKeysWithValues: (secondComponents.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        XCTAssertEqual(secondQueryItems["site"], "github.com")
+        XCTAssertEqual(secondQueryItems["sort"], "total_installs")
+
+        // 本地安装带 Greasy Fork @downloadURL 但自定义 @name 的脚本，验证通过 greasyfork:491001 ID 识别已安装
+        let aliasScript = """
+        // ==UserScript==
+        // @name         Bili Custom Alias
+        // @namespace    https://example.com/bili
+        // @version      3.4.0
+        // @match        https://www.bilibili.com/*
+        // @downloadURL  https://update.greasyfork.org/scripts/491001/Bili%20Player%20Plus.user.js
+        // ==/UserScript==
+        console.log('bili');
+        """
+        let aliasFile = root.appendingPathComponent("bili-alias.user.js")
+        try Data(aliasScript.utf8).write(to: aliasFile)
+        let installedAlias = await model.installBetaUserscript(fromLocalFile: aliasFile)
+        XCTAssertTrue(installedAlias)
+        try await waitUntil { model.userscriptsList.contains(where: { $0.name == "Bili Custom Alias" }) }
+        XCTAssertTrue(model.isBetaUserscriptInstalled(item), "应能按 greasyfork:<id> 识别已安装脚本")
+
+        // 1) 同源下 Greasy Fork 网络失败：展示可读错误，不混入 ScriptCat 精选脚本
+        BetaStubURLProtocol.setHandler { _ in .error(URLError(.cannotConnectToHost)) }
+        model.fetchBetaUserscripts(query: "", sort: .todayDownload, source: .greasyFork)
+        try await waitUntil { !model.isLoadingBetaUserscripts && model.betaUserscriptError != nil }
+        XCTAssertTrue(model.betaUserscriptItems.allSatisfy { $0.id.hasPrefix("greasyfork:") }, "Greasy Fork 失败时不应静默混入 ScriptCat 精选脚本")
+
+        // 2) 切回 ScriptCat 且离线时自动回退内置精选脚本
+        model.selectedBetaUserscriptSource = .scriptCat
+        model.fetchBetaUserscripts(query: "", sort: .todayDownload, source: .scriptCat)
+        try await waitUntil { !model.isLoadingBetaUserscripts && !model.betaUserscriptItems.isEmpty }
+        XCTAssertEqual(model.betaUserscriptLoadedSource, .scriptCat)
+
+        // 3) 从 ScriptCat 切到 Greasy Fork 且拉取失败：清空旧源列表并保持错误态，不伪装成 ScriptCat 精选
+        model.fetchBetaUserscripts(query: "", sort: .todayDownload, source: .greasyFork)
+        try await waitUntil { !model.isLoadingBetaUserscripts && model.betaUserscriptError != nil }
+        XCTAssertTrue(model.betaUserscriptItems.isEmpty, "切换到 Greasy Fork 拉取失败时应保持空列表与错误态")
+    }
+
+    /// 验证本地 `.user.css`（`==UserStyle==`）全链路导入落盘、计入已安装列表以及覆盖确认弹窗准确携带 `scriptType == "css"`。
+    func testLocalUserCSSImportAndConfirmationTypeTag() async throws {
+        AboutAndUpdateController.prereleaseOverrideForTesting = true
+        let root = try makeTempRoot("BetaUserCSSImportTests")
+        let workspace = SafarierWorkspace(root: root)
+        let model = makeModel(workspace: workspace)
+
+        let styleContentV1 = """
+        /* ==UserStyle==
+        @name         Clean Docs Dark
+        @namespace    https://userstyles.world/style/1024
+        @version      1.0.0
+        @description  极简文档夜间主题
+        @match        https://example.com/*
+        ==/UserStyle== */
+        body { background: #111; color: #eee; }
+        """
+        let cssFileV1 = root.appendingPathComponent("clean-docs.user.css")
+        try Data(styleContentV1.utf8).write(to: cssFileV1)
+
+        // 1. 首次安装无高危、非全站、无覆盖的 `.user.css` 应直接落盘成功并进入 userscriptsList
+        let firstOK = await model.installBetaUserscript(fromLocalFile: cssFileV1)
+        XCTAssertTrue(firstOK)
+        XCTAssertNil(model.pendingBetaUserscriptConfirmation)
+        try await waitUntil { model.userscriptsList.contains(where: { $0.name == "Clean Docs Dark" }) }
+        let installedCSS = try XCTUnwrap(model.userscriptsList.first(where: { $0.name == "Clean Docs Dark" }))
+        XCTAssertEqual(installedCSS.type, "css")
+        XCTAssertTrue(installedCSS.filename.lowercased().hasSuffix(".user.css"))
+
+        let styleMarketItem = BetaUserscriptMarketItem(
+            id: "userstyles:1024",
+            name: "Clean Docs Dark",
+            version: "1.0.0",
+            author: "StyleAuthor",
+            sourceLabel: "UserStyles.world",
+            scene: .general,
+            descriptionText: "夜间样式",
+            iconSymbol: "CSS",
+            iconTintHex: "#7C3AED",
+            scriptCodeURL: "https://userstyles.world/api/style/1024.user.css"
+        )
+        XCTAssertTrue(model.isBetaUserscriptInstalled(styleMarketItem), "本地 .user.css 落盘后应被市场识别为已安装")
+
+        // 2. 再次导入同名新版样式触发覆盖确认弹窗，确认 preview.scriptType == "css"
+        let styleContentV2 = """
+        /* ==UserStyle==
+        @name         Clean Docs Dark
+        @namespace    https://userstyles.world/style/1024
+        @version      1.2.0
+        @description  极简文档夜间主题（升级版）
+        @match        https://example.com/*
+        ==/UserStyle== */
+        body { background: #0f172a; color: #f8fafc; }
+        """
+        let cssFileV2 = root.appendingPathComponent("clean-docs-v2.user.css")
+        try Data(styleContentV2.utf8).write(to: cssFileV2)
+
+        let secondAttempt = await model.installBetaUserscript(fromLocalFile: cssFileV2)
+        XCTAssertFalse(secondAttempt)
+        let pending = try XCTUnwrap(model.pendingBetaUserscriptConfirmation)
+        XCTAssertEqual(pending.preview.scriptType, "css")
+        XCTAssertTrue(pending.preview.willOverwriteExisting)
+        XCTAssertEqual(pending.preview.existingVersion, "1.0.0")
+        XCTAssertTrue(pending.preview.unsupportedSafariGrants.isEmpty)
+
+        let confirmed = await model.confirmPendingBetaUserscriptInstall()
+        XCTAssertTrue(confirmed)
+        try await waitUntil { model.userscriptsList.first(where: { $0.name == "Clean Docs Dark" })?.version == "1.2.0" }
+    }
+
+    /// 验证即使脚本无高危权限、非全站且不覆盖旧版，只要声明了 Safari Userscripts 不支持的 Tampermonkey `GM_*` 接口，
+    /// 也会强制触发 `pendingBetaUserscriptConfirmation` 兼容确认弹窗并携带完整 `unsupportedSafariGrants`。
+    func testUnsupportedSafariGMGrantsTriggerConfirmationEvenWithoutHighRisk() async throws {
+        AboutAndUpdateController.prereleaseOverrideForTesting = true
+        let root = try makeTempRoot("BetaSafariGMCompatTests")
+        let workspace = SafarierWorkspace(root: root)
+        let model = makeModel(workspace: workspace)
+
+        // 1. 仅含非高危但 Safari 暂不支持的 GM_registerMenuCommand 与 GM_notification
+        let compatOnlyScript = """
+        // ==UserScript==
+        // @name         Menu Command Helper
+        // @namespace    https://example.com/menu-helper
+        // @version      1.0.0
+        // @match        https://example.com/*
+        // @grant        GM_registerMenuCommand
+        // @grant        GM_notification
+        // ==/UserScript==
+        console.log('menu');
+        """
+        let compatFile = root.appendingPathComponent("menu-helper.user.js")
+        try Data(compatOnlyScript.utf8).write(to: compatFile)
+
+        let firstAttempt = await model.installBetaUserscript(fromLocalFile: compatFile)
+        XCTAssertFalse(firstAttempt, "声明了 Safari 不支持的 GM_* 接口时必须先弹窗知情确认")
+        let pending = try XCTUnwrap(model.pendingBetaUserscriptConfirmation)
+        XCTAssertEqual(pending.preview.scriptType, "js")
+        XCTAssertTrue(pending.preview.highRiskGrants.isEmpty)
+        XCTAssertFalse(pending.preview.willOverwriteExisting)
+        XCTAssertFalse(pending.hasAllSitesMatch)
+        XCTAssertEqual(pending.preview.unsupportedSafariGrants, ["GM_registerMenuCommand", "GM_notification"])
+        XCTAssertTrue(try model.userscriptsHost.loadAllScripts().isEmpty, "用户未确认前不得写盘")
+
+        let confirmed = await model.confirmPendingBetaUserscriptInstall()
+        XCTAssertTrue(confirmed)
+        XCTAssertNil(model.pendingBetaUserscriptConfirmation)
+        try await waitUntil { model.userscriptsList.contains(where: { $0.name == "Menu Command Helper" }) }
+
+        // 2. 同时包含 GM_cookie 的脚本应同时进入 highRiskGrants 与 unsupportedSafariGrants
+        let cookieScript = """
+        // ==UserScript==
+        // @name         Cookie Inspector
+        // @namespace    https://example.com/cookie-inspector
+        // @version      1.0.0
+        // @match        https://example.com/*
+        // @grant        GM_cookie
+        // @grant        GM_registerMenuCommand
+        // ==/UserScript==
+        console.log('cookie');
+        """
+        let cookieFile = root.appendingPathComponent("cookie-inspector.user.js")
+        try Data(cookieScript.utf8).write(to: cookieFile)
+
+        let secondAttempt = await model.installBetaUserscript(fromLocalFile: cookieFile)
+        XCTAssertFalse(secondAttempt)
+        let pendingCookie = try XCTUnwrap(model.pendingBetaUserscriptConfirmation)
+        XCTAssertTrue(pendingCookie.preview.highRiskGrants.contains("GM_cookie"))
+        XCTAssertEqual(pendingCookie.preview.unsupportedSafariGrants, ["GM_cookie", "GM_registerMenuCommand"])
+        model.cancelPendingBetaUserscriptInstall()
+        XCTAssertNil(model.pendingBetaUserscriptConfirmation)
+    }
+
+    // MARK: - 多源升级：默认「全部来源」四源并发聚合、单源容错与样式已安装识别
+
+    /// 验证默认 `.all` 并发拉取 4 源并交错融合、2 源 500 失败时另 2 源无报错正常展示、4 源全败回退内置精选，
+    /// 以及 `greasyfork-css:<id>` 与 `userstylesworld:<id>` 的已安装识别。
+    func testMultiSourceAllAggregationPartialFaultToleranceAndStyleInstalledRecognition() async throws {
+        AboutAndUpdateController.prereleaseOverrideForTesting = true
+        let root = try makeTempRoot("BetaMultiSourceAllTests")
+        let workspace = SafarierWorkspace(root: root)
+        let model = makeModel(workspace: workspace)
+        model.betaDownloadSessionConfiguration = BetaStubURLProtocol.makeConfiguration()
+
+        XCTAssertEqual(model.selectedBetaUserscriptSource, .all)
+        XCTAssertEqual(model.betaUserscriptLoadedSource, .all)
+
+        let scriptCatJSON = """
+        {
+          "data": {
+            "list": [
+              {
+                "id": 7701,
+                "name": "ScriptCat Helper",
+                "description": "脚本猫社区工具",
+                "username": "CatDev",
+                "total_install": 12000,
+                "today_install": 90,
+                "score": 480,
+                "score_num": 10,
+                "script": { "version": "1.1.0", "meta_json": { "match": ["https://bilibili.com/*"] } }
+              }
+            ]
+          }
+        }
+        """
+        let greasyForkJSJSON = """
+        [
+          {
+            "id": 492001,
+            "name": "Greasy JS Enhance",
+            "version": "2.0.0",
+            "description": "Greasy Fork 脚本增强",
+            "code_url": "https://update.greasyfork.org/scripts/492001/Greasy%20JS%20Enhance.user.js",
+            "url": "https://greasyfork.org/zh-CN/scripts/492001-greasy-js-enhance",
+            "users": [{ "name": "GFDev" }],
+            "total_installs": 98000,
+            "daily_installs": 420,
+            "good_ratings": 80,
+            "ok_ratings": 2,
+            "bad_ratings": 0,
+            "applies_to": ["bilibili.com"]
+          }
+        ]
+        """
+        let greasyForkCSSJSON = """
+        [
+          {
+            "id": 552001,
+            "name": "Greasy Dark Theme",
+            "version": "1.5.0",
+            "description": "Greasy Fork 暗色样式",
+            "code_url": "https://update.greasyfork.org/scripts/552001/Greasy%20Dark%20Theme.user.css",
+            "url": "https://greasyfork.org/zh-CN/scripts/552001-greasy-dark-theme",
+            "users": [{ "name": "CSSDev" }],
+            "total_installs": 31000,
+            "daily_installs": 130,
+            "good_ratings": 40,
+            "ok_ratings": 1,
+            "bad_ratings": 0,
+            "applies_to": ["bilibili.com"]
+          }
+        ]
+        """
+        let userStylesWorldHTML = """
+        <html><body>
+          <div class="card">
+            <a class="name" href="/style/8899/bili-amoled-black">Bili AMOLED Black</a>
+            <a href="/user/stylecraft">StyleCraft</a>
+            <span data-tooltip="12,345 total views"></span>
+          </div>
+        </body></html>
+        """
+
+        // 1. 全 4 源成功并发聚合 + 交错融合校验
+        let capturedAllURLs = AtomicURLListBox()
+        BetaStubURLProtocol.setHandler { req in
+            guard let url = req.url, let host = url.host?.lowercased() else {
+                return .error(URLError(.badURL))
+            }
+            capturedAllURLs.append(url)
+            if host == "scriptcat.org" {
+                return .data(statusCode: 200, headers: ["Content-Type": "application/json"], chunks: [Data(scriptCatJSON.utf8)])
+            }
+            if host == "api.greasyfork.org" {
+                let query = url.query ?? ""
+                if query.contains("language=css") {
+                    return .data(statusCode: 200, headers: ["Content-Type": "application/json"], chunks: [Data(greasyForkCSSJSON.utf8)])
+                }
+                return .data(statusCode: 200, headers: ["Content-Type": "application/json"], chunks: [Data(greasyForkJSJSON.utf8)])
+            }
+            if host == "userstyles.world" {
+                return .data(statusCode: 200, headers: ["Content-Type": "text/html; charset=utf-8"], chunks: [Data(userStylesWorldHTML.utf8)])
+            }
+            return .error(URLError(.unsupportedURL))
+        }
+
+        model.fetchBetaUserscripts(query: "bilibili.com", sort: .todayDownload)
+        try await waitUntil { !model.isLoadingBetaUserscripts && model.betaUserscriptItems.count == 4 }
+
+        XCTAssertEqual(model.betaUserscriptLoadedSource, .all)
+        XCTAssertNil(model.betaUserscriptError)
+        let urls = capturedAllURLs.snapshot()
+        XCTAssertEqual(urls.count, 4, "默认「全部来源」应并发发出 4 路请求")
+        XCTAssertTrue(urls.contains { $0.host?.lowercased() == "scriptcat.org" })
+        XCTAssertTrue(urls.contains { $0.host?.lowercased() == "api.greasyfork.org" && !($0.query ?? "").contains("language=css") && ($0.query ?? "").contains("site=bilibili.com") })
+        XCTAssertTrue(urls.contains { $0.host?.lowercased() == "api.greasyfork.org" && ($0.query ?? "").contains("language=css") && ($0.query ?? "").contains("site=bilibili.com") })
+        XCTAssertTrue(urls.contains { $0.host?.lowercased() == "userstyles.world" && ($0.query ?? "").contains("search=bilibili.com") })
+        // 校验按轮询交错序融合：Greasy Fork JS -> ScriptCat -> Greasy Fork CSS -> UserStyles.world
+        XCTAssertEqual(
+            model.betaUserscriptItems.map(\.id),
+            ["greasyfork:492001", "scriptcat:7701", "greasyfork-css:552001", "userstylesworld:8899"]
+        )
+
+        // 2. 部分源容错：2 路返回 HTTP 500，另 2 路成功 → 成功源正常展示且不弹报错条（betaUserscriptError == nil）
+        BetaStubURLProtocol.setHandler { req in
+            guard let url = req.url, let host = url.host?.lowercased() else {
+                return .error(URLError(.badURL))
+            }
+            if host == "scriptcat.org" {
+                return .data(statusCode: 500, headers: [:], chunks: [Data("server error".utf8)])
+            }
+            if host == "api.greasyfork.org" {
+                if (url.query ?? "").contains("language=css") {
+                    return .data(statusCode: 500, headers: [:], chunks: [Data("server error".utf8)])
+                }
+                return .data(statusCode: 200, headers: ["Content-Type": "application/json"], chunks: [Data(greasyForkJSJSON.utf8)])
+            }
+            if host == "userstyles.world" {
+                return .data(statusCode: 200, headers: ["Content-Type": "text/html; charset=utf-8"], chunks: [Data(userStylesWorldHTML.utf8)])
+            }
+            return .error(URLError(.unsupportedURL))
+        }
+
+        model.fetchBetaUserscripts(query: "bilibili.com", sort: .todayDownload, source: .all)
+        try await waitUntil { !model.isLoadingBetaUserscripts && model.betaUserscriptItems.count == 2 }
+        XCTAssertNil(model.betaUserscriptError, "部分源成功时不得展示全局报错条干扰正常使用")
+        XCTAssertEqual(model.betaUserscriptItems.map(\.id), ["greasyfork:492001", "userstylesworld:8899"])
+
+        // 3. 4 路全部失败：保留可读错误并回退内置精选脚本
+        model.betaUserscriptItems = []
+        BetaStubURLProtocol.setHandler { _ in .data(statusCode: 500, headers: [:], chunks: [Data("down".utf8)]) }
+        model.fetchBetaUserscripts(query: "", sort: .todayDownload, source: .all)
+        try await waitUntil { !model.isLoadingBetaUserscripts && model.betaUserscriptError != nil }
+        XCTAssertFalse(model.betaUserscriptItems.isEmpty, "四源全败时应回退内置精选脚本")
+
+        // 4. 验证 greasyfork-css:<id> 与 userstylesworld:<id> 按远程链接识别已安装
+        let gfCSSFile = root.appendingPathComponent("gf-css-alias.user.css")
+        let gfCSSContent = """
+        /* ==UserStyle==
+        @name         Custom GF CSS Alias
+        @namespace    https://example.com/gfcss
+        @version      1.5.0
+        @match        https://example.com/*
+        @downloadURL  https://update.greasyfork.org/scripts/552001/Greasy%20Dark%20Theme.user.css
+        ==/UserStyle== */
+        body { color: #fff; }
+        """
+        try Data(gfCSSContent.utf8).write(to: gfCSSFile)
+        let okGF = await model.installBetaUserscript(fromLocalFile: gfCSSFile)
+        XCTAssertTrue(okGF)
+
+        let uswCSSFile = root.appendingPathComponent("usw-css-alias.user.css")
+        let uswCSSContent = """
+        /* ==UserStyle==
+        @name         Custom USW Alias
+        @namespace    https://example.com/uswcss
+        @version      1.0.0
+        @match        https://example.com/*
+        @downloadURL  https://userstyles.world/api/style/8899.user.css
+        ==/UserStyle== */
+        body { background: #000; }
+        """
+        try Data(uswCSSContent.utf8).write(to: uswCSSFile)
+        let okUSW = await model.installBetaUserscript(fromLocalFile: uswCSSFile)
+        XCTAssertTrue(okUSW)
+
+        try await waitUntil { model.userscriptsList.count == 2 }
+        let gfCSSItem = BetaUserscriptMarketItem(
+            id: "greasyfork-css:552001",
+            name: "Greasy Dark Theme",
+            version: "1.5.0",
+            author: "CSSDev",
+            sourceLabel: "Greasy Fork 样式",
+            scene: .reading,
+            descriptionText: "暗色样式",
+            iconSymbol: "CSS",
+            iconTintHex: "#7C3AED",
+            scriptCodeURL: "https://update.greasyfork.org/scripts/552001/other-slug.user.css"
+        )
+        let uswItem = BetaUserscriptMarketItem(
+            id: "userstylesworld:8899",
+            name: "Bili AMOLED Black",
+            version: "latest",
+            author: "StyleCraft",
+            sourceLabel: "UserStyles.world",
+            scene: .video,
+            descriptionText: "样式",
+            iconSymbol: "CSS",
+            iconTintHex: "#4F46E5",
+            scriptCodeURL: "https://userstyles.world/api/style/8899.user.css"
+        )
+        XCTAssertTrue(model.isBetaUserscriptInstalled(gfCSSItem), "应能通过 greasyfork-css:<id> 识别已安装样式")
+        XCTAssertTrue(model.isBetaUserscriptInstalled(uswItem), "应能通过 userstylesworld:<id> 识别已安装样式")
+    }
+
+    // MARK: - Userscripts 宿主三态智能分流（态 C 未安装 / 态 B 已装未导入 / 态 A 已导入就绪）
+
+    /// 验证本机仅存在 Userscripts.app 但尚未导入 Safarier 时绝不假就绪，验证 App Store 链接安全合法，
+    /// 以及一键导入启用后立即切入就绪态并全局生效。
+    func testUserscriptsHostThreeStateGuidanceAndOneClickImport() async throws {
+        AboutAndUpdateController.prereleaseOverrideForTesting = true
+        let root = try makeTempRoot("BetaUserscriptsThreeStateTests")
+        let workspace = SafarierWorkspace(root: root)
+        let model = makeModel(workspace: workspace)
+
+        // 校验官方 Mac App Store 链接合法且通过 HTTPS 安全门控
+        let storeURL = try XCTUnwrap(URL(string: ManagerModel.userscriptsAppStoreURLString))
+        XCTAssertEqual(storeURL.scheme?.lowercased(), "https")
+        XCTAssertEqual(storeURL.host?.lowercased(), "apps.apple.com")
+        XCTAssertTrue(BetaMarketURLResolver.isSafeHTTPSURL(storeURL))
+
+        // 态 C：本机未检测到 Userscripts.app 且扩展库为空
+        XCTAssertFalse(model.isBetaUserscriptsHostInstalled)
+        XCTAssertNil(model.detectedNativeUserscriptsAppURL)
+
+        // 构造临时合法 Userscripts 扩展目录模拟探测到的本机应用包
+        let mockUserscriptsDir = root.appendingPathComponent("UserscriptsHost", isDirectory: true)
+        try FileManager.default.createDirectory(at: mockUserscriptsDir, withIntermediateDirectories: true)
+        try Data(#"{"manifest_version":3,"name":"Userscripts","version":"4.8.6","action":{"default_popup":"popup.html"}}"#.utf8)
+            .write(to: mockUserscriptsDir.appendingPathComponent("manifest.json"))
+
+        // 态 B：检测到本机 Userscripts，但尚未导入 Safarier 扩展库 → 必须返回 false（杜绝假就绪）
+        model.userscriptsDirectoryStatus = UserscriptsDirectoryStatus(
+            directoryURL: root.appendingPathComponent("userscripts", isDirectory: true),
+            scriptCount: 0,
+            isCustomDirectory: false,
+            detectedRestrictedNativeContainer: false,
+            suggestedNativeContainerURL: nil,
+            nativeAppURL: mockUserscriptsDir
+        )
+        XCTAssertNotNil(model.detectedNativeUserscriptsAppURL)
+        XCTAssertFalse(model.isBetaUserscriptsHostInstalled, "仅本机存在 Userscripts.app 但未导入 Safarier 扩展库时不得误判为已就绪")
+
+        // 一键导入启用 → 态 A：自动导入扩展库、设为全局启用并刷新就绪态
+        model.importDetectedNativeUserscriptsHost()
+        try await waitUntil { !model.isImportingExtension && model.isBetaUserscriptsHostInstalled }
+        XCTAssertTrue(model.isBetaUserscriptsHostInstalled)
+        let hostRecord = try XCTUnwrap(model.userscriptsExtensionRecord)
+        XCTAssertTrue(hostRecord.isEnabledGlobally, "一键导入 Userscripts 宿主后应默认设为全局启用")
+        XCTAssertNotNil(model.extensionBanner)
     }
 }
