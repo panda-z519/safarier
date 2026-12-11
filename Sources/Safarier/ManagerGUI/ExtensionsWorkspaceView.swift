@@ -58,7 +58,7 @@ struct ExtensionsWorkspaceView: View {
             content(upgradableByRecordID: upgradableByRecordID)
         }
         .themedWindowBackground()
-        .navigationTitle("Safari 扩展中心")
+        .navigationTitle("Safarier Beta · 扩展中心")
         .navigationSubtitle(L10n.text("%lld 个已安装 · %lld 个全局启用", model.extensions.count, globalEnabledCount))
         .onAppear {
             model.refreshUserscriptsDirectoryStatus()
@@ -98,15 +98,13 @@ struct ExtensionsWorkspaceView: View {
                      ? L10n.text("发现本机 Safari 扩展（%lld）", model.discoveredExtensions.count)
                      : L10n.text("发现本机 Safari 扩展"))
                     .tag(ExtensionsWorkspaceTab.discover)
-                if model.betaMarketplaceSettings.isEnabled {
-                    Text("外接市场 · Beta")
-                        .tag(ExtensionsWorkspaceTab.betaMarketplace)
-                }
+                Text("外接市场 · Beta")
+                    .tag(ExtensionsWorkspaceTab.betaMarketplace)
             }
             .pickerStyle(.segmented)
             .controlSize(.regular)
             .labelsHidden()
-            .frame(maxWidth: 460)
+            .frame(maxWidth: 480)
 
             Spacer(minLength: 8)
 
@@ -231,8 +229,30 @@ struct ExtensionsWorkspaceView: View {
         case .discover:
             ExtensionDiscoveryView(model: model, pendingRemoval: $pendingRemoval)
         case .betaMarketplace:
-            BetaExtensionMarketplaceView(model: model)
+            if model.betaMarketplaceSettings.isEnabled {
+                BetaExtensionMarketplaceView(model: model)
+            } else {
+                betaMarketplaceEntryPlaceholder
+            }
         }
+    }
+
+    /// 首次进入测试版「外接市场 · Beta」分页但尚未开启模块时的清晰引导页，避免顶栏只留小按钮导致找不到入口。
+    private var betaMarketplaceEntryPlaceholder: some View {
+        ContentUnavailableView {
+            Label("外接扩展市场（Beta）", systemImage: "shippingbox")
+        } description: {
+            Text("浏览开放扩展源与精选油猴脚本、体检本地跨浏览器扩展包并接入当前工作区。模块随时可拔出关闭，已加载的扩展会继续保留运行。")
+        } actions: {
+            Button {
+                model.requestEnableBetaMarketplace()
+            } label: {
+                Label("启用外接市场 (Beta)", systemImage: "sparkles")
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: - 分页 1：已安装扩展
@@ -264,6 +284,14 @@ struct ExtensionsWorkspaceView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.large)
                     .disabled(model.isImportingExtension)
+
+                    Button {
+                        model.extensionsWorkspaceTab = .betaMarketplace
+                    } label: {
+                        Label("外接市场 · Beta", systemImage: "shippingbox")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

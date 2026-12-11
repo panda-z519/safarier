@@ -2080,3 +2080,6 @@
 "筛选已发现的本机扩展，或粘贴本地扩展包路径回车体检…" = "Filter discovered local extensions, or paste a local package path…";
 "未找到匹配的本机扩展" = "No matching local extensions found";
 "数据目录" = "Data Directory";
+"外接扩展市场（Beta）" = "External Extension Marketplace (Beta)";
+"浏览开放扩展源与精选油猴脚本、体检本地跨浏览器扩展包并接入当前工作区。模块随时可拔出关闭，已加载的扩展会继续保留运行。" = "Browse open extension sources and curated userscripts, inspect local cross-browser packages, and load them into your workspace. You can unplug this module anytime while keeping loaded extensions running.";
+"当前正在运行测试版 %@，点击直达外接扩展市场" = "Running Beta %@. Click to open the External Extension Marketplace.";

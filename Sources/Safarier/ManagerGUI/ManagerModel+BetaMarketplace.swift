@@ -20,6 +20,16 @@ struct BetaPackageCheckState: Equatable, Sendable {
 extension ManagerModel {
     // MARK: - 测试版模块可插拔生命周期（1A / 4A）
 
+    /// 从主窗口快捷直达扩展中心的「外接市场 · Beta」分页。
+    func openBetaMarketplaceTab() {
+        selection = .extensions
+        extensionsWorkspaceTab = .betaMarketplace
+        reloadExtensions()
+        if !hasCompletedExtensionDiscovery && !isDiscoveringExtensions {
+            discoverLocalExtensions(force: false)
+        }
+    }
+
     /// 用户请求启用测试版外接市场：首次启用先弹测试版知情告知窗，确认过则直接挂载。
     func requestEnableBetaMarketplace() {
         if betaMarketplaceSettings.hasAcceptedBetaNotice {

@@ -66,6 +66,16 @@ struct SafarierAppView: View {
             message: { Text($0.detail) }
         )
         .toolbar {
+            if SemanticVersion(AboutAndUpdateController.currentVersion)?.isPrerelease == true {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        model.openBetaMarketplaceTab()
+                    } label: {
+                        Label("外接市场 · Beta", systemImage: "shippingbox")
+                    }
+                    .help(L10n.text("当前正在运行测试版 %@，点击直达外接扩展市场", AboutAndUpdateController.currentVersion))
+                }
+            }
             ToolbarItem(placement: .primaryAction) {
                 AppearancePickerToolbarButton(
                     styleRawValue: $sidebarStyleRawValue,

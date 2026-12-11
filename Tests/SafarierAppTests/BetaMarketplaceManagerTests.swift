@@ -13,9 +13,13 @@ final class BetaMarketplaceManagerTests: XCTestCase {
         let workspace = SafarierWorkspace(root: root)
         let model = ManagerModel(workspace: workspace)
 
-        // S1：默认关闭
+        // S1：默认关闭，但分页入口始终常驻，且主工具栏快捷入口可一键直达外接市场分页
+        XCTAssertTrue(ExtensionsWorkspaceTab.allCases.contains(.betaMarketplace))
         XCTAssertFalse(model.betaMarketplaceSettings.isEnabled)
         XCTAssertFalse(model.betaMarketplaceSettings.hasAcceptedBetaNotice)
+        model.openBetaMarketplaceTab()
+        XCTAssertEqual(model.selection, .extensions)
+        XCTAssertEqual(model.extensionsWorkspaceTab, .betaMarketplace)
 
         // S2：首次请求开启先弹知情确认，确认后挂载并进入外接市场分页
         model.requestEnableBetaMarketplace()
