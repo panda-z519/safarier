@@ -130,6 +130,22 @@ struct ProfileExtensionsSection: View {
             if orderedExtensions.isEmpty {
                 emptyStateView
             } else {
+                if profile.ignoreGlobalExtensions {
+                    HStack(alignment: .center, spacing: 8) {
+                        Image(systemName: "shield.lefthalf.filled")
+                            .font(.caption)
+                            .foregroundStyle(palette.warningBadgeText)
+                        Text("当前环境已开启「忽略全局启用的扩展」，全局扩展不会在此环境加载。")
+                            .font(.caption)
+                            .foregroundStyle(palette.warningBadgeText)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(palette.warningBadgeBackground))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.warningBadgeBorder, lineWidth: 1))
+                }
                 ForEach(orderedExtensions) { record in
                     profileExtensionEntry(record, isGlobalSection: record.isEnabledGlobally)
                 }
@@ -190,17 +206,19 @@ struct ProfileExtensionsSection: View {
         let isEnabledInProfile = model.isExtensionEnabled(record, for: profile.id)
         let isUserscripts = UserscriptsNativeHost.isUserscriptsExtensionName(record.name)
         let scopeState = model.extensionScopeState(record, for: profile.id)
+        let ignoredGlobally = profile.ignoreGlobalExtensions && record.isEnabledGlobally
 
         VStack(alignment: .leading, spacing: 10) {
             ProfileExtensionRow(
                 record: record,
                 resourceRoot: model.workspace.extensionResourceDirectory(for: record),
                 scopeState: scopeState,
+                isGlobalIgnored: ignoredGlobally,
                 isEnabled: Binding(
                     get: { model.isExtensionEnabled(record, for: profile.id) },
                     set: { model.setExtension(record, enabled: $0, for: profile.id) }
                 ),
-                onRestoreGlobal: isGlobalSection ? { model.setExtension(record, enabled: true, for: profile.id) } : nil,
+                onRestoreGlobal: (isGlobalSection && !ignoredGlobally) ? { model.setExtension(record, enabled: true, for: profile.id) } : nil,
                 onInspect: { model.openExtensionsWorkspace(tab: .installed, selecting: record.id) },
                 onRemove: { pendingRemoval = record }
             )
@@ -296,6 +314,7 @@ private struct ProfileExtensionRow: View {
     let record: SafarierExtensionRecord
     let resourceRoot: URL
     let scopeState: ExtensionProfileScopeState
+    let isGlobalIgnored: Bool
     let isEnabled: Binding<Bool>
     let onRestoreGlobal: (() -> Void)?
     let onInspect: () -> Void
@@ -308,6 +327,9 @@ private struct ProfileExtensionRow: View {
     }
 
     private var scopeSubtitle: String {
+        if isGlobalIgnored {
+            return L10n.text("已忽略全局扩展")
+        }
         switch scopeState {
         case .globalInherited:
             return L10n.text("继承全局默认启用")
@@ -321,6 +343,9 @@ private struct ProfileExtensionRow: View {
     }
 
     private var toggleHelpText: String {
+        if isGlobalIgnored {
+            return L10n.text("当前环境已开启「忽略全局启用的扩展」，全局扩展不生效。")
+        }
         switch scopeState {
         case .globalInherited:
             return L10n.text("仅在当前环境单独禁用此全局扩展")
@@ -380,6 +405,8 @@ private struct ProfileExtensionRow: View {
                 .controlSize(.small)
                 .labelsHidden()
                 .fixedSize()
+                .disabled(isGlobalIgnored)
+                .opacity(isGlobalIgnored ? 0.6 : 1)
                 .help(toggleHelpText)
                 .accessibilityLabel(Text(L10n.text("在当前环境启用扩展「%@」", record.name)))
 
@@ -391,15 +418,17 @@ private struct ProfileExtensionRow: View {
             .help("在扩展中心查看详情、权限与按分组批量配置")
         }
         .contextMenu {
-            switch scopeState {
-            case .globalDisabledForProfile:
-                if let onRestoreGlobal {
-                    Button("恢复全局") { onRestoreGlobal() }
+            if !isGlobalIgnored {
+                switch scopeState {
+                case .globalDisabledForProfile:
+                    if let onRestoreGlobal {
+                        Button("恢复全局") { onRestoreGlobal() }
+                    }
+                case .globalInherited, .profileEnabled:
+                    Button("在当前环境停用") { isEnabled.wrappedValue = false }
+                case .disabled:
+                    Button("在当前环境启用") { isEnabled.wrappedValue = true }
                 }
-            case .globalInherited, .profileEnabled:
-                Button("在当前环境停用") { isEnabled.wrappedValue = false }
-            case .disabled:
-                Button("在当前环境启用") { isEnabled.wrappedValue = true }
             }
             Button("在扩展中心查看详情") { onInspect() }
             Divider()

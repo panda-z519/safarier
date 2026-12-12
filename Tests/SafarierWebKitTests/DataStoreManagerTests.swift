@@ -113,6 +113,79 @@ final class DataStoreManagerTests: XCTestCase {
         let publicOnly = try WebViewConfigurationFactory(credentials: InMemoryCredentialStore(), safariApplicationName: nil)
             .make(profile: profile, proxy: nil, processLanguages: [])
         XCTAssertEqual(publicOnly.report[.dataIsolation], .active("WKWebsiteDataStore.nonPersistent()，窗口关闭即销毁"), "只用公开 API 时不碰原生接口")
+        XCTAssertTrue(publicOnly.configuration.preferences.javaScriptCanOpenWindowsAutomatically, "macOS 默认保留自动弹窗行为，不破坏既有环境")
+    }
+
+    /// 显式关闭智能防跟踪（ITP）时：持久与临时存储均可写入 false 并回读一致，且临时存储绝不落盘。
+    @MainActor
+    func testDisableTrackingPreventionAppliesAndReadsBackFalse() throws {
+        let symbols = DataStoreManager.Symbols.webKit
+        guard WKWebsiteDataStore.instancesRespond(to: NSSelectorFromString(symbols.statisticsSetter)) else {
+            throw XCTSkip("本机 WebKit 没有智能防跟踪开关")
+        }
+
+        let persistent = Profile(name: "PerNoITP", mode: .persistent, disableTrackingPrevention: true)
+        usedPersistentIDs.append(persistent.id)
+        let perCreated = DataStoreManager().safariDataStore(for: persistent)
+        XCTAssertTrue(perCreated.store.isPersistent)
+        guard case .active(let perText) = perCreated.state else { return XCTFail("\(perCreated.state)") }
+        XCTAssertTrue(perText.contains("智能防跟踪（ITP）已关闭（回读一致）"), perText)
+        XCTAssertFalse(try statistics(perCreated.store))
+
+        let ephemeral = Profile(name: "EphNoITP", mode: .ephemeral, disableTrackingPrevention: true)
+        let ephCreated = DataStoreManager().safariDataStore(for: ephemeral)
+        XCTAssertFalse(ephCreated.store.isPersistent, "关闭 ITP 时临时环境仍绝不落盘")
+        guard case .active(let ephText) = ephCreated.state else { return XCTFail("\(ephCreated.state)") }
+        XCTAssertTrue(ephText.contains("智能防跟踪（ITP）已关闭（回读一致）"), ephText)
+        XCTAssertFalse(try statistics(ephCreated.store))
+
+        // 引擎不支持 ITP 开关但用户显式要求关闭时，应如实报告 degraded。
+        var missingSymbols = DataStoreManager.Symbols.webKit
+        missingSymbols.statisticsGetter = "safarierNoSuchStatistics"
+        missingSymbols.statisticsSetter = "setSafarierNoSuchStatistics:"
+        let unsupported = DataStoreManager(symbols: missingSymbols).safariDataStore(for: ephemeral)
+        guard case .degraded(let degradedText) = unsupported.state else { return XCTFail("\(unsupported.state)") }
+        XCTAssertTrue(degradedText.contains("无法关闭"), degradedText)
+
+        // 未启用 safari 特性时，只要显式开启 disableTrackingPrevention 也能生效（含持久与降级路径），并同步自动弹窗配置到主视图和弹窗。
+        let compatProfile = Profile(
+            name: "Compat",
+            mode: .persistent,
+            disableTrackingPrevention: true,
+            allowAutomaticPopups: true
+        )
+        usedPersistentIDs.append(compatProfile.id)
+        let output = try WebViewConfigurationFactory(credentials: InMemoryCredentialStore(), safariApplicationName: nil)
+            .make(profile: compatProfile, proxy: nil, processLanguages: [])
+        XCTAssertTrue(output.configuration.preferences.javaScriptCanOpenWindowsAutomatically)
+        XCTAssertTrue(output.report[.dataIsolation].summary.contains("智能防跟踪（ITP）已关闭（回读一致）"))
+        XCTAssertFalse(try statistics(output.configuration.websiteDataStore))
+
+        let popupConfig = WKWebViewConfiguration()
+        popupConfig.preferences.javaScriptCanOpenWindowsAutomatically = false
+        _ = output.preparePopup(popupConfig)
+        XCTAssertTrue(popupConfig.preferences.javaScriptCanOpenWindowsAutomatically)
+
+        // 显式关闭 allowAutomaticPopups 时，主视图与弹窗均同步关闭。
+        let blockedPopupsProfile = Profile(name: "NoPopups", mode: .ephemeral, allowAutomaticPopups: false)
+        let blockedOutput = try WebViewConfigurationFactory(credentials: InMemoryCredentialStore(), safariApplicationName: nil)
+            .make(profile: blockedPopupsProfile, proxy: nil, processLanguages: [])
+        XCTAssertFalse(blockedOutput.configuration.preferences.javaScriptCanOpenWindowsAutomatically)
+        let blockedPopupConfig = WKWebViewConfiguration()
+        blockedPopupConfig.preferences.javaScriptCanOpenWindowsAutomatically = true
+        _ = blockedOutput.preparePopup(blockedPopupConfig)
+        XCTAssertFalse(blockedPopupConfig.preferences.javaScriptCanOpenWindowsAutomatically)
+
+        // 未启用 safari 特性且引擎缺少 ITP 开关时，显式关闭 ITP 同样报告 degraded。
+        let degradedPublic = try WebViewConfigurationFactory(
+            dataStores: DataStoreManager(symbols: missingSymbols),
+            credentials: InMemoryCredentialStore(),
+            safariApplicationName: nil
+        ).make(profile: ephemeral, proxy: nil, processLanguages: [])
+        guard case .degraded(let publicDegradedText) = degradedPublic.report[.dataIsolation] else {
+            return XCTFail("\(degradedPublic.report[.dataIsolation])")
+        }
+        XCTAssertTrue(publicDegradedText.contains("无法关闭"), publicDegradedText)
     }
 
     override func tearDown() async throws {

@@ -72,6 +72,33 @@ final class ProfileTests: XCTestCase {
         XCTAssertFalse(profile.followProxyLanguages)
         XCTAssertFalse(profile.followProxyTimeZone)
         XCTAssertFalse(profile.bypassSystemProxy)
+        XCTAssertFalse(profile.disableTrackingPrevention)
+        XCTAssertTrue(profile.allowAutomaticPopups)
+        XCTAssertFalse(profile.ignoreGlobalExtensions)
+    }
+
+    func testStrictSignupCompatibilityFlagsRoundTripAndClone() throws {
+        let defaults = Profile(name: "Default", mode: .persistent)
+        XCTAssertFalse(defaults.disableTrackingPrevention)
+        XCTAssertTrue(defaults.allowAutomaticPopups)
+        XCTAssertFalse(defaults.ignoreGlobalExtensions)
+
+        let profile = Profile(
+            name: "OracleSignup",
+            mode: .persistent,
+            disableTrackingPrevention: true,
+            allowAutomaticPopups: false,
+            ignoreGlobalExtensions: true
+        )
+        let decoded = try JSONDecoder().decode(Profile.self, from: JSONEncoder().encode(profile))
+        XCTAssertTrue(decoded.disableTrackingPrevention)
+        XCTAssertFalse(decoded.allowAutomaticPopups)
+        XCTAssertTrue(decoded.ignoreGlobalExtensions)
+
+        let copy = decoded.duplicated(name: "Copy")
+        XCTAssertTrue(copy.disableTrackingPrevention)
+        XCTAssertFalse(copy.allowAutomaticPopups)
+        XCTAssertTrue(copy.ignoreGlobalExtensions)
     }
 
     func testApplePayCardStatusSettingRoundTripsAndClones() throws {
@@ -298,5 +325,34 @@ final class ProfileTests: XCTestCase {
         profile.setOutbound(.proxy(UUID()))
         XCTAssertFalse(profile.bypassSystemProxy)
         XCTAssertNil(profile.localNetworkInterface)
+    }
+
+    func testCleanDisposableAndFollowExitRegion() throws {
+        // 默认值及临时模式强制清零 cleanDisposable
+        let normal = Profile(name: "Normal", mode: .persistent)
+        XCTAssertFalse(normal.cleanDisposable)
+        XCTAssertFalse(normal.isCleanDisposablePersistent)
+        XCTAssertFalse(normal.supportsFollowExitRegion)
+
+        let ephemeral = Profile(name: "Eph", mode: .ephemeral, cleanDisposable: true)
+        XCTAssertFalse(ephemeral.cleanDisposable, "临时模式不启用洁净持久试用标记")
+        XCTAssertFalse(ephemeral.isCleanDisposablePersistent)
+
+        let trial = Profile(
+            name: "OracleTrial",
+            mode: .persistent,
+            followProxyLanguages: true,
+            followProxyTimeZone: true,
+            bypassSystemProxy: true,
+            cleanDisposable: true
+        )
+        XCTAssertTrue(trial.cleanDisposable)
+        XCTAssertTrue(trial.isCleanDisposablePersistent)
+        XCTAssertTrue(trial.supportsFollowExitRegion, "开启本机直连时支持按出口 IP 匹配语言与时区")
+
+        let decoded = try JSONDecoder().decode(Profile.self, from: JSONEncoder().encode(trial))
+        XCTAssertTrue(decoded.cleanDisposable)
+        XCTAssertTrue(decoded.isCleanDisposablePersistent)
+        XCTAssertTrue(decoded.duplicated(name: "OracleTrial 副本").cleanDisposable)
     }
 }

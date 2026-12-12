@@ -89,6 +89,16 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     var replyToTermination: (Bool) -> Void = { NSApp.reply(toApplicationShouldTerminate: $0) }
     var onProfilesDidChange: (String) -> Void = { ProfilesSyncNotification.post(scope: $0) }
     var onExtensionsDidChange: (String) -> Void = { ExtensionsSyncNotification.post(scope: $0) }
+    /// 可注入的持久网站数据清理钩子（默认走 `DataStoreManager().removePersistentData`，单测可替换避免触碰真实 WebKit 目录）。
+    var removePersistentWebsiteData: @MainActor (UUID) async throws -> Void = { profileID in
+        try await DataStoreManager().removePersistentData(for: profileID)
+    }
+    /// 用户在洁净试用环境关闭确认中选择了「销毁环境与数据」后置真，阻止退出阶段再次写入历史或会话文件。
+    private(set) var destroyedDisposableProfile = false
+    /// 正在异步释放 WebView 并销毁洁净试用环境数据时的防重入与防提前退出守卫。
+    private(set) var isDestroyingDisposableProfile = false
+    /// 窗口关闭触发的洁净环境销毁全部完成后，若当前会话作为真实 Runner 进程主代理且已无窗口则退出进程。
+    var onTerminateAfterDisposableDestroy: @MainActor () -> Void = {}
 
     /// 和管理器里环境头像一样的配色（按 id 固定），方便认出窗口属于哪个环境。
     private static let palette: [NSColor] = [.systemBlue, .systemPurple, .systemPink, .systemOrange, .systemTeal, .systemGreen, .systemIndigo, .systemMint, .systemBrown]
@@ -130,6 +140,10 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         }
         self.startPageDetails = details
         super.init()
+        self.onTerminateAfterDisposableDestroy = { [weak self] in
+            guard let self, NSApp.delegate === self else { return }
+            NSApp.terminate(nil)
+        }
         bootstrapExtensionSupport()
         downloads.onChange = { [weak self] in self?.controllers.forEach { $0.downloadsChanged() } }
     }
@@ -536,9 +550,9 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         return urls
     }
 
-    /// 环境关闭时记下开着的标签，下次「重新打开上次会话的所有标签页」用。临时环境不留。
+    /// 环境关闭时记下开着的标签，下次「重新打开上次会话的所有标签页」用。临时环境或已销毁的洁净试用环境不留。
     func saveLastSession(_ urls: [URL]) {
-        guard !isPrivate else { return }
+        guard !isPrivate, !destroyedDisposableProfile else { return }
         history.setLastSessionTabURLs(urls)
         history.flush()
     }
@@ -621,6 +635,115 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         alert.showsSuppressionButton = true
         alert.suppressionButton?.title = L10n.text("不再询问（直接关闭）")
         return alert
+    }
+
+    /// 当前环境关闭全部窗口或退出时，是否必须弹出「保留为正式环境 / 销毁环境与数据」决策。
+    /// 实时核对磁盘上的最新配置，避免管理器或 CLI 已将运行中环境转正后，关闭窗口仍误弹销毁弹窗。
+    var requiresDisposableCloseDecision: Bool {
+        guard !destroyedDisposableProfile, !isDestroyingDisposableProfile else { return false }
+        guard profile.isCleanDisposablePersistent else { return false }
+        if let persisted = try? workspace.profiles.record(id: profile.id) {
+            if !persisted.isCleanDisposablePersistent {
+                profile.cleanDisposable = false
+                return false
+            }
+            return true
+        }
+        // 磁盘记录已不存在时不再询问销毁；读盘异常由上层保守处理。
+        if let all = try? workspace.profiles.all(), !all.contains(where: { $0.id == profile.id }) {
+            profile.cleanDisposable = false
+            return false
+        }
+        return true
+    }
+
+    enum DisposableCloseDecision: Equatable {
+        case keepAsPersistent
+        case destroyProfileAndData
+        case cancel
+    }
+
+    /// 洁净一次性持久环境关闭时的三选一确认框（不受「不再询问」抑制，避免未做保留/销毁决定就默默关闭）。
+    func makeDisposableCloseAlert(tabCount: Int) -> NSAlert {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L10n.text("环境「%@」是洁净注册环境，要保留还是销毁？", profile.name)
+        var lines: [String] = []
+        if tabCount > 1 { lines.append(L10n.text("当前共有 %lld 个打开的标签页。", tabCount)) }
+        lines.append(L10n.text("如果注册成功，选择「保留为正式环境」可长期留存登录态与可信设备 Cookie；如果注册失败，选择「销毁环境与数据」将立即清除全部网站数据并删除此环境。"))
+        alert.informativeText = lines.joined(separator: "\n")
+        alert.addButton(withTitle: L10n.text("保留为正式环境"))
+        let destroyButton = alert.addButton(withTitle: L10n.text("销毁环境与数据"))
+        destroyButton.hasDestructiveAction = true
+        alert.addButton(withTitle: L10n.text("取消")).keyEquivalent = "\u{1b}"
+        return alert
+    }
+
+    static func disposableCloseDecision(for response: NSApplication.ModalResponse) -> DisposableCloseDecision {
+        switch response {
+        case .alertFirstButtonReturn: return .keepAsPersistent
+        case .alertSecondButtonReturn: return .destroyProfileAndData
+        default: return .cancel
+        }
+    }
+
+    /// 将当前洁净试用环境转正为常规持久环境并同步通知管理器刷新。
+    func keepDisposableProfileAsPersistent() throws {
+        try workspace.profiles.mutate(id: profile.id) { persisted in
+            persisted.cleanDisposable = false
+        }
+        profile.cleanDisposable = false
+        onProfilesDidChange(ProfilesSyncNotification.workspaceScope(for: workspace.root))
+    }
+
+    /// 彻底销毁当前洁净试用环境：先清空并释放所有持有该数据存储的 WebView/扩展引用，
+    /// 再以短退避重试删除底层持久化网站数据，最后删环境记录与运行产物，绝不留下孤儿数据。
+    func destroyDisposableProfileAndData() async throws {
+        guard !isDestroyingDisposableProfile else { return }
+        isDestroyingDisposableProfile = true
+        defer { isDestroyingDisposableProfile = false }
+
+        // 1. 先主动清空当前存储中的全部 Cookie / Storage / Cache，并置位防退出写回历史。
+        let activeStore = configuration.websiteDataStore
+        await activeStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
+        destroyedDisposableProfile = true
+
+        // 2. 释放全部强持有当前 WKWebsiteDataStore 的窗口 WebView、扩展桥接与配置引用，
+        // 避免 WKWebsiteDataStore.remove(forIdentifier:) 因活跃占用而失败。
+        if #available(macOS 15.4, *) {
+            extensionBridge?.shutdown()
+            extensionBridgeStorage = nil
+        }
+        let openSnapshot = controllers
+        for controller in openSnapshot {
+            controller.window.close()
+        }
+        configuration.websiteDataStore = .nonPersistent()
+
+        // 3. 短退避重试删除底层持久化数据存储，给 WebKit 网络进程释放文件句柄留出窗口。
+        var lastError: Error?
+        var removed = false
+        for attempt in 0..<6 {
+            do {
+                try await removePersistentWebsiteData(profile.id)
+                removed = true
+                break
+            } catch {
+                lastError = error
+                if attempt < 5 {
+                    try? await Task.sleep(for: .milliseconds(120))
+                }
+            }
+        }
+        guard removed else {
+            destroyedDisposableProfile = false
+            throw lastError ?? CocoaError(.fileWriteUnknown)
+        }
+
+        try workspace.profiles.delete(id: profile.id)
+        workspace.removeRunnerArtifacts(for: profile.id)
+        profile.cleanDisposable = false
+        onProfilesDidChange(ProfilesSyncNotification.workspaceScope(for: workspace.root))
     }
 
     /// 确认框的结果：选了「关闭」返回 true；同时勾了「不再询问」就关掉开关。
@@ -807,7 +930,9 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         start(urls: startup.urls, background: startup.background)
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        !isDestroyingDisposableProfile
+    }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag { openWindow(url: nil) }
@@ -822,14 +947,17 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         return menu
     }
 
-    /// ⌘Q（菜单、Dock）：开关打开且还有浏览窗口时，在最前面的窗口上先确认。
+    /// ⌘Q（菜单、Dock）：开关打开或当前为洁净注册环境且还有浏览窗口时，在最前面的窗口上先确认。
     /// 注销、重启、关机发来的退出不问；管理器结束环境用信号，不经过这里。
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !isDestroyingDisposableProfile else { return .terminateCancel }
         let browsing = controllers.contains { $0.displayURL != nil }
-        guard Self.shouldConfirmBeforeClose(enabled: confirmsBeforeClose, tabCount: controllers.count, browsingPage: browsing, closesEnvironment: true),
+        let needsConfirm = requiresDisposableCloseDecision
+            || Self.shouldConfirmBeforeClose(enabled: confirmsBeforeClose, tabCount: controllers.count, browsingPage: browsing, closesEnvironment: true)
+        guard needsConfirm,
               !Self.isSystemInitiatedQuit, let host = keyController ?? frontmostController else { return .terminateNow }
         guard host.window.attachedSheet == nil else { return .terminateCancel }
-        host.presentCloseConfirmation(tabCount: controllers.count, closesEnvironment: true) { [weak self] confirmed in
+        host.presentCloseConfirmation(tabCount: controllers.count, closesEnvironment: true, fromApplicationQuit: true) { [weak self] confirmed in
             self?.replyToTermination(confirmed)
         }
         return .terminateLater
@@ -842,10 +970,10 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
 
     func applicationWillTerminate(_ notification: Notification) {
         // ⌘Q 时窗口都还开着：记下全部标签。关掉最后一个窗口时已经在关窗口那里记过了。
-        if !controllers.isEmpty { saveLastSession(openTabURLs) }
+        if !controllers.isEmpty, !destroyedDisposableProfile { saveLastSession(openTabURLs) }
         removeExtensionsSyncObserver()
         if #available(macOS 15.4, *) { extensionBridge?.shutdown() }
-        history.flush()
+        if !destroyedDisposableProfile { history.flush() }
         stopAgentBridge()
         RunnerMain.stopSingbox()
     }

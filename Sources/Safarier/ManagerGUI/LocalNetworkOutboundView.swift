@@ -16,12 +16,47 @@ struct LocalNetworkOutboundView: View {
         )
     }
 
-    private var showsClashTUNWebRTCHint: Bool {
-        editor.values.outboundKind == .direct
-            && editor.values.bypassSystemProxy
-            && model.localNetworkSnapshot.hasActiveTunnel
-            && !editor.values.spi.contains(.disableWebRTC)
-            && resolution.onlineService != nil
+    /// 本机直连模式下可能发生 WebRTC 出口分裂的场景（Clash TUN 或锁定副网卡与主网隔离）。
+    enum WebRTCLeakWarningKind: Equatable {
+        case clashTUN
+        case isolatedSecondaryInterface(primaryName: String)
+        case clashTUNAndIsolatedSecondaryInterface(primaryName: String)
+    }
+
+    static func webRTCLeakWarning(
+        outboundKind: ProfileEditorView.OutboundKind,
+        bypassSystemProxy: Bool,
+        hasActiveTunnel: Bool,
+        resolution: LocalDirectResolution,
+        spi: SPIFeatures
+    ) -> WebRTCLeakWarningKind? {
+        guard outboundKind == .direct,
+              bypassSystemProxy,
+              !spi.contains(.disableWebRTC),
+              resolution.onlineService != nil else {
+            return nil
+        }
+        let isolatedPrimary = resolution.isolatedPrimaryService
+        switch (hasActiveTunnel, isolatedPrimary) {
+        case (true, let primary?):
+            return .clashTUNAndIsolatedSecondaryInterface(primaryName: primary.resolvedDisplayName)
+        case (true, nil):
+            return .clashTUN
+        case (false, let primary?):
+            return .isolatedSecondaryInterface(primaryName: primary.resolvedDisplayName)
+        case (false, nil):
+            return nil
+        }
+    }
+
+    private var webRTCLeakWarning: WebRTCLeakWarningKind? {
+        Self.webRTCLeakWarning(
+            outboundKind: editor.values.outboundKind,
+            bypassSystemProxy: editor.values.bypassSystemProxy,
+            hasActiveTunnel: model.localNetworkSnapshot.hasActiveTunnel,
+            resolution: resolution,
+            spi: editor.values.spi
+        )
     }
 
     var body: some View {
@@ -30,8 +65,8 @@ struct LocalNetworkOutboundView: View {
                 model.ensureLocalNetworkExitIPsLoaded()
             }
         localInterfaceStatusCard
-        if showsClashTUNWebRTCHint {
-            clashTUNWebRTCHintBanner
+        if let warning = webRTCLeakWarning {
+            webRTCLeakHintBanner(warning)
         }
     }
 
@@ -72,7 +107,18 @@ struct LocalNetworkOutboundView: View {
             }
         )
 
-        return LabeledContent {
+        return HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("出网网卡")
+                Text("默认跟随主网络；可锁定到 Wi-Fi 热点或副网卡")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .layoutPriority(1)
+
+            Spacer(minLength: 8)
+
             HStack(spacing: 6) {
                 Picker("出网网卡", selection: selection) {
                     Text(autoTitle).tag(String?.none)
@@ -91,6 +137,8 @@ struct LocalNetworkOutboundView: View {
                     }
                 }
                 .labelsHidden()
+                .frame(maxWidth: 230, alignment: .trailing)
+
                 Button {
                     model.refreshLocalNetworks(forceExitIPRefresh: true)
                 } label: {
@@ -98,13 +146,11 @@ struct LocalNetworkOutboundView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .fixedSize()
                 .disabled(model.isRefreshingLocalNetworks)
                 .help("重新扫描本机物理网卡并刷新公网出口 IP")
                 .accessibilityLabel(Text("重新扫描本机物理网卡并刷新公网出口 IP"))
             }
-        } label: {
-            Text("出网网卡")
-            Text("默认跟随主网络；可锁定到 Wi-Fi 热点或副网卡")
         }
     }
 
@@ -155,9 +201,8 @@ struct LocalNetworkOutboundView: View {
             switch resolution {
             case .automaticOnline(let service):
                 onlineStatusCard(service: service, isolatedFromPrimary: nil)
-            case .pinnedOnline(let service, let primaryService):
-                let isolatedPrimary = (primaryService != nil && primaryService?.id != service.id) ? primaryService : nil
-                onlineStatusCard(service: service, isolatedFromPrimary: isolatedPrimary)
+            case .pinnedOnline(let service, _):
+                onlineStatusCard(service: service, isolatedFromPrimary: resolution.isolatedPrimaryService)
             case .pinnedOffline(let service):
                 dangerStatusCard(
                     title: L10n.text("已锁定的 %@（%@）当前未连接", service.resolvedDisplayName, service.interfaceName),
@@ -182,10 +227,36 @@ struct LocalNetworkOutboundView: View {
         }
     }
 
+    private var preferOverseasFallbackDNS: Bool {
+        let effectiveTimeZone: String? = {
+            guard editor.values.timeZoneSource == .custom else { return nil }
+            let trimmed = editor.values.timeZone.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }()
+        let effectiveLanguages: [String] = {
+            if editor.values.languageSource == .custom {
+                return editor.values.languages.split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+            }
+            if let tz = effectiveTimeZone, let locale = CountryLocaleTable.locale(forTimeZone: tz) {
+                return locale.languages
+            }
+            return []
+        }()
+        return LocalNetworkInterfaceResolver.shouldPreferOverseasFallbackDNS(
+            languages: effectiveLanguages,
+            timeZoneIdentifier: effectiveTimeZone
+        )
+    }
+
     private func onlineStatusCard(service: NetworkServiceState, isolatedFromPrimary: NetworkServiceState?) -> some View {
         let isIsolated = isolatedFromPrimary != nil
         let exitIPState = model.localNetworkExitIPState(for: service)
-        let candidates = LocalNetworkInterfaceResolver.candidateDNSServers(for: service)
+        let candidates = LocalNetworkInterfaceResolver.candidateDNSServers(
+            for: service,
+            preferOverseasFallback: preferOverseasFallbackDNS
+        )
         let dnsSummary = candidates.prefix(2).joined(separator: " / ")
         let bgColor = isIsolated ? palette.positiveBadgeBackground : palette.cardSecondaryBackground
         let borderColor = isIsolated ? palette.positiveBadgeBorder : palette.borderColor
@@ -284,14 +355,25 @@ struct LocalNetworkOutboundView: View {
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.dangerBadgeStroke, lineWidth: 1))
     }
 
-    // MARK: - Clash TUN 下 WebRTC 出口分裂一键关闭提醒
+    // MARK: - 虚拟隧道 / 副网卡隔离下 WebRTC 出口分裂一键关闭提醒
 
-    private var clashTUNWebRTCHintBanner: some View {
+    private func webRTCLeakWarningMessage(for kind: WebRTCLeakWarningKind) -> String {
+        switch kind {
+        case .clashTUN:
+            return L10n.text("检测到本机运行虚拟隧道（如 Clash TUN），网页 WebRTC 的 UDP 流量默认不走代理；建议关闭 WebRTC 防止出口分裂。")
+        case .isolatedSecondaryInterface(let primaryName):
+            return L10n.text("已锁定副网卡与主网「%@」隔离，网页 WebRTC 的 UDP 流量仍会走系统默认路由并暴露主网 IP；建议关闭 WebRTC 防止出口分裂。", primaryName)
+        case .clashTUNAndIsolatedSecondaryInterface(let primaryName):
+            return L10n.text("已锁定副网卡与主网「%@」隔离且检测到虚拟隧道，网页 WebRTC 的 UDP 流量默认不走代理；建议关闭 WebRTC 防止出口分裂。", primaryName)
+        }
+    }
+
+    private func webRTCLeakHintBanner(_ kind: WebRTCLeakWarningKind) -> some View {
         HStack(alignment: .center, spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.callout)
                 .foregroundStyle(palette.warningBadgeText)
-            Text("检测到本机运行虚拟隧道（如 Clash TUN），网页 WebRTC 的 UDP 流量默认不走代理；建议关闭 WebRTC 防止出口分裂。")
+            Text(webRTCLeakWarningMessage(for: kind))
                 .font(.caption)
                 .foregroundStyle(palette.warningBadgeText)
                 .fixedSize(horizontal: false, vertical: true)

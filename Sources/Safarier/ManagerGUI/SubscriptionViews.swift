@@ -241,6 +241,8 @@ struct SubscriptionEditorView: View {
             .padding(16)
         }
         .frame(width: 560, height: 380)
+        .interactiveDismissDisabled(busy)
+        .outsideClickDismissDisabled(busy)
         .onChange(of: [name, url]) { errorText = nil }
     }
 

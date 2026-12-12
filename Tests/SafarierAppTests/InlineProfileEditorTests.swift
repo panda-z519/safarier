@@ -690,4 +690,334 @@ final class InlineProfileEditorTests: XCTestCase {
         XCTAssertEqual(slowModel.localNetworkExitIPState(for: wifi), .resolved("198.51.100.42"))
         XCTAssertEqual(slowCounter.count(for: "svc-wifi"), 1, "切环境重复触发按需加载不应取消并重跑进行中的同指纹探测")
     }
+
+    @MainActor
+    func testStrictSignupPresetAndSecondaryNICWebRTCWarning() throws {
+        // 1. 新建临时环境套用强风控注册配置：自动切为洁净持久环境并补齐兼容开关
+        var newValues = ProfileEditorValues(original: nil)
+        newValues.name = "Oracle-US"
+        newValues.mode = .ephemeral
+        let switched = newValues.applyStrictSignupPreset(isNew: true, shouldDisableWebRTC: true)
+        XCTAssertTrue(switched)
+        XCTAssertEqual(newValues.mode, .persistent)
+        XCTAssertFalse(newValues.spi.contains(.fingerprintingProtections))
+        XCTAssertTrue(newValues.spi.contains(.safariAPIs))
+        XCTAssertTrue(newValues.spi.contains(.disableWebRTC))
+        XCTAssertTrue(newValues.disableTrackingPrevention)
+        XCTAssertTrue(newValues.allowAutomaticPopups)
+        XCTAssertTrue(newValues.ignoreGlobalExtensions)
+        XCTAssertTrue(newValues.matchesStrictSignupPreset(isNew: true, shouldDisableWebRTC: true))
+
+        // 手动关闭 fontAllowlist 或 engineTimeZone 后，不再被判为已完整适配预设
+        var partialValues = newValues
+        partialValues.spi.remove(.fontAllowlist)
+        XCTAssertFalse(partialValues.matchesStrictSignupPreset(isNew: true, shouldDisableWebRTC: true))
+
+        let built = try newValues.profile(original: nil)
+        XCTAssertEqual(built.mode, .persistent)
+        XCTAssertTrue(built.disableTrackingPrevention)
+        XCTAssertTrue(built.allowAutomaticPopups)
+        XCTAssertTrue(built.ignoreGlobalExtensions)
+
+        // 2. 编辑已有临时环境套用强风控配置：不篡改原有 mode，仍开启兼容开关
+        let existingEphemeral = Profile(name: "ExistingEph", mode: .ephemeral)
+        var editValues = ProfileEditorValues(original: existingEphemeral)
+        let switchedExisting = editValues.applyStrictSignupPreset(isNew: false, shouldDisableWebRTC: false)
+        XCTAssertFalse(switchedExisting)
+        XCTAssertEqual(editValues.mode, .ephemeral)
+        XCTAssertFalse(editValues.spi.contains(.fingerprintingProtections))
+        XCTAssertTrue(editValues.disableTrackingPrevention)
+        XCTAssertTrue(editValues.allowAutomaticPopups)
+        XCTAssertTrue(editValues.ignoreGlobalExtensions)
+
+        // 3. 副网卡与主网隔离时（即使没有 Clash TUN）也必须触发 WebRTC 出口分裂警告
+        let primary = NetworkServiceState(id: "svc-eth", interfaceName: "en5", displayName: "USB LAN", kind: .ethernet, ipv4Addresses: ["192.168.1.10"], router: "192.168.1.1")
+        let hotspot = NetworkServiceState(id: "svc-wifi", interfaceName: "en0", displayName: "iPhone 热点", kind: .wifi, ipv4Addresses: ["172.20.10.2"], router: "172.20.10.1")
+        let isolatedResolution = LocalDirectResolution.pinnedOnline(service: hotspot, primaryService: primary)
+
+        XCTAssertEqual(
+            LocalNetworkOutboundView.webRTCLeakWarning(
+                outboundKind: .direct,
+                bypassSystemProxy: true,
+                hasActiveTunnel: false,
+                resolution: isolatedResolution,
+                spi: .defaultFeatures
+            ),
+            .isolatedSecondaryInterface(primaryName: "USB LAN")
+        )
+        XCTAssertEqual(
+            LocalNetworkOutboundView.webRTCLeakWarning(
+                outboundKind: .direct,
+                bypassSystemProxy: true,
+                hasActiveTunnel: true,
+                resolution: isolatedResolution,
+                spi: .defaultFeatures
+            ),
+            .clashTUNAndIsolatedSecondaryInterface(primaryName: "USB LAN")
+        )
+        XCTAssertNil(
+            LocalNetworkOutboundView.webRTCLeakWarning(
+                outboundKind: .direct,
+                bypassSystemProxy: true,
+                hasActiveTunnel: false,
+                resolution: isolatedResolution,
+                spi: SPIFeatures.defaultFeatures.union([.disableWebRTC])
+            )
+        )
+
+        // 4. 隐私报告在关闭 ITP 时应如实反映状态
+        let items = PrivacyReportPopover.protectionItems(
+            profile: built,
+            report: PrivacyCapabilityReport(),
+            outboundDescription: "直连"
+        )
+        XCTAssertTrue(items.contains { $0.detail.contains("已关闭智能防跟踪（ITP）") })
+
+        // 5. 浏览器扩展行在 isGlobalIgnored == true 时：隐藏恢复全局按钮、禁用开关，但保持卸载按钮可用
+        let ignoredRow = ExtensionManagementRowView(
+            record: SafarierExtensionRecord(name: "GlobalBlocker", version: "1.0", manifestVersion: 3, isEnabledGlobally: true),
+            scopeState: .globalDisabledForProfile,
+            icon: nil,
+            isEnabled: false,
+            statusColor: .secondaryLabelColor,
+            statusTextColor: .secondaryLabelColor,
+            statusText: "已忽略全局扩展",
+            statusToolTip: nil,
+            canOpenOptions: false,
+            isBusy: false,
+            isGlobalIgnored: true
+        )
+        XCTAssertTrue(ignoredRow.restoreGlobalButton.isHidden)
+        XCTAssertFalse(ignoredRow.enableSwitch.isEnabled)
+        XCTAssertTrue(ignoredRow.uninstallButton.isEnabled)
+    }
+
+    @MainActor
+    func testSheetOutsideClickDismissDecision() {
+        let sheetFrame = NSRect(x: 260, y: 140, width: 580, height: 600)
+        let outsideInParent = NSPoint(x: 150, y: 300)
+        let insideSheet = NSPoint(x: 400, y: 300)
+
+        XCTAssertTrue(
+            SheetOutsideClickDismiss.shouldDismiss(
+                eventWindowIsParent: true,
+                clickPointInScreen: outsideInParent,
+                sheetFrame: sheetFrame,
+                hasChildSheet: false,
+                isDisabled: false
+            ),
+            "点击父窗口内且在顶层弹窗之外的区域应关闭弹窗"
+        )
+        XCTAssertFalse(
+            SheetOutsideClickDismiss.shouldDismiss(
+                eventWindowIsParent: true,
+                clickPointInScreen: insideSheet,
+                sheetFrame: sheetFrame,
+                hasChildSheet: false,
+                isDisabled: false
+            ),
+            "点击弹窗内部不应关闭"
+        )
+        XCTAssertFalse(
+            SheetOutsideClickDismiss.shouldDismiss(
+                eventWindowIsParent: false,
+                clickPointInScreen: outsideInParent,
+                sheetFrame: sheetFrame,
+                hasChildSheet: false,
+                isDisabled: false
+            ),
+            "点击非父窗口区域不应关闭"
+        )
+        XCTAssertFalse(
+            SheetOutsideClickDismiss.shouldDismiss(
+                eventWindowIsParent: true,
+                clickPointInScreen: outsideInParent,
+                sheetFrame: sheetFrame,
+                hasChildSheet: true,
+                isDisabled: false
+            ),
+            "存在子弹窗或确认 Alert 时不应绕过关闭父弹窗"
+        )
+        XCTAssertFalse(
+            SheetOutsideClickDismiss.shouldDismiss(
+                eventWindowIsParent: true,
+                clickPointInScreen: outsideInParent,
+                sheetFrame: sheetFrame,
+                hasChildSheet: false,
+                hasVisibleChildWindow: true,
+                isDisabled: false
+            ),
+            "弹窗展开了可见 Popover 等子窗口时不应误关底层编辑弹窗"
+        )
+        XCTAssertFalse(
+            SheetOutsideClickDismiss.shouldDismiss(
+                eventWindowIsParent: true,
+                clickPointInScreen: outsideInParent,
+                sheetFrame: sheetFrame,
+                hasChildSheet: false,
+                hasAppModalWindow: true,
+                isDisabled: false
+            ),
+            "存在 NSOpenPanel 等应用级模态面板时不应误关底层弹窗"
+        )
+        XCTAssertFalse(
+            SheetOutsideClickDismiss.shouldDismiss(
+                eventWindowIsParent: true,
+                clickPointInScreen: outsideInParent,
+                sheetFrame: sheetFrame,
+                hasChildSheet: false,
+                isDisabled: true
+            ),
+            "保存或导入进行中禁用点外关闭时不得关闭"
+        )
+    }
+
+    @MainActor
+    func testStrictSignupPreflightAuditorAutoFixesAndDisposableActions() async throws {
+        let wifi = NetworkServiceState(
+            id: "svc-wifi",
+            interfaceName: "en0",
+            displayName: "Wi-Fi",
+            kind: .wifi,
+            ipv4Addresses: ["192.168.1.20"],
+            router: "192.168.1.1"
+        )
+        let snapshot = NetworkStateSnapshot(
+            primaryInterface: "en0",
+            primaryServiceID: "svc-wifi",
+            serviceOrder: ["svc-wifi"],
+            services: [wifi],
+            hasActiveTunnel: true
+        )
+        let adBlocker = SafarierExtensionRecord(
+            name: "AdGuard for Safari",
+            version: "1.0",
+            manifestVersion: 3,
+            isEnabledGlobally: true
+        )
+        let matchingBaseline = EngineBaselineDiagnostic(
+            loadedWebKit: "20625.1.1.1",
+            installedSafari: "27.0",
+            safariStagedWebKit: "20625.1.1.1",
+            relationship: .sharedEngine,
+            mappedSafariVersion: "27.0",
+            selectedSafariVersion: "27.0",
+            matchesEngine: true,
+            note: "ok"
+        )
+
+        // 1. 临时模式 + 开了 AFP/ITP + 本机直连有 TUN 但未关 WebRTC + 继承高风险扩展 + 实测 US 出口但系统 CN 时区
+        var values = ProfileEditorValues(original: nil)
+        values.name = "Oracle-Audit"
+        values.mode = .ephemeral
+        values.outboundKind = .direct
+        values.bypassSystemProxy = true
+        values.spi = [.fingerprintingProtections, .safariAPIs]
+        values.disableTrackingPrevention = false
+        values.allowAutomaticPopups = false
+        values.ignoreGlobalExtensions = false
+        values.languageSource = .custom
+        values.languages = "zh-CN, zh"
+        values.timeZoneSource = .custom
+        values.timeZone = "Asia/Shanghai"
+
+        let liveUS = LiveExitGeoSnapshot(
+            exitIP: "198.51.100.8",
+            countryCode: "US",
+            languages: ["en-US", "en"],
+            timeZoneIdentifier: "America/Los_Angeles",
+            sourceLabel: "api.ip.sb"
+        )
+        let input = StrictSignupPreflightAuditor.AuditInput(
+            values: values,
+            isNew: true,
+            localNetworkSnapshot: snapshot,
+            installedExtensions: [adBlocker],
+            engineBaseline: matchingBaseline,
+            liveGeo: liveUS,
+            systemRegionCode: "CN",
+            systemTimeZoneIdentifier: "Asia/Shanghai"
+        )
+        let before = StrictSignupPreflightAuditor.audit(input)
+        XCTAssertEqual(before.overallSeverity, .critical)
+        XCTAssertEqual(before.criticalCount, 5, "存储、AFP/ITP、WebRTC、高风险扩展、跨国地理 5 项均应标红")
+        XCTAssertTrue(before.hasAutoFixableIssues)
+
+        // 2. 一键修复后应全部收敛为通过（且本机直连支持切为 .proxy 跟随出口并开启 cleanDisposable）
+        let changed = StrictSignupPreflightAuditor.applyAutoFixes(to: &values, input: input)
+        XCTAssertTrue(changed)
+        XCTAssertEqual(values.mode, .persistent)
+        XCTAssertTrue(values.cleanDisposable)
+        XCTAssertFalse(values.spi.contains(.fingerprintingProtections))
+        XCTAssertTrue(values.spi.contains(.disableWebRTC))
+        XCTAssertTrue(values.spi.contains(.engineTimeZone))
+        XCTAssertTrue(values.disableTrackingPrevention)
+        XCTAssertTrue(values.allowAutomaticPopups)
+        XCTAssertTrue(values.ignoreGlobalExtensions)
+        XCTAssertEqual(values.languageSource, .proxy)
+        XCTAssertEqual(values.timeZoneSource, .proxy)
+
+        let afterInput = StrictSignupPreflightAuditor.AuditInput(
+            values: values,
+            isNew: true,
+            localNetworkSnapshot: snapshot,
+            installedExtensions: [adBlocker],
+            engineBaseline: matchingBaseline,
+            liveGeo: liveUS,
+            systemRegionCode: "CN",
+            systemTimeZoneIdentifier: "Asia/Shanghai"
+        )
+        let after = StrictSignupPreflightAuditor.audit(afterInput)
+        XCTAssertEqual(after.overallSeverity, .pass)
+        XCTAssertEqual(after.criticalCount, 0)
+        XCTAssertEqual(after.warningCount, 0)
+
+        // 2b. 代理或本机直连下若用户自定义语言/时区与实测出口同国、仅漏开 engineTimeZone，一键修复不得抹掉自定义设置
+        var customMatched = values
+        customMatched.languageSource = .custom
+        customMatched.languages = "en-US, en"
+        customMatched.timeZoneSource = .custom
+        customMatched.timeZone = "America/New_York"
+        customMatched.spi.remove(.engineTimeZone)
+        let customInput = StrictSignupPreflightAuditor.AuditInput(
+            values: customMatched,
+            isNew: true,
+            localNetworkSnapshot: snapshot,
+            installedExtensions: [adBlocker],
+            engineBaseline: matchingBaseline,
+            liveGeo: liveUS,
+            systemRegionCode: "CN",
+            systemTimeZoneIdentifier: "Asia/Shanghai"
+        )
+        XCTAssertTrue(StrictSignupPreflightAuditor.applyAutoFixes(to: &customMatched, input: customInput))
+        XCTAssertEqual(customMatched.languageSource, .custom, "同国自定义语言不应被一键修复覆写")
+        XCTAssertEqual(customMatched.timeZoneSource, .custom, "同国自定义时区不应被一键修复覆写")
+        XCTAssertEqual(customMatched.timeZone, "America/New_York")
+        XCTAssertTrue(customMatched.spi.contains(.engineTimeZone), "应仅补开引擎层时区同步")
+
+        // 3. 保存本机直连 + 跟随出口 + 洁净试用，再验证管理器一键转正与换新重建
+        let model = ManagerModel(workspace: workspace)
+        let editor = ProfileEditorState(original: nil)
+        editor.values = values
+        let saved = await editor.save(using: model, selectSavedProfile: true)
+        XCTAssertTrue(saved, "本机直连配合跟随出口语言/时区应允许正常保存：\(editor.errorText ?? "")")
+
+        let created = try XCTUnwrap(model.profiles.first { $0.name == "Oracle-Audit" })
+        XCTAssertTrue(created.isCleanDisposablePersistent)
+        XCTAssertTrue(created.followProxyLanguages)
+        XCTAssertTrue(created.followProxyTimeZone)
+
+        // 换新重建：ID 必须变化且保留洁净试用与配置
+        await model.performRecreateCleanDisposableProfile(created)
+        let recreated = try XCTUnwrap(model.profiles.first { $0.name == "Oracle-Audit" })
+        XCTAssertNotEqual(recreated.id, created.id, "换新重试必须生成全新的隔离环境 ID")
+        XCTAssertTrue(recreated.isCleanDisposablePersistent)
+        XCTAssertTrue(recreated.bypassSystemProxy)
+
+        // 一键转正
+        model.promoteDisposableProfile(recreated)
+        let promoted = try XCTUnwrap(workspace.profiles.record(id: recreated.id))
+        XCTAssertFalse(promoted.cleanDisposable)
+        XCTAssertFalse(promoted.isCleanDisposablePersistent)
+    }
 }

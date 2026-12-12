@@ -399,7 +399,7 @@ struct ExtensionsWorkspaceView: View {
             return record.isEnabledGlobally
         case .partialProfiles:
             return (!record.isEnabledGlobally && !record.enabledProfileIDs.isEmpty)
-                || (record.isEnabledGlobally && !record.disabledProfileIDs.isEmpty)
+                || (record.isEnabledGlobally && (!record.disabledProfileIDs.isEmpty || model.profiles.contains(where: \.ignoreGlobalExtensions)))
         case .unused:
             return !record.isEnabledGlobally && record.enabledProfileIDs.isEmpty
         case .upgradable:
@@ -412,7 +412,7 @@ struct ExtensionsWorkspaceView: View {
         isSelected: Bool,
         upgradable: DiscoveredLocalExtension?
     ) -> some View {
-        let enabledCount = model.profiles.filter { record.isEnabled(for: $0.id) }.count
+        let enabledCount = model.profiles.filter { record.isEnabled(for: $0.id, ignoreGlobal: $0.ignoreGlobalExtensions) }.count
 
         return HStack(alignment: .center, spacing: 12) {
             ZStack(alignment: .topTrailing) {
@@ -420,7 +420,7 @@ struct ExtensionsWorkspaceView: View {
                     recordID: record.id,
                     resourceRoot: model.workspace.extensionResourceDirectory(for: record),
                     version: record.revision ?? record.version,
-                    isActive: record.isEnabledGlobally || !record.enabledProfileIDs.isEmpty,
+                    isActive: enabledCount > 0 || (model.profiles.isEmpty && record.isEnabledGlobally),
                     size: 36
                 )
                 if let upgradable {

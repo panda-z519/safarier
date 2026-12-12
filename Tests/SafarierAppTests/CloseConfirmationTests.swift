@@ -233,4 +233,62 @@ final class CloseConfirmationTests: XCTestCase {
         session.confirmsBeforeClose = false
         XCTAssertEqual(session.applicationShouldTerminate(NSApp), .terminateNow)
     }
+
+    func testCleanDisposableProfileCloseDecisionKeepAndDestroy() throws {
+        // 1. 洁净注册试用环境即使关掉了普通「关闭前询问」，关最后一个窗口仍必须弹出三选一询问，且选保留会写盘转正
+        let keepProfile = Profile(name: "Oracle试用-保留", mode: .persistent, cleanDisposable: true)
+        try environment.workspace.profiles.insert(keepProfile)
+        let keepSession = try environment.makeSession(profile: keepProfile)
+        keepSession.confirmsBeforeClose = false
+
+        let keepController = keepSession.openWindow(url: nil)
+        let page = url("https://signup.example.invalid/")
+        TestBrowserEnvironment.load(keepController, url: page, title: "Signup")
+
+        XCTAssertFalse(keepController.windowShouldClose(keepController.window), "洁净注册试用环境关闭最后窗口必须询问保留或销毁")
+        let keepAlert = try XCTUnwrap(keepController.closeConfirmation)
+        XCTAssertEqual(keepAlert.buttons.map(\.title), ["保留为正式环境", "销毁环境与数据", "取消"])
+        XCTAssertFalse(keepAlert.showsSuppressionButton, "洁净试用决策不允许通过「不再询问」跳过")
+
+        keepController.window.endSheet(keepAlert.window, returnCode: .alertFirstButtonReturn)
+        TestBrowserEnvironment.spin()
+        XCTAssertTrue(keepSession.openControllers.isEmpty)
+        XCTAssertFalse(keepSession.profile.cleanDisposable, "选保留后内存态应转为正式环境")
+        XCTAssertEqual(try environment.workspace.profiles.record(id: keepProfile.id)?.cleanDisposable, false, "选保留后 profiles.json 应同步转正")
+        XCTAssertEqual(keepSession.history.lastSessionTabURLs, [page], "保留转正后应正常记录上次会话")
+
+        // 2. 选「销毁环境与数据」：先清持久网站数据，再删记录和产物，且阻止写入历史会话
+        let destroyProfile = Profile(name: "Oracle试用-销毁", mode: .persistent, cleanDisposable: true)
+        try environment.workspace.profiles.insert(destroyProfile)
+        let destroySession = try environment.makeSession(profile: destroyProfile)
+        var removedStoreIDs: [UUID] = []
+        destroySession.removePersistentWebsiteData = { id in
+            removedStoreIDs.append(id)
+        }
+
+        let destroyController = destroySession.openWindow(url: nil)
+        TestBrowserEnvironment.load(destroyController, url: page, title: "FailedSignup")
+        XCTAssertFalse(destroyController.windowShouldClose(destroyController.window))
+        let destroyAlert = try XCTUnwrap(destroyController.closeConfirmation)
+        destroyController.window.endSheet(destroyAlert.window, returnCode: .alertSecondButtonReturn)
+        TestBrowserEnvironment.spin()
+
+        XCTAssertTrue(destroySession.openControllers.isEmpty)
+        XCTAssertFalse(destroySession.configuration.websiteDataStore.isPersistent, "销毁前必须释放持久数据存储强引用")
+        XCTAssertEqual(removedStoreIDs, [destroyProfile.id], "销毁前必须触发底层持久网站数据清除")
+        XCTAssertNil(try environment.workspace.profiles.record(id: destroyProfile.id), "销毁后应从 profiles.json 删除该环境")
+        XCTAssertEqual(destroySession.history.lastSessionTabURLs, [], "销毁后不得再向磁盘写回上次会话")
+
+        // 3. 运行中环境若已在管理器/CLI 转正，关闭窗口时必须重读磁盘最新状态并跳过销毁询问
+        let externallyPromoted = Profile(name: "Oracle试用-外部转正", mode: .persistent, cleanDisposable: true)
+        try environment.workspace.profiles.insert(externallyPromoted)
+        let promotedSession = try environment.makeSession(profile: externallyPromoted)
+        promotedSession.confirmsBeforeClose = false
+        try environment.workspace.profiles.mutate(id: externallyPromoted.id) { $0.cleanDisposable = false }
+
+        let promotedController = promotedSession.openWindow(url: nil)
+        XCTAssertFalse(promotedSession.requiresDisposableCloseDecision, "磁盘已转正时不得再弹销毁决策框")
+        XCTAssertTrue(promotedController.windowShouldClose(promotedController.window))
+        XCTAssertNil(promotedController.closeConfirmation)
+    }
 }

@@ -42,7 +42,22 @@ enum RunnerMain {
             switch profile.outbound {
             case .direct(let bypassSystemProxy, let pinnedInterface):
                 if bypassSystemProxy {
-                    let target = try LocalNetworkInterfaceResolver.resolveCurrent(pinned: pinnedInterface)
+                    let relaunchedGeo = ProxyGeoResult(relaunchedFrom: ProcessInfo.processInfo.environment)
+                    let effectiveTimeZoneForDNS = profile.followProxyTimeZone
+                        ? (relaunchedGeo?.timeZoneIdentifier ?? profile.timeZoneIdentifier)
+                        : profile.timeZoneIdentifier
+                    let effectiveLanguagesForDNS = profile.resolvedLanguages(
+                        proxyLanguages: relaunchedGeo?.languages,
+                        proxyTimeZone: relaunchedGeo?.timeZoneIdentifier
+                    )
+                    let preferOverseasDNS = LocalNetworkInterfaceResolver.shouldPreferOverseasFallbackDNS(
+                        languages: effectiveLanguagesForDNS,
+                        timeZoneIdentifier: effectiveTimeZoneForDNS
+                    )
+                    let target = try LocalNetworkInterfaceResolver.resolveCurrent(
+                        pinned: pinnedInterface,
+                        preferOverseasFallback: preferOverseasDNS
+                    )
                     let dnsSelection = try LocalNetworkDNSProber.selectActiveDNS(
                         candidates: target.candidateDNSServers,
                         interfaceName: target.interfaceName

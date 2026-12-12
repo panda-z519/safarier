@@ -18,6 +18,10 @@ struct ProfileEditorValues: Equatable {
     var deviceModel: String?
     var spi: SPIFeatures
     var hideApplePayCardStatus: Bool
+    var disableTrackingPrevention: Bool
+    var allowAutomaticPopups: Bool
+    var ignoreGlobalExtensions: Bool
+    var cleanDisposable: Bool
     var notes: String
     var customJSON: String
     var bypassSystemProxy: Bool
@@ -65,6 +69,10 @@ struct ProfileEditorValues: Equatable {
         deviceModel = original?.deviceModel
         spi = original?.spi ?? ProfileEditorView.defaultSPI(for: .persistent)
         hideApplePayCardStatus = original?.hideApplePayCardStatus ?? true
+        disableTrackingPrevention = original?.disableTrackingPrevention ?? false
+        allowAutomaticPopups = original?.allowAutomaticPopups ?? true
+        ignoreGlobalExtensions = original?.ignoreGlobalExtensions ?? false
+        cleanDisposable = original?.isCleanDisposablePersistent ?? false
         notes = original?.notes ?? ""
         groupID = original?.groupID ?? defaultGroupID
     }
@@ -72,8 +80,8 @@ struct ProfileEditorValues: Equatable {
     func profile(original: Profile?) throws -> Profile {
         let tabs = try startupTabs.enumerated().map { try $0.element.validatedTab(at: $0.offset) }
 
-        if outboundKind == .direct, languageSource == .proxy || timeZoneSource == .proxy {
-            throw ProfileEditorError.invalid(L10n.text("「跟随代理」需要选择独立代理或订阅节点。"))
+        if outboundKind == .direct && !bypassSystemProxy, languageSource == .proxy || timeZoneSource == .proxy {
+            throw ProfileEditorError.invalid(L10n.text("「跟随出口」需要选择代理、订阅节点或开启「强制使用本机网络」。"))
         }
         if let message = ProfileEditorView.customRegionError(languageSource: languageSource, languages: languages, timeZoneSource: timeZoneSource, timeZone: timeZone) {
             throw ProfileEditorError.invalid(message)
@@ -111,11 +119,56 @@ struct ProfileEditorValues: Equatable {
         profile.deviceModel = deviceModel
         profile.spi = spi
         profile.hideApplePayCardStatus = hideApplePayCardStatus
+        profile.disableTrackingPrevention = disableTrackingPrevention
+        profile.allowAutomaticPopups = allowAutomaticPopups
+        profile.ignoreGlobalExtensions = ignoreGlobalExtensions
+        profile.cleanDisposable = profile.mode == .persistent ? cleanDisposable : false
         profile.notes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
         profile.groupID = groupID
 
         try profile.validate()
         return profile
+    }
+
+    /// 套用强风控注册 / 支付验证兼容配置（如甲骨文云注册、3DS 绑卡验证）：
+    /// - 新建环境时将临时无痕自动切为洁净持久环境以避开无痕存储检测（编辑已有环境保持原模式不变）；
+    /// - 关闭高级隐私保护（afp）与智能防跟踪（ITP），保留 Safari 专有接口、引擎时区与字体白名单；
+    /// - 允许异步自动弹窗并忽略全局扩展；若当前使用代理/副网卡隔离或存在活跃虚拟隧道，一并关闭 WebRTC。
+    /// 返回是否将新建环境的模式从临时切换为了持久。
+    @discardableResult
+    mutating func applyStrictSignupPreset(isNew: Bool, shouldDisableWebRTC: Bool) -> Bool {
+        var switchedToPersistent = false
+        if isNew && mode == .ephemeral {
+            mode = .persistent
+            switchedToPersistent = true
+        }
+        if isNew && mode == .persistent {
+            cleanDisposable = true
+        }
+        spi.remove(.fingerprintingProtections)
+        spi.formUnion([.engineTimeZone, .safariAPIs, .fontAllowlist])
+        if shouldDisableWebRTC {
+            spi.insert(.disableWebRTC)
+        }
+        disableTrackingPrevention = true
+        allowAutomaticPopups = true
+        ignoreGlobalExtensions = true
+        return switchedToPersistent
+    }
+
+    /// 当前草稿是否已满足强风控注册 / 支付兼容核心配置。
+    func matchesStrictSignupPreset(isNew: Bool, shouldDisableWebRTC: Bool) -> Bool {
+        let modeOK = !isNew || mode == .persistent
+        let webRTCOK = !shouldDisableWebRTC || spi.contains(.disableWebRTC)
+        return modeOK
+            && !spi.contains(.fingerprintingProtections)
+            && spi.contains(.engineTimeZone)
+            && spi.contains(.safariAPIs)
+            && spi.contains(.fontAllowlist)
+            && disableTrackingPrevention
+            && allowAutomaticPopups
+            && ignoreGlobalExtensions
+            && webRTCOK
     }
 }
 

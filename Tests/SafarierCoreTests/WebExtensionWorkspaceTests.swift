@@ -1519,6 +1519,48 @@ final class WebExtensionWorkspaceTests: XCTestCase {
         XCTAssertEqual(okManifest.compatibility.level, .full)
         XCTAssertTrue(okManifest.compatibility.warnings.isEmpty)
     }
+
+    func testIgnoreGlobalExtensionsFiltersGlobalButKeepsProfileSpecific() throws {
+        let root = try makeTempDirectory("ignore-global-ext")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
+
+        let globalDir = root.appendingPathComponent("ext-global", isDirectory: true)
+        let localDir = root.appendingPathComponent("ext-local", isDirectory: true)
+        try FileManager.default.createDirectory(at: globalDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
+        try Data(#"{"manifest_version":3,"name":"Global Blocker","version":"1.0.0"}"#.utf8)
+            .write(to: globalDir.appendingPathComponent("manifest.json"))
+        try Data(#"{"manifest_version":3,"name":"Profile Helper","version":"1.0.0"}"#.utf8)
+            .write(to: localDir.appendingPathComponent("manifest.json"))
+
+        let globalExt = try workspace.importOrUpgradeExtension(from: globalDir).record
+        let localExt = try workspace.importOrUpgradeExtension(from: localDir).record
+        try workspace.setGlobalExtension(globalExt.id, enabled: true)
+
+        let normalProfile = Profile(name: "Normal", mode: .persistent, ignoreGlobalExtensions: false)
+        let cleanProfile = Profile(name: "CleanSignup", mode: .persistent, ignoreGlobalExtensions: true)
+        try workspace.profiles.insert(normalProfile)
+        try workspace.profiles.insert(cleanProfile)
+        try workspace.enableExtension(localExt.id, for: cleanProfile.id)
+
+        XCTAssertEqual(try workspace.enabledExtensions(for: normalProfile).map(\.id), [globalExt.id])
+        XCTAssertEqual(try workspace.enabledExtensions(for: normalProfile.id).map(\.id), [globalExt.id])
+
+        XCTAssertEqual(try workspace.enabledExtensions(for: cleanProfile).map(\.id), [localExt.id])
+        XCTAssertEqual(try workspace.enabledExtensions(for: cleanProfile.id).map(\.id), [localExt.id])
+
+        let fetchedGlobal = try XCTUnwrap(workspace.extensionRecords().first { $0.id == globalExt.id })
+        XCTAssertFalse(fetchedGlobal.isEnabled(for: cleanProfile.id, ignoreGlobal: true))
+        XCTAssertEqual(fetchedGlobal.scopeState(for: cleanProfile.id, ignoreGlobal: true), .globalDisabledForProfile)
+        XCTAssertTrue(fetchedGlobal.isEnabled(for: normalProfile.id, ignoreGlobal: false))
+        XCTAssertEqual(fetchedGlobal.scopeState(for: normalProfile.id, ignoreGlobal: false), .globalInherited)
+
+        // 显式 ignoreGlobal 路径不依赖 profiles.json，损坏 profiles.json 时不带显式参数的重载必须抛错而非静默回落 false
+        try Data("{corrupt".utf8).write(to: workspace.root.appendingPathComponent("profiles.json"))
+        XCTAssertEqual(try workspace.enabledExtensions(for: cleanProfile.id, ignoreGlobal: true).map(\.id), [localExt.id])
+        XCTAssertThrowsError(try workspace.enabledExtensions(for: cleanProfile.id))
+    }
 }
 
 private extension SafarierExtensionRecord {

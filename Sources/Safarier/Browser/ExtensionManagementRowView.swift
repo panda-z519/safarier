@@ -74,6 +74,7 @@ final class ExtensionManagementRowView: NSView {
         statusToolTip: String?,
         canOpenOptions: Bool,
         isBusy: Bool,
+        isGlobalIgnored: Bool = false,
         warningBadgeTitle: String? = nil,
         diagnosticMessages: [String] = [],
         isDiagnosticsExpanded: Bool = false
@@ -162,8 +163,8 @@ final class ExtensionManagementRowView: NSView {
         restoreGlobalButton.bezelStyle = .rounded
         restoreGlobalButton.controlSize = .small
         restoreGlobalButton.font = .systemFont(ofSize: 11)
-        restoreGlobalButton.isHidden = scopeState != .globalDisabledForProfile
-        restoreGlobalButton.isEnabled = !isBusy
+        restoreGlobalButton.isHidden = isGlobalIgnored || scopeState != .globalDisabledForProfile
+        restoreGlobalButton.isEnabled = !isBusy && !isGlobalIgnored
         restoreGlobalButton.target = self
         restoreGlobalButton.action = #selector(restoreGlobalClicked(_:))
 
@@ -186,18 +187,22 @@ final class ExtensionManagementRowView: NSView {
 
         enableSwitch.controlSize = .small
         enableSwitch.state = isEnabled ? .on : .off
-        enableSwitch.isEnabled = !isBusy
+        enableSwitch.isEnabled = !isBusy && !isGlobalIgnored
         enableSwitch.target = self
         enableSwitch.action = #selector(switchChanged(_:))
-        switch scopeState {
-        case .globalInherited:
-            enableSwitch.toolTip = L10n.text("仅在当前环境停用此全局扩展")
-        case .globalDisabledForProfile:
-            enableSwitch.toolTip = L10n.text("在当前环境恢复继承全局扩展")
-        case .profileEnabled:
-            enableSwitch.toolTip = L10n.text("在当前环境停用此扩展")
-        case .disabled:
-            enableSwitch.toolTip = L10n.text("在当前环境启用此扩展")
+        if isGlobalIgnored {
+            enableSwitch.toolTip = L10n.text("当前环境已开启「忽略全局启用的扩展」，全局扩展不生效。")
+        } else {
+            switch scopeState {
+            case .globalInherited:
+                enableSwitch.toolTip = L10n.text("仅在当前环境停用此全局扩展")
+            case .globalDisabledForProfile:
+                enableSwitch.toolTip = L10n.text("在当前环境恢复继承全局扩展")
+            case .profileEnabled:
+                enableSwitch.toolTip = L10n.text("在当前环境停用此扩展")
+            case .disabled:
+                enableSwitch.toolTip = L10n.text("在当前环境启用此扩展")
+            }
         }
 
         uninstallButton.bezelStyle = .rounded

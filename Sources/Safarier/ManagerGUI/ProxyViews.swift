@@ -50,6 +50,8 @@ struct ProxyEditorView: View {
     var onSaved: ((ProxySettings) -> Void)?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.managerAppearancePalette) private var palette
+    @AppStorage(ManagerSidebarStyle.defaultsKey) private var sidebarStyleRaw = ManagerSidebarStyle.defaultStyle.rawValue
+    @AppStorage(ManagerColorTheme.defaultsKey) private var colorThemeRaw = ManagerColorTheme.defaultTheme.rawValue
     @State private var name: String
     @State private var kind: ProxyKind
     @State private var host: String
@@ -195,6 +197,8 @@ struct ProxyEditorView: View {
             .padding(16)
         }
         .frame(width: 560, height: upstreamEnabled ? (upstreamKind == .custom ? 760 : 650) : 540)
+        .interactiveDismissDisabled(isSaving)
+        .outsideClickDismissDisabled(isSaving)
         .onChange(of: [name, host, port, username, password]) { errorText = nil }
         .onChange(of: subscriptionID) { nodeName = nil; errorText = nil }
         .onChange(of: upstreamEnabled) { errorText = nil }
@@ -203,8 +207,14 @@ struct ProxyEditorView: View {
         .onChange(of: nodeName) { errorText = nil }
         .onChange(of: customJSON) { errorText = nil }
         .sheet(isPresented: $showNewProxy) {
-            ProxyEditorView(model: model, original: nil) { saved in
-                upstreamProxyID = saved.id
+            ManagerAppearanceProvider(
+                sidebarStyle: ManagerSidebarStyle.resolve(sidebarStyleRaw),
+                colorTheme: ManagerColorTheme.resolve(colorThemeRaw)
+            ) {
+                ProxyEditorView(model: model, original: nil) { saved in
+                    upstreamProxyID = saved.id
+                }
+                .dismissOnOutsideClick()
             }
         }
     }

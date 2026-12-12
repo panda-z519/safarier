@@ -51,7 +51,7 @@ extension BrowserSession {
 
     /// 启动初始化阶段加载当前已启用扩展的版本/修订快照并挂载原生扩展桥接与跨进程同步监听。
     func bootstrapExtensionSupport() {
-        if let enabledRecords = try? workspace.enabledExtensions(for: profile.id) {
+        if let enabledRecords = try? workspace.enabledExtensions(for: profile) {
             for record in enabledRecords {
                 syncedExtensionSnapshots[record.id] = (record.version, record.revision)
             }
@@ -274,10 +274,12 @@ extension BrowserSession {
     func importAndLoadExtension(from url: URL) async -> ExtensionLoadOutcome {
         let workspace = self.workspace
         let profileID = self.profile.id
+        let ignoreGlobal = self.profile.ignoreGlobalExtensions
         do {
             let importResult: ExtensionImportResult = try await Task.detached(priority: .userInitiated) {
                 let result = try workspace.importOrUpgradeExtension(from: url)
-                if !result.record.isEnabled(for: profileID) {
+                if !(ignoreGlobal && result.record.isEnabledGlobally),
+                   !result.record.isEnabled(for: profileID, ignoreGlobal: ignoreGlobal) {
                     try workspace.enableExtension(result.record.id, for: profileID)
                 }
                 return result
@@ -296,6 +298,16 @@ extension BrowserSession {
                 let prevText = ExtensionVersion.displayString(previousVersion)
                 let nextText = ExtensionVersion.displayString(record.version)
                 displayLabel = "\(record.name) (\(prevText) → \(nextText))"
+            }
+
+            if ignoreGlobal && record.isEnabledGlobally {
+                refreshAllExtensionToolbars()
+                return ExtensionLoadOutcome(
+                    succeeded: true,
+                    message: L10n.text("已更新全局扩展：%@；当前环境已开启「忽略全局启用的扩展」，未在此环境加载。", displayLabel),
+                    record: record,
+                    action: importResult.action
+                )
             }
 
             if let runtime = extensionRuntime {
@@ -357,9 +369,16 @@ extension BrowserSession {
     /// 在当前环境启用并立即热加载指定扩展（`SafarierWorkspace.enableExtension` 已发送跨进程同步通知，此处不重复双发）。
     @discardableResult
     func enableAndLoadExtension(id: UUID) async throws -> SafarierExtensionRecord? {
+        guard let existing = try workspace.extensionRecords().first(where: { $0.id == id }) else {
+            return nil
+        }
+        if profile.ignoreGlobalExtensions && existing.isEnabledGlobally {
+            refreshAllExtensionToolbars()
+            return existing
+        }
         try workspace.enableExtension(id, for: profile.id)
         let record = try workspace.extensionRecords().first(where: { $0.id == id })
-        if let record, let runtime = extensionRuntime {
+        if let record, record.isEnabled(for: profile.id, ignoreGlobal: profile.ignoreGlobalExtensions), let runtime = extensionRuntime {
             syncedExtensionSnapshots[record.id] = (record.version, record.revision)
             await runtime.load(record)
         } else {
@@ -385,7 +404,7 @@ extension BrowserSession {
         guard let record = try workspace.extensionRecords().first(where: { $0.id == id }) else {
             throw WorkspaceError.extensionNotFound(id)
         }
-        guard record.isEnabled(for: profile.id) else { return record }
+        guard record.isEnabled(for: profile.id, ignoreGlobal: profile.ignoreGlobalExtensions) else { return record }
         markExtensionSynced(record)
         if let runtime = extensionRuntime {
             await runtime.reload(record)
@@ -437,7 +456,7 @@ extension BrowserSession {
             extensionBridge?.invalidateNativeMessagingCaches()
         }
         let allIDs = Set(allRecords.map(\.id))
-        let enabledRecords = allRecords.filter { $0.isEnabled(for: profile.id) }
+        let enabledRecords = allRecords.filter { $0.isEnabled(for: profile.id, ignoreGlobal: profile.ignoreGlobalExtensions) }
         let enabledIDs = Set(enabledRecords.map(\.id))
 
         if let runtime = extensionRuntime {

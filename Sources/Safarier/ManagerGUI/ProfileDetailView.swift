@@ -25,6 +25,9 @@ struct ProfileDetailHeader: View {
         let state = model.runState(profile.id)
         header(state)
         actions(state)
+        if profile.isCleanDisposablePersistent {
+            disposableBanner(state)
+        }
     }
 
     // MARK: - 头部
@@ -144,6 +147,42 @@ struct ProfileDetailHeader: View {
             .disabled(state != .stopped || busyData)
         }
         .padding(.vertical, 2)
+    }
+
+    private func disposableBanner(_ state: RunState) -> some View {
+        let busy = model.purging.contains(profile.id) || model.importingCookies.contains(profile.id) || editor.isSaving
+        return HStack(alignment: .center, spacing: 10) {
+            Image(systemName: "sparkles.rectangle.stack")
+                .font(.callout)
+                .foregroundStyle(palette.positiveBadgeText)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("洁净注册试用环境")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.positiveBadgeText)
+                Text("采用真实持久存储以避开无痕检测；关闭窗口时可选择保留为正式环境或一键销毁。")
+                    .font(.caption2)
+                    .foregroundStyle(palette.positiveBadgeText.opacity(0.92))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 6)
+            Button("转为正式环境") {
+                model.promoteDisposableProfile(profile)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(busy || editor.hasChanges)
+            Button("换新重试") {
+                model.recreateCleanDisposableProfile(profile)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(state != .stopped || busy || editor.hasChanges)
+            .help("彻底清除旧数据并以全新隔离 ID 重建同名洁净环境")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(palette.positiveBadgeBackground))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.positiveBadgeBorder, lineWidth: 1))
     }
 
 }
