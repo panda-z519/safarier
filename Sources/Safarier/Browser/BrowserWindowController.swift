@@ -482,12 +482,15 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
 
     /// 红叉、⇧⌘W：像 Safari 一样关掉整个窗口。按 `shouldConfirmBeforeClose` 需要时先在窗口上弹确认。
     func requestCloseWindow() {
+        guard !session.isDestroyingDisposableProfile else { return }
         guard window.attachedSheet == nil else { return NSSound.beep() }
         let group = tabControllers
         let endsEnvironment = closingWindowEndsEnvironment
         let browsing = group.contains { $0.displayURL != nil }
-        guard BrowserSession.shouldConfirmBeforeClose(enabled: session.confirmsBeforeClose, tabCount: group.count,
-                                                      browsingPage: browsing, closesEnvironment: endsEnvironment) else {
+        let needsConfirm = (endsEnvironment && session.requiresDisposableCloseDecision)
+            || BrowserSession.shouldConfirmBeforeClose(enabled: session.confirmsBeforeClose, tabCount: group.count,
+                                                       browsingPage: browsing, closesEnvironment: endsEnvironment)
+        guard needsConfirm else {
             return closeAllTabs(savingSession: endsEnvironment)
         }
         presentCloseConfirmation(tabCount: group.count, closesEnvironment: endsEnvironment) { [weak self] confirmed in
@@ -501,14 +504,61 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     }
 
     /// 在这个窗口上弹关闭确认（sheet）。`completion` 收到用户是不是选了「关闭」。
-    func presentCloseConfirmation(tabCount: Int, closesEnvironment: Bool, completion: @escaping (Bool) -> Void) {
+    func presentCloseConfirmation(
+        tabCount: Int,
+        closesEnvironment: Bool,
+        fromApplicationQuit: Bool = false,
+        completion: @escaping (Bool) -> Void
+    ) {
+        if closesEnvironment && session.requiresDisposableCloseDecision {
+            let alert = session.makeDisposableCloseAlert(tabCount: tabCount)
+            closeConfirmation = alert
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            let sessionRef = session
+            alert.beginSheetModal(for: window) { [weak self] response in
+                self?.closeConfirmation = nil
+                switch BrowserSession.disposableCloseDecision(for: response) {
+                case .keepAsPersistent:
+                    do {
+                        try sessionRef.keepDisposableProfileAsPersistent()
+                        completion(true)
+                    } catch {
+                        self?.presentError(error)
+                        completion(false)
+                    }
+                case .destroyProfileAndData:
+                    Task { @MainActor [weak self] in
+                        do {
+                            try await sessionRef.destroyDisposableProfileAndData()
+                            completion(true)
+                            if !fromApplicationQuit && sessionRef.openControllers.isEmpty {
+                                sessionRef.onTerminateAfterDisposableDestroy()
+                            }
+                        } catch {
+                            if let self {
+                                self.presentError(error)
+                            } else {
+                                let errAlert = NSAlert()
+                                errAlert.alertStyle = .warning
+                                errAlert.messageText = error.localizedDescription
+                                errAlert.runModal()
+                            }
+                            completion(false)
+                        }
+                    }
+                case .cancel:
+                    completion(false)
+                }
+            }
+            return
+        }
         let alert = session.makeCloseConfirmationAlert(tabCount: tabCount, closesEnvironment: closesEnvironment)
         closeConfirmation = alert
         if window.isMiniaturized { window.deminiaturize(nil) }
+        let sessionRef = session
         alert.beginSheetModal(for: window) { [weak self] response in
-            guard let self else { return }
-            self.closeConfirmation = nil
-            completion(self.session.acceptCloseConfirmation(alert, response: response))
+            self?.closeConfirmation = nil
+            completion(sessionRef.acceptCloseConfirmation(alert, response: response))
         }
     }
 
@@ -1153,6 +1203,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     /// - 红叉，或者窗口里只剩这一个标签：等于关窗口，按 `shouldConfirmBeforeClose` 需要时先确认；
     ///   多标签窗口由 `requestCloseWindow` 自己关掉所有标签，这里返回 false。
     func shouldClose(fromCloseButton: Bool) -> Bool {
+        guard !session.isDestroyingDisposableProfile else { return false }
         guard fromCloseButton || tabs.count == 1 else { return true }
         guard window.attachedSheet == nil else { return false }
         guard tabs.count == 1 else {
@@ -1160,8 +1211,10 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
             return false
         }
         let endsEnvironment = closingWindowEndsEnvironment
-        guard BrowserSession.shouldConfirmBeforeClose(enabled: session.confirmsBeforeClose, tabCount: 1,
-                                                      browsingPage: displayURL != nil, closesEnvironment: endsEnvironment) else {
+        let needsConfirm = (endsEnvironment && session.requiresDisposableCloseDecision)
+            || BrowserSession.shouldConfirmBeforeClose(enabled: session.confirmsBeforeClose, tabCount: 1,
+                                                       browsingPage: displayURL != nil, closesEnvironment: endsEnvironment)
+        guard needsConfirm else {
             if endsEnvironment { session.saveLastSession(session.openTabURLs) }
             return true
         }

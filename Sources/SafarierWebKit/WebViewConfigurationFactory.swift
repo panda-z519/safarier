@@ -133,11 +133,17 @@ public struct WebViewConfigurationFactory {
             report.set(created.state, for: .dataIsolation)
         } else {
             store = dataStores.dataStore(for: profile)
+            let baseNote: String
             switch profile.mode {
             case .persistent:
-                report.set(.active("WKWebsiteDataStore(forIdentifier: \(profile.id.uuidString))"), for: .dataIsolation)
+                baseNote = "WKWebsiteDataStore(forIdentifier: \(profile.id.uuidString))"
             case .ephemeral:
-                report.set(.active(L10n.text("WKWebsiteDataStore.nonPersistent()，窗口关闭即销毁")), for: .dataIsolation)
+                baseNote = L10n.text("WKWebsiteDataStore.nonPersistent()，窗口关闭即销毁")
+            }
+            if profile.disableTrackingPrevention {
+                report.set(dataStores.applyTrackingPreventionDisabled(on: store, baseNote: baseNote), for: .dataIsolation)
+            } else {
+                report.set(.active(baseNote), for: .dataIsolation)
             }
         }
 
@@ -162,6 +168,7 @@ public struct WebViewConfigurationFactory {
         // 和 Safari 默认一致的公开设置（WKWebView 默认不同，网页查得出来）：元素全屏（document.fullscreenEnabled）、
         // 有声媒体要用户操作才自动播放（Safari「停止播放有声媒体」）、已知支持 HTTPS 的网站自动升级。
         configuration.preferences.isElementFullscreenEnabled = true
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = profile.allowAutomaticPopups
         configuration.mediaTypesRequiringUserActionForPlayback = .audio
         configuration.upgradeKnownHostsToHTTPS = true
 
@@ -224,6 +231,7 @@ public struct WebViewConfigurationFactory {
             extensionRuntime: extensionMount.runtime,
             report: report,
             preparePopup: { popup in
+                popup.preferences.javaScriptCanOpenWindowsAutomatically = profile.allowAutomaticPopups
                 var popupReport = PrivacyCapabilityReport()
                 privacy.applyToPopup(popup, for: profile, report: &popupReport)
                 return popupReport

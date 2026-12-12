@@ -175,7 +175,10 @@ extension ManagerModel {
             ExtensionIconCache.shared.invalidateInstalledIcon(for: importResult.record.id)
         }
 
-        if let profileID {
+        let ignoredGloballyForTargetProfile = profileID.flatMap { profile($0)?.ignoreGlobalExtensions } == true
+            && importResult.record.isEnabledGlobally
+
+        if let profileID, !ignoredGloballyForTargetProfile {
             do {
                 try await Task.detached(priority: .userInitiated) {
                     try targetWorkspace.enableExtension(importResult.record.id, for: profileID)
@@ -188,7 +191,11 @@ extension ManagerModel {
         }
 
         reloadExtensions()
-        presentImportBanner(for: importResult, enabledForProfileID: profileID)
+        presentImportBanner(
+            for: importResult,
+            enabledForProfileID: ignoredGloballyForTargetProfile ? nil : profileID,
+            ignoredGloballyForProfileID: ignoredGloballyForTargetProfile ? profileID : nil
+        )
         return importResult
     }
 
@@ -228,7 +235,11 @@ extension ManagerModel {
         }
     }
 
-    private func presentImportBanner(for result: ExtensionImportResult, enabledForProfileID: UUID?) {
+    private func presentImportBanner(
+        for result: ExtensionImportResult,
+        enabledForProfileID: UUID?,
+        ignoredGloballyForProfileID: UUID? = nil
+    ) {
         let record = result.record
         let versionText = ExtensionVersion.displayString(record.version)
         let title: String
@@ -244,10 +255,14 @@ extension ManagerModel {
         case .upgraded(let previousVersion):
             if previousVersion == record.version {
                 title = L10n.text("已重新安装扩展「%@」%@", record.name, versionText)
-                detail = L10n.text("已写入新版本资源目录，现有启用环境设置保持不变。")
+                detail = ignoredGloballyForProfileID != nil
+                    ? L10n.text("当前环境已开启「忽略全局启用的扩展」，全局扩展不生效。")
+                    : L10n.text("已写入新版本资源目录，现有启用环境设置保持不变。")
             } else {
                 title = L10n.text("已将扩展「%@」从 %@ 升级到 %@", record.name, ExtensionVersion.displayString(previousVersion), versionText)
-                detail = L10n.text("已保留现有启用环境设置，运行中窗口将自动热同步。")
+                detail = ignoredGloballyForProfileID != nil
+                    ? L10n.text("当前环境已开启「忽略全局启用的扩展」，全局扩展不生效。")
+                    : L10n.text("已保留现有启用环境设置，运行中窗口将自动热同步。")
             }
         }
         showExtensionBanner(ExtensionActionBanner(title: title, detail: detail, quickGlobalRecordID: record.isEnabledGlobally ? nil : record.id))
@@ -320,15 +335,20 @@ extension ManagerModel {
     }
 
     func isExtensionEnabled(_ record: SafarierExtensionRecord, for profileID: UUID) -> Bool {
-        (extensions.first(where: { $0.id == record.id }) ?? record).isEnabled(for: profileID)
+        let ignoreGlobal = profile(profileID)?.ignoreGlobalExtensions ?? false
+        return (extensions.first(where: { $0.id == record.id }) ?? record)
+            .isEnabled(for: profileID, ignoreGlobal: ignoreGlobal)
     }
 
     func extensionScopeState(_ record: SafarierExtensionRecord, for profileID: UUID) -> ExtensionProfileScopeState {
-        (extensions.first(where: { $0.id == record.id }) ?? record).scopeState(for: profileID)
+        let ignoreGlobal = profile(profileID)?.ignoreGlobalExtensions ?? false
+        return (extensions.first(where: { $0.id == record.id }) ?? record)
+            .scopeState(for: profileID, ignoreGlobal: ignoreGlobal)
     }
 
     func effectiveExtensionCount(for profileID: UUID) -> Int {
-        extensions.filter { $0.isEnabled(for: profileID) }.count
+        let ignoreGlobal = profile(profileID)?.ignoreGlobalExtensions ?? false
+        return extensions.filter { $0.isEnabled(for: profileID, ignoreGlobal: ignoreGlobal) }.count
     }
 
     // MARK: - 本机发现匹配与一键导入 / 原地升级

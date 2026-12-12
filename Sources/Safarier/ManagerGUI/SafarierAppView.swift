@@ -34,21 +34,25 @@ struct SafarierAppView: View {
         .sheet(item: $model.showingUpdateNotes) { release in
             ManagerAppearanceProvider(sidebarStyle: currentSidebarStyle, colorTheme: currentColorTheme) {
                 UpdateNotesSheet(model: model, release: release)
+                    .dismissOnOutsideClick(isDisabled: model.isInstallingUpdate)
             }
         }
         .sheet(item: $model.sheet) { sheet in
             ManagerAppearanceProvider(sidebarStyle: currentSidebarStyle, colorTheme: currentColorTheme) {
-                switch sheet {
-                case .newProfile(let groupID): ProfileEditorView(model: model, original: nil, defaultGroupID: groupID)
-                case .newGroup(let profileID): ProfileGroupEditorSheet(model: model, original: nil, assigningProfileID: profileID)
-                case .editGroup(let group): ProfileGroupEditorSheet(model: model, original: group)
-                case .newSubscription: SubscriptionEditorView(model: model)
-                case .renameSubscription(let subscription): SubscriptionRenameView(model: model, subscription: subscription)
-                case .newProxy: ProxyEditorView(model: model, original: nil)
-                case .editProxy(let proxy): ProxyEditorView(model: model, original: proxy)
-                case .deleteProxy(let proxy): ProxyDeletionSheet(model: model, proxy: proxy)
-                case .importCookies(let profile): CookieImportView(model: model, profile: profile)
+                Group {
+                    switch sheet {
+                    case .newProfile(let groupID): ProfileEditorView(model: model, original: nil, defaultGroupID: groupID)
+                    case .newGroup(let profileID): ProfileGroupEditorSheet(model: model, original: nil, assigningProfileID: profileID)
+                    case .editGroup(let group): ProfileGroupEditorSheet(model: model, original: group)
+                    case .newSubscription: SubscriptionEditorView(model: model)
+                    case .renameSubscription(let subscription): SubscriptionRenameView(model: model, subscription: subscription)
+                    case .newProxy: ProxyEditorView(model: model, original: nil)
+                    case .editProxy(let proxy): ProxyEditorView(model: model, original: proxy)
+                    case .deleteProxy(let proxy): ProxyDeletionSheet(model: model, proxy: proxy)
+                    case .importCookies(let profile): CookieImportView(model: model, profile: profile)
+                    }
                 }
+                .dismissOnOutsideClick()
             }
         }
         .confirmationDialog(

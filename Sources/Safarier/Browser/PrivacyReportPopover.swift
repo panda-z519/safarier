@@ -32,9 +32,12 @@ enum PrivacyReportPopover {
             if case .active = report[.advancedPrivacyProtections] { return true }
             return profile.spi.contains(.fingerprintingProtections)
         }()
-        let sandboxDetail = profile.mode == .ephemeral
+        let baseSandboxDetail = profile.mode == .ephemeral
             ? L10n.text("临时无痕 · 关闭窗口即销毁全部网站数据")
             : L10n.text("持久隔离 · 当前环境独立 Cookie 与存储沙盒")
+        let sandboxDetail = profile.disableTrackingPrevention
+            ? baseSandboxDetail + L10n.text(" · 已关闭智能防跟踪（ITP）")
+            : baseSandboxDetail
         let outboundText = outboundDescription.isEmpty ? L10n.text("直连") : outboundDescription
         let proxyDetail = outboundText == L10n.text("直连")
             ? L10n.text("%@ · Fail-Closed 零泄漏保护待命", outboundText)

@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import SafarierCore
 
 /// 绑定指定物理网卡探测到的公网出口 IP 结果。
 public struct LocalNetworkExitIPResult: Equatable, Sendable {
@@ -8,6 +9,29 @@ public struct LocalNetworkExitIPResult: Equatable, Sendable {
 
     public init(exitIP: String, sourceHost: String) {
         self.exitIP = exitIP
+        self.sourceHost = sourceHost
+    }
+}
+
+/// 绑定指定物理网卡探测到的出口地理与区域建议。
+public struct LocalNetworkExitGeoResult: Equatable, Sendable {
+    public let exitIP: String?
+    public let countryCode: String
+    public let languages: [String]
+    public let timeZoneIdentifier: String
+    public let sourceHost: String
+
+    public init(
+        exitIP: String?,
+        countryCode: String,
+        languages: [String],
+        timeZoneIdentifier: String,
+        sourceHost: String
+    ) {
+        self.exitIP = exitIP
+        self.countryCode = countryCode
+        self.languages = languages
+        self.timeZoneIdentifier = timeZoneIdentifier
         self.sourceHost = sourceHost
     }
 }
@@ -71,6 +95,31 @@ public enum LocalNetworkExitIPProber {
     public static var defaultEndpoints: [Endpoint] {
         preferredEndpoints()
     }
+
+    public enum GeoResponseFormat: Equatable, Sendable {
+        case ipsbGeoJSON
+        case cloudflareTrace
+    }
+
+    public struct GeoEndpoint: Equatable, Sendable {
+        public let host: String
+        public let path: String
+        public let port: UInt16
+        public let format: GeoResponseFormat
+
+        public init(host: String, path: String, port: UInt16 = 80, format: GeoResponseFormat) {
+            self.host = host
+            self.path = path
+            self.port = port
+            self.format = format
+        }
+    }
+
+    /// 绑定物理网卡探测出口国家/时区的默认端点：优先返回准确时区的 `api.ip.sb/geoip`，回退到稳定支持 HTTP 80 的 Cloudflare trace。
+    public static let defaultGeoEndpoints: [GeoEndpoint] = [
+        GeoEndpoint(host: "api.ip.sb", path: "/geoip", format: .ipsbGeoJSON),
+        GeoEndpoint(host: "www.cloudflare.com", path: "/cdn-cgi/trace", format: .cloudflareTrace),
+    ]
 
     public static let defaultDNSTimeout: TimeInterval = 0.6
     public static let defaultEndpointTimeout: TimeInterval = 2.0
@@ -176,6 +225,89 @@ public enum LocalNetworkExitIPProber {
         return nil
     }
 
+    /// 绑定在线物理网卡直连探测真实出口国家、推荐语言与时区；完全绕过宿主机代理与 Clash TUN，无需启动 `sing-box`。
+    public static func probeGeo(
+        for service: NetworkServiceState,
+        endpoints: [GeoEndpoint] = defaultGeoEndpoints,
+        preferOverseasFallback: Bool = false,
+        dnsTimeout: TimeInterval = defaultDNSTimeout,
+        endpointTimeout: TimeInterval = defaultEndpointTimeout,
+        isCancelled: @escaping @Sendable () -> Bool = { Task.isCancelled },
+        dnsLookup: DNSARecordLookup? = nil,
+        httpFetch: BoundHTTPFetch? = nil
+    ) -> LocalNetworkExitGeoResult? {
+        let interfaceName = service.interfaceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard service.isOnline,
+              !service.isInactive,
+              !interfaceName.isEmpty,
+              !LocalNetworkInterfaceResolver.isVirtualInterface(interfaceName) else {
+            return nil
+        }
+
+        let dnsCandidates = LocalNetworkInterfaceResolver.candidateDNSServers(
+            for: service,
+            preferOverseasFallback: preferOverseasFallback
+        )
+        guard !dnsCandidates.isEmpty else { return nil }
+
+        let safeDNSTimeout = clampedTimeout(dnsTimeout, fallback: defaultDNSTimeout)
+        let safeEndpointTimeout = clampedTimeout(endpointTimeout, fallback: defaultEndpointTimeout)
+        let resolvedDNSLookup: DNSARecordLookup = dnsLookup ?? { host, dnsServer, interfaceName, timeout in
+            LocalNetworkExitIPProber.queryARecordsUDP(
+                host: host,
+                dnsServer: dnsServer,
+                interfaceName: interfaceName,
+                timeout: timeout,
+                isCancelled: isCancelled
+            )
+        }
+        let resolvedHTTPFetch: BoundHTTPFetch = httpFetch ?? { ip, port, host, path, interfaceName, timeout in
+            LocalNetworkExitIPProber.httpGetBoundIPv4(
+                ipAddress: ip,
+                port: port,
+                host: host,
+                path: path,
+                interfaceName: interfaceName,
+                timeout: timeout,
+                isCancelled: isCancelled
+            )
+        }
+        var preferredDNSOrder = dnsCandidates
+
+        for endpoint in endpoints {
+            if isCancelled() { return nil }
+            var resolvedIP: String?
+            for (index, server) in preferredDNSOrder.enumerated() {
+                if isCancelled() { return nil }
+                let addresses = resolvedDNSLookup(endpoint.host, server, interfaceName, safeDNSTimeout)
+                if let candidateIP = addresses.first(where: { isPublicIPv4($0) }) {
+                    resolvedIP = candidateIP
+                    if index > 0 {
+                        let working = preferredDNSOrder.remove(at: index)
+                        preferredDNSOrder.insert(working, at: 0)
+                    }
+                    break
+                }
+            }
+            guard let targetIP = resolvedIP else { continue }
+            if isCancelled() { return nil }
+            guard let rawResponse = resolvedHTTPFetch(
+                targetIP,
+                endpoint.port,
+                endpoint.host,
+                endpoint.path,
+                interfaceName,
+                safeEndpointTimeout
+            ) else {
+                continue
+            }
+            if let result = parseGeoHTTPResponse(rawResponse, format: endpoint.format, sourceHost: endpoint.host) {
+                return result
+            }
+        }
+        return nil
+    }
+
     static func clampedTimeout(_ raw: TimeInterval, fallback: TimeInterval) -> TimeInterval {
         guard raw.isFinite else { return fallback }
         return min(maxTimeout, max(minTimeout, raw))
@@ -205,8 +337,8 @@ public enum LocalNetworkExitIPProber {
         return true
     }
 
-    /// 校验 HTTP 2xx 响应头、解包可选 chunked 编码，并按端点格式提取公网 IPv4。
-    static func parseHTTPResponse(_ rawResponse: String, format: ResponseFormat) -> String? {
+    /// 校验 HTTP 2xx 响应头并解包可选 chunked 编码，返回解码后的正文。
+    static func extractHTTP2xxBody(_ rawResponse: String) -> String? {
         let headerPart: String
         let bodyPart: String
         if let range = rawResponse.range(of: "\r\n\r\n") {
@@ -233,8 +365,96 @@ public enum LocalNetworkExitIPProber {
             let lowered = line.lowercased()
             return lowered.hasPrefix("transfer-encoding:") && lowered.contains("chunked")
         }
-        let decodedBody = isChunked ? (decodeChunkedBody(bodyPart) ?? bodyPart) : bodyPart
+        if isChunked {
+            return decodeChunkedBody(bodyPart)
+        }
+        return bodyPart
+    }
+
+    /// 校验 HTTP 2xx 响应头、解包可选 chunked 编码，并按端点格式提取公网 IPv4。
+    static func parseHTTPResponse(_ rawResponse: String, format: ResponseFormat) -> String? {
+        guard let decodedBody = extractHTTP2xxBody(rawResponse) else { return nil }
         return extractPublicIP(fromBody: decodedBody, format: format)
+    }
+
+    /// 校验 HTTP 2xx 响应并提取出口国家、时区与可选公网 IPv4。
+    static func parseGeoHTTPResponse(
+        _ rawResponse: String,
+        format: GeoResponseFormat,
+        sourceHost: String
+    ) -> LocalNetworkExitGeoResult? {
+        guard let decodedBody = extractHTTP2xxBody(rawResponse) else { return nil }
+        return extractGeo(fromBody: decodedBody, format: format, sourceHost: sourceHost)
+    }
+
+    static func extractGeo(
+        fromBody body: String,
+        format: GeoResponseFormat,
+        sourceHost: String
+    ) -> LocalNetworkExitGeoResult? {
+        let countryCode: String
+        let rawTimeZone: String?
+        let exitIP: String?
+
+        switch format {
+        case .ipsbGeoJSON:
+            guard let data = body.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rawCountry = object["country_code"] as? String else {
+                return nil
+            }
+            let code = rawCountry.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            guard code.count == 2,
+                  code != "XX",
+                  code != "T1",
+                  code.allSatisfy({ $0.isASCII && $0.isLetter }) else {
+                return nil
+            }
+            countryCode = code
+            rawTimeZone = (object["timezone"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let rawIP = (object["ip"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               isPublicIPv4(rawIP) {
+                exitIP = rawIP
+            } else {
+                exitIP = nil
+            }
+
+        case .cloudflareTrace:
+            var foundCountry: String?
+            var foundIP: String?
+            for line in body.split(whereSeparator: \.isNewline) {
+                if line.hasPrefix("loc=") {
+                    let candidate = String(line.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                    if candidate.count == 2,
+                       candidate != "XX",
+                       candidate != "T1",
+                       candidate.allSatisfy({ $0.isASCII && $0.isLetter }) {
+                        foundCountry = candidate
+                    }
+                } else if line.hasPrefix("ip=") {
+                    let candidate = String(line.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if isPublicIPv4(candidate) {
+                        foundIP = candidate
+                    }
+                }
+            }
+            guard let foundCountry else { return nil }
+            countryCode = foundCountry
+            rawTimeZone = nil
+            exitIP = foundIP
+        }
+
+        let validTimeZone = rawTimeZone.flatMap { TimeZone(identifier: $0) != nil ? $0 : nil }
+        guard let locale = CountryLocaleTable.locale(for: countryCode, fallbackTimeZone: validTimeZone) else {
+            return nil
+        }
+        return LocalNetworkExitGeoResult(
+            exitIP: exitIP,
+            countryCode: countryCode,
+            languages: locale.languages,
+            timeZoneIdentifier: validTimeZone ?? locale.timeZoneIdentifier,
+            sourceHost: sourceHost
+        )
     }
 
     static func decodeChunkedBody(_ body: String) -> String? {

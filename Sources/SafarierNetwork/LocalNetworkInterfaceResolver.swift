@@ -138,6 +138,21 @@ public enum LocalDirectResolution: Equatable, Sendable {
             return nil
         }
     }
+
+    /// 锁定物理网卡且与当前主在线物理网卡不同（如主网宽带 + 副网卡手机热点隔离）时，返回主物理网卡。
+    public var isolatedPrimaryService: NetworkServiceState? {
+        guard case .pinnedOnline(let service, let primary) = self,
+              let primary,
+              primary.id != service.id else {
+            return nil
+        }
+        return primary
+    }
+
+    /// 是否处于“锁定副网卡与主网隔离”状态。
+    public var isIsolatedFromPrimary: Bool {
+        isolatedPrimaryService != nil
+    }
 }
 
 public struct NetworkStateSnapshot: Equatable, Sendable {
@@ -261,6 +276,36 @@ public enum LocalNetworkDirectError: Error, Equatable, LocalizedError, CustomStr
 /// 自动识别活跃物理网卡、枚举可选物理服务、解析锁定网卡与真实本地 DNS，过滤 Clash / VPN / 虚拟机虚拟网卡与 Fake-IP。
 public enum LocalNetworkInterfaceResolver {
     public static let fallbackDirectDNSServers = ["223.5.5.5", "1.1.1.1"]
+    public static let overseasFallbackDirectDNSServers = ["1.1.1.1", "8.8.8.8", "223.5.5.5"]
+
+    private static let chinaMainlandTimeZones: Set<String> = [
+        "Asia/Shanghai", "Asia/Urumqi", "Asia/Chongqing", "Asia/Harbin", "Asia/Kashgar", "PRC",
+    ]
+
+    /// 当环境明确配置了非中国大陆时区或非简体中文主语言时，本机直连兜底 DNS 优先使用国际公共 DNS，
+    /// 避免海外漫游热点在 DHCP DNS 探活失败时落回国内 DNS 造成地区偏移。
+    public static func shouldPreferOverseasFallbackDNS(
+        languages: [String],
+        timeZoneIdentifier: String?
+    ) -> Bool {
+        if let tz = timeZoneIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines), !tz.isEmpty {
+            return !chinaMainlandTimeZones.contains(tz)
+        }
+        if let primaryLanguage = languages.first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "_", with: "-"),
+           !primaryLanguage.isEmpty {
+            return primaryLanguage != "zh"
+                && primaryLanguage != "zh-cn"
+                && !primaryLanguage.hasPrefix("zh-hans")
+        }
+        return false
+    }
+
+    public static func fallbackDirectDNSServers(preferOverseas: Bool) -> [String] {
+        preferOverseas ? overseasFallbackDirectDNSServers : fallbackDirectDNSServers
+    }
 
     static let virtualInterfacePrefixes = [
         "utun", "tun", "tap", "ppp", "ipsec", "lo", "bridge",
@@ -378,13 +423,16 @@ public enum LocalNetworkInterfaceResolver {
         return result
     }
 
-    /// 构造目标物理网卡的完整候选 DNS 列表：`[有效 DHCP DNS（IPv4 优先）, 有效网卡网关, 223.5.5.5, 1.1.1.1]`，保序去重。
-    public static func candidateDNSServers(for service: NetworkServiceState) -> [String] {
+    /// 构造目标物理网卡的完整候选 DNS 列表：`[有效 DHCP DNS（IPv4 优先）, 有效网卡网关, 兜底公共 DNS...]`，保序去重。
+    public static func candidateDNSServers(
+        for service: NetworkServiceState,
+        preferOverseasFallback: Bool = false
+    ) -> [String] {
         var combined = sanitizedDirectDNSServers(service.dnsServers)
         if let router = service.validRouter {
             combined.append(router)
         }
-        combined.append(contentsOf: fallbackDirectDNSServers)
+        combined.append(contentsOf: fallbackDirectDNSServers(preferOverseas: preferOverseasFallback))
         return deduplicatedDirectDNSServers(combined)
     }
 
@@ -418,17 +466,21 @@ public enum LocalNetworkInterfaceResolver {
         return .automaticOnline(service: primary)
     }
 
-    public static func resolveCurrent(pinned: LocalNetworkInterfacePin? = nil) throws -> LocalDirectNetworkTarget {
-        try resolve(from: captureCurrentSnapshot(), pinned: pinned)
+    public static func resolveCurrent(
+        pinned: LocalNetworkInterfacePin? = nil,
+        preferOverseasFallback: Bool = false
+    ) throws -> LocalDirectNetworkTarget {
+        try resolve(from: captureCurrentSnapshot(), pinned: pinned, preferOverseasFallback: preferOverseasFallback)
     }
 
     public static func resolve(
         from snapshot: NetworkStateSnapshot,
-        pinned: LocalNetworkInterfacePin? = nil
+        pinned: LocalNetworkInterfacePin? = nil,
+        preferOverseasFallback: Bool = false
     ) throws -> LocalDirectNetworkTarget {
         switch evaluate(from: snapshot, pinned: pinned) {
         case .automaticOnline(let service), .pinnedOnline(let service, _):
-            return makeTarget(for: service)
+            return makeTarget(for: service, preferOverseasFallback: preferOverseasFallback)
         case .automaticUnavailable:
             throw LocalNetworkDirectError.noPhysicalInterface
         case .pinnedOffline(let service):
@@ -472,15 +524,19 @@ public enum LocalNetworkInterfaceResolver {
         }.first
     }
 
-    private static func makeTarget(for service: NetworkServiceState) -> LocalDirectNetworkTarget {
+    private static func makeTarget(
+        for service: NetworkServiceState,
+        preferOverseasFallback: Bool = false
+    ) -> LocalDirectNetworkTarget {
         let sanitizedDHCP = sanitizedDirectDNSServers(service.dnsServers)
+        let fallbacks = fallbackDirectDNSServers(preferOverseas: preferOverseasFallback)
         let resolvedDNS: [String]
         if !sanitizedDHCP.isEmpty {
             resolvedDNS = sanitizedDHCP
         } else if let router = service.validRouter {
             resolvedDNS = [router]
         } else {
-            resolvedDNS = fallbackDirectDNSServers
+            resolvedDNS = fallbacks
         }
         return LocalDirectNetworkTarget(
             interfaceName: service.interfaceName,
@@ -488,7 +544,7 @@ public enum LocalNetworkInterfaceResolver {
             serviceID: service.id,
             displayName: service.resolvedDisplayName,
             kind: service.kind,
-            candidateDNSServers: candidateDNSServers(for: service)
+            candidateDNSServers: candidateDNSServers(for: service, preferOverseasFallback: preferOverseasFallback)
         )
     }
 

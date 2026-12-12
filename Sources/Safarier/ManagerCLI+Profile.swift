@@ -103,8 +103,8 @@ extension ManagerCLI {
         return (lower == "auto" || lower == "none") ? .clear : .query(trimmed)
     }
 
-    private static func resolveLocalInterfacePin(_ query: String) throws -> LocalNetworkInterfacePin {
-        switch localNetworkSnapshotProvider().matchPhysicalService(query) {
+    private static func resolveLocalInterfacePin(_ query: String, in snapshot: NetworkStateSnapshot? = nil) throws -> LocalNetworkInterfacePin {
+        switch (snapshot ?? localNetworkSnapshotProvider()).matchPhysicalService(query) {
         case .matched(let service):
             return service.pin
         case .ambiguousInterface:
@@ -125,7 +125,8 @@ extension ManagerCLI {
 
     private static func makeDirectOutbound(
         bypassSystemProxy: Bool,
-        rawLocalInterface: RawLocalInterfaceOption?
+        rawLocalInterface: RawLocalInterfaceOption?,
+        snapshot: inout NetworkStateSnapshot?
     ) throws -> Profile.Outbound {
         let pinnedInterface: LocalNetworkInterfacePin?
         switch rawLocalInterface {
@@ -133,11 +134,73 @@ extension ManagerCLI {
             guard bypassSystemProxy else {
                 throw CLIError(L10n.text("--local-interface 需要配合 --bypass-system-proxy 使用"))
             }
-            pinnedInterface = try resolveLocalInterfacePin(query)
+            let currentSnapshot = snapshot ?? localNetworkSnapshotProvider()
+            snapshot = currentSnapshot
+            pinnedInterface = try resolveLocalInterfacePin(query, in: currentSnapshot)
         case .clear, nil:
             pinnedInterface = nil
         }
         return .direct(bypassSystemProxy: bypassSystemProxy, localInterface: pinnedInterface)
+    }
+
+    private struct CompatibilityFlagOverrides {
+        var strictSignupPreset: Bool
+        var disableTrackingPrevention: Bool?
+        var allowAutomaticPopups: Bool?
+        var ignoreGlobalExtensions: Bool?
+        var cleanDisposable: Bool?
+    }
+
+    private static func parseCompatibilityFlags(_ args: ParsedArguments) throws -> CompatibilityFlagOverrides {
+        let disableITP = args.flag("--disable-itp")
+        let enableITP = args.flag("--enable-itp")
+        if disableITP && enableITP {
+            throw CLIError(L10n.text("--disable-itp 和 --enable-itp 不能同时使用"))
+        }
+        let allowPopups = args.flag("--allow-popups")
+        let noAllowPopups = args.flag("--no-allow-popups")
+        if allowPopups && noAllowPopups {
+            throw CLIError(L10n.text("--allow-popups 和 --no-allow-popups 不能同时使用"))
+        }
+        let ignoreGlobal = args.flag("--ignore-global-extensions")
+        let inheritGlobal = args.flag("--inherit-global-extensions")
+        if ignoreGlobal && inheritGlobal {
+            throw CLIError(L10n.text("--ignore-global-extensions 和 --inherit-global-extensions 不能同时使用"))
+        }
+        let cleanDisposable = args.flag("--clean-disposable")
+        let keepPersistent = args.flag("--keep-persistent")
+        if cleanDisposable && keepPersistent {
+            throw CLIError(L10n.text("--clean-disposable 和 --keep-persistent 不能同时使用"))
+        }
+        return CompatibilityFlagOverrides(
+            strictSignupPreset: args.flag("--strict-signup-preset"),
+            disableTrackingPrevention: disableITP ? true : (enableITP ? false : nil),
+            allowAutomaticPopups: allowPopups ? true : (noAllowPopups ? false : nil),
+            ignoreGlobalExtensions: ignoreGlobal ? true : (inheritGlobal ? false : nil),
+            cleanDisposable: cleanDisposable ? true : (keepPersistent ? false : nil)
+        )
+    }
+
+    /// 判断本机物理网卡直连是否锁定了与主网隔离的副网卡（用于自动开启 WebRTC 防护）。
+    private static func isIsolatedSecondaryDirect(
+        outbound: Profile.Outbound,
+        snapshot: NetworkStateSnapshot? = nil
+    ) -> Bool {
+        guard case .direct(true, let pinned?) = outbound else { return false }
+        let snap = snapshot ?? localNetworkSnapshotProvider()
+        return LocalNetworkInterfaceResolver.evaluate(from: snap, pinned: pinned).isIsolatedFromPrimary
+    }
+
+    /// 判断在强风控注册预设下是否应一并关闭 WebRTC（代理/节点/自定义出站，或本机直连锁定副网卡/存在活跃虚拟隧道）。
+    private static func shouldDisableWebRTCForStrictPreset(
+        profile: Profile,
+        snapshot: NetworkStateSnapshot? = nil
+    ) -> Bool {
+        if profile.hasOutboundProxy { return true }
+        guard case .direct(true, let pinned) = profile.outbound else { return false }
+        let snap = snapshot ?? localNetworkSnapshotProvider()
+        let resolution = LocalNetworkInterfaceResolver.evaluate(from: snap, pinned: pinned)
+        return resolution.isIsolatedFromPrimary || (snap.hasActiveTunnel && resolution.onlineService != nil)
     }
 
     static func createProfile(_ workspace: SafarierWorkspace, _ args: ParsedArguments) throws -> Int32 {
@@ -149,10 +212,12 @@ extension ManagerCLI {
             return mode
         } ?? .persistent
 
+        let compatibility = try parseCompatibilityFlags(args)
         let parsedOutbound = try parseOutbound(workspace, args)
         let bypassSystemProxy = args.flag("--bypass-system-proxy")
         let rawLocalInterface = try args.value("--local-interface").map(parseRawLocalInterfaceOption)
 
+        var cachedSnapshot: NetworkStateSnapshot?
         let targetOutbound: Profile.Outbound
         switch parsedOutbound {
         case .some(let outbound):
@@ -163,10 +228,10 @@ extension ManagerCLI {
                 }
                 targetOutbound = outbound
             case .direct:
-                targetOutbound = try makeDirectOutbound(bypassSystemProxy: bypassSystemProxy, rawLocalInterface: rawLocalInterface)
+                targetOutbound = try makeDirectOutbound(bypassSystemProxy: bypassSystemProxy, rawLocalInterface: rawLocalInterface, snapshot: &cachedSnapshot)
             }
         case .none:
-            targetOutbound = try makeDirectOutbound(bypassSystemProxy: bypassSystemProxy, rawLocalInterface: rawLocalInterface)
+            targetOutbound = try makeDirectOutbound(bypassSystemProxy: bypassSystemProxy, rawLocalInterface: rawLocalInterface, snapshot: &cachedSnapshot)
         }
 
         let deviceModel = try args.value("--device").flatMap(parseDevice)
@@ -187,8 +252,30 @@ extension ManagerCLI {
             startupTabs: startupTabs
         )
         profile.setOutbound(targetOutbound)
+        let isolatedSecondary = isIsolatedSecondaryDirect(outbound: targetOutbound, snapshot: cachedSnapshot)
         if args.value("--spi") == nil {
-            profile.spi = SPIFeatures.defaultFeatures(hasProxy: profile.hasOutboundProxy)
+            profile.spi = SPIFeatures.defaultFeatures(hasProxy: profile.hasOutboundProxy || isolatedSecondary)
+        }
+        if compatibility.strictSignupPreset {
+            if args.value("--spi") == nil {
+                profile.spi.remove(.fingerprintingProtections)
+                profile.spi.formUnion([.engineTimeZone, .safariAPIs, .fontAllowlist])
+                if shouldDisableWebRTCForStrictPreset(profile: profile, snapshot: cachedSnapshot) {
+                    profile.spi.insert(.disableWebRTC)
+                }
+            }
+            profile.disableTrackingPrevention = true
+            profile.allowAutomaticPopups = true
+            profile.ignoreGlobalExtensions = true
+        }
+        if let value = compatibility.disableTrackingPrevention { profile.disableTrackingPrevention = value }
+        if let value = compatibility.allowAutomaticPopups { profile.allowAutomaticPopups = value }
+        if let value = compatibility.ignoreGlobalExtensions { profile.ignoreGlobalExtensions = value }
+        if let value = compatibility.cleanDisposable {
+            if value && profile.mode != .persistent {
+                throw CLIError(L10n.text("--clean-disposable 仅支持持久环境"))
+            }
+            profile.cleanDisposable = value
         }
         try validateFollowProxy(for: profile)
         try workspace.profiles.insert(profile)
@@ -200,6 +287,7 @@ extension ManagerCLI {
     static func updateProfile(_ workspace: SafarierWorkspace, _ args: ParsedArguments) throws -> Int32 {
         let id = try args.positionalUUID(0, name: "PROFILE_ID")
         guard var profile = try workspace.profiles.record(id: id) else { throw CLIError(L10n.text("找不到 profile %@", id.uuidString)) }
+        let compatibility = try parseCompatibilityFlags(args)
         let enableBypass = args.flag("--bypass-system-proxy")
         let disableBypass = args.flag("--no-bypass-system-proxy")
         let rawLocalInterface = try args.value("--local-interface").map(parseRawLocalInterfaceOption)
@@ -252,6 +340,7 @@ extension ManagerCLI {
             profile.setOutbound(.direct(bypassSystemProxy: false))
         }
 
+        var cachedUpdateSnapshot: NetworkStateSnapshot?
         if let rawLocalInterface {
             switch rawLocalInterface {
             case .clear:
@@ -264,12 +353,41 @@ extension ManagerCLI {
                 guard case .direct(true, _) = profile.outbound else {
                     throw CLIError(L10n.text("--local-interface 需要配合 --bypass-system-proxy 使用"))
                 }
-                profile.setOutbound(.direct(bypassSystemProxy: true, localInterface: try resolveLocalInterfacePin(query)))
+                let snapshot = localNetworkSnapshotProvider()
+                cachedUpdateSnapshot = snapshot
+                let hadIsolatedSecondary = isIsolatedSecondaryDirect(outbound: profile.outbound, snapshot: snapshot)
+                let resolvedPin = try resolveLocalInterfacePin(query, in: snapshot)
+                profile.setOutbound(.direct(bypassSystemProxy: true, localInterface: resolvedPin))
+                if !hadIsolatedSecondary, args.value("--spi") == nil,
+                   isIsolatedSecondaryDirect(outbound: profile.outbound, snapshot: snapshot) {
+                    profile.spi.insert(.disableWebRTC)
+                }
             }
         }
 
         try validateFollowProxy(for: profile)
         if let raw = args.value("--device") { profile.deviceModel = try parseDevice(raw) }
+        if compatibility.strictSignupPreset {
+            if args.value("--spi") == nil {
+                profile.spi.remove(.fingerprintingProtections)
+                profile.spi.formUnion([.engineTimeZone, .safariAPIs, .fontAllowlist])
+                if shouldDisableWebRTCForStrictPreset(profile: profile, snapshot: cachedUpdateSnapshot) {
+                    profile.spi.insert(.disableWebRTC)
+                }
+            }
+            profile.disableTrackingPrevention = true
+            profile.allowAutomaticPopups = true
+            profile.ignoreGlobalExtensions = true
+        }
+        if let value = compatibility.disableTrackingPrevention { profile.disableTrackingPrevention = value }
+        if let value = compatibility.allowAutomaticPopups { profile.allowAutomaticPopups = value }
+        if let value = compatibility.ignoreGlobalExtensions { profile.ignoreGlobalExtensions = value }
+        if let value = compatibility.cleanDisposable {
+            if value && profile.mode != .persistent {
+                throw CLIError(L10n.text("--clean-disposable 仅支持持久环境"))
+            }
+            profile.cleanDisposable = value
+        }
         if let spi = try args.spi() { profile.spi = spi }
         try workspace.profiles.update(profile)
         if workspace.isRunning(id) {
@@ -281,8 +399,8 @@ extension ManagerCLI {
     }
 
     private static func validateFollowProxy(for profile: Profile) throws {
-        if !profile.hasOutboundProxy, profile.followProxyLanguages || profile.followProxyTimeZone {
-            throw CLIError(L10n.text("「跟随代理」需要选择独立代理或订阅节点。"))
+        if !profile.supportsFollowExitRegion, profile.followProxyLanguages || profile.followProxyTimeZone {
+            throw CLIError(L10n.text("「跟随出口」需要选择代理、订阅节点或开启「强制使用本机网络」。"))
         }
     }
 

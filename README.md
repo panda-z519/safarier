@@ -5,7 +5,7 @@
   <p>Run dozens of isolated accounts side-by-side — powered by Apple's real Safari engine, Safari Private Browsing protection, 34 authentic Mac hardware presets, and built-in global proxy routing.</p>
   <p>
     <a href="https://github.com/panda-z519/safarier/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.21-0A84FF?style=flat-square" alt="Release v1.5.21" /></a>
-    <a href="https://github.com/panda-z519/safarier/releases"><img src="https://img.shields.io/badge/Beta-v1.5.22--beta.1-FF9F0A?style=flat-square" alt="Beta v1.5.22-beta.1" /></a>
+    <a href="https://github.com/panda-z519/safarier/releases"><img src="https://img.shields.io/badge/Beta-v1.5.22--beta.5-FF9F0A?style=flat-square" alt="Beta v1.5.22-beta.5" /></a>
     <img src="https://img.shields.io/badge/macOS-14.0%2B-1d1d1f?style=flat-square&logo=apple" alt="macOS 14.0+" />
     <img src="https://img.shields.io/badge/Apple%20Silicon%20%26%20Intel-Universal-34C759?style=flat-square" alt="Universal" />
     <img src="https://img.shields.io/badge/Engine-Native%20Safari-007AFF?style=flat-square&logo=safari" alt="Native Safari" />
@@ -29,7 +29,7 @@ This fork tracks upstream [Cd1s/safarier](https://github.com/Cd1s/safarier), syn
 | Change | Why & Summary | Upstream PR Status |
 |---|---|---|
 | **Dual Update Channels (Stable / Beta) & Auto-Promotion** | Adds in-app **Stable (Recommended)** and **Include Beta** channels in a single `Safarier.app` using strict SemVer 2.0.0 precedence: snapshots configs (`0700`/`0600`) automatically before first stepping from Stable into Beta, promotes seamlessly to Stable when released, and keeps Homebrew Cask Stable-only. | PR branch ready (`feat/update-channel-prerelease`) |
-| **External Extension Marketplace (Beta Channel)** | Ships the experimental external extension marketplace & online sources in the `v1.5.22-beta.1` Pre-release channel while keeping Stable focused on pure native Safari extensions until stabilized. | Beta channel (Pre-release) |
+| **External Extension Marketplace (Beta Channel)** | Ships the experimental external extension marketplace & online sources in the `v1.5.22-beta.5` Pre-release channel while keeping Stable focused on pure native Safari extensions until stabilized. | Beta channel (Pre-release) |
 | **Pinned Physical Interface, DNS Probing & Exit IP** | Built to isolate a mobile hotspot from the Mac's primary network for strict sign-ups like Oracle Cloud: pins profiles to a secondary NIC, probes DNS pre-launch, allowlists `localhost`, shows exit IPs, warns on Clash TUN WebRTC, and adds `--local-interface` (fail-closed). | Open PR: [Cd1s/safarier#58](https://github.com/Cd1s/safarier/pull/58) |
 | **Pure Safari WebExtensions & 3-Layer Userscripts Sync** | Keeps extensions purely native to Safari without cross-browser compatibility issues: `WKWebExtension` offline import/upgrade, local Safari discovery, Extensions Hub, `safarier ext` CLI, and 3-layer Userscripts syncing (native Safari / global / per-profile). | Fork feature (not yet submitted) |
 | **Sidebar Profile Reordering & Grouping** | Keeps large profile lists organized: drag/context-menu reordering, collapsible color-tagged groups (ungrouping retains profiles), live group switching without draft loss, and CLI group display. | Fork feature (not yet submitted) |
@@ -105,7 +105,7 @@ The app is ad-hoc signed rather than signed with an Apple Developer ID and notar
 Starting with `v1.5.21`, a single `Safarier.app` supports switching update channels in-app without maintaining two separate apps:
 
 - **Where to switch**: Menu bar **Safarier → Update Channel** or the manager toolbar menu → **Update Channel**, choosing between **Stable (Recommended)** and **Include Beta**.
-- **Beta preview features**: The [**`v1.5.22-beta.1`**](https://github.com/panda-z519/safarier/releases/tag/v1.5.22-beta.1) Pre-release adds the experimental **External Extension Marketplace** while Stable stays focused on pure native Safari extensions.
+- **Beta preview features**: The [**`v1.5.22-beta.5`**](https://github.com/panda-z519/safarier/releases/tag/v1.5.22-beta.5) Pre-release adds the experimental **External Extension Marketplace** while Stable stays focused on pure native Safari extensions.
 - **Auto-backup & seamless promotion**: Before first upgrading from Stable to a Beta build, Safarier automatically snapshots your workspace configs (`0700`/`0600`). Switching back to Stable never forces a downgrade — once the matching Stable release (e.g. `v1.5.22`) ships, Beta installs promote seamlessly in place. Homebrew Cask tracks Stable releases only.
 
 ---

@@ -25,7 +25,12 @@ struct ProfileEditorView: View {
     private var original: Profile? { editor.original }
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.managerAppearancePalette) private var palette
+    @AppStorage(ManagerSidebarStyle.defaultsKey) private var sidebarStyleRaw = ManagerSidebarStyle.defaultStyle.rawValue
+    @AppStorage(ManagerColorTheme.defaultsKey) private var colorThemeRaw = ManagerColorTheme.defaultTheme.rawValue
     @State private var showNodePicker = false
+    @State private var showStrictSignupAudit = false
+    @State private var strictSignupFeedback: String?
 
     private static let languagePresets: [(title: String, value: String)] = [
         ("英语（美国）", "en-US, en"),
@@ -52,141 +57,164 @@ struct ProfileEditorView: View {
     }
 
     var body: some View {
+        baseContent
+            .onChange(of: [editor.values.name, editor.values.languages, editor.values.timeZone]) { editor.errorText = nil }
+            .onChange(of: editor.values.startupTabs) { editor.errorText = nil }
+            .onChange(of: [editor.values.languageSource, editor.values.timeZoneSource]) { editor.errorText = nil }
+            .onChange(of: editor.values.mode) { handleModeChange() }
+            .sheet(isPresented: $showStrictSignupAudit) {
+                ManagerAppearanceProvider(
+                    sidebarStyle: ManagerSidebarStyle.resolve(sidebarStyleRaw),
+                    colorTheme: ManagerColorTheme.resolve(colorThemeRaw)
+                ) {
+                    StrictSignupAuditSheet(model: model, editor: editor, isNew: original == nil)
+                        .dismissOnOutsideClick()
+                }
+            }
+    }
+
+    private var baseContent: some View {
         VStack(spacing: 0) {
-            Form {
-                if inline, let original {
-                    Section {
-                        ProfileDetailHeader(model: model, profile: original, editor: editor)
-                    }
-
-                    if !model.profileGroups.isEmpty {
-                        Section {
-                            Picker("所属分组", selection: Binding(
-                                get: { model.effectiveGroupID(for: original) },
-                                set: { newGroupID in
-                                    guard newGroupID != model.effectiveGroupID(for: original) else { return }
-                                    model.moveProfile(original.id, toGroup: newGroupID)
-                                }
-                            )) {
-                                Text("未分组").tag(UUID?.none)
-                                ForEach(model.profileGroups) { group in
-                                    Text(group.name).tag(UUID?.some(group.id))
-                                }
-                            }
-                        }
-                    }
-
-                    networkSection
-                    regionSection
-                    StartupTabsSection(tabs: $editor.values.startupTabs, showsAllValidationErrors: editor.errorText != nil)
-                    ProfileExtensionsSection(model: model, profile: original)
-                    deviceModelSection
-                    privacySection
-                    ProfileMetadataSections(model: model, profile: original)
-                    otherSection(original: original)
-                } else {
-                    Section {
-                        TextField("名称", text: $editor.values.name, prompt: Text("例如：美国-工作"))
-                        Picker("沙盒模式", selection: $editor.values.mode) {
-                            Text("持久").tag(ProfileMode.persistent)
-                            Text("临时").tag(ProfileMode.ephemeral)
-                        }
-                        .pickerStyle(.segmented)
-                        .disabled(original != nil)
-                        if !model.profileGroups.isEmpty {
-                            Picker("所属分组", selection: $editor.values.groupID) {
-                                Text("未分组").tag(UUID?.none)
-                                ForEach(model.profileGroups) { group in
-                                    Text(group.name).tag(UUID?.some(group.id))
-                                }
-                            }
-                        }
-                    } footer: {
-                        Text(DisplayText.modeDetail(editor.values.mode) + (original == nil ? L10n.text("。") : L10n.text("。模式创建后不能更改。")))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    networkSection
-                    regionSection
-                    StartupTabsSection(tabs: $editor.values.startupTabs, showsAllValidationErrors: editor.errorText != nil)
-                    deviceModelSection
-                    privacySection
-                    otherSection(original: nil)
-                }
-            }
-            .formStyle(.grouped)
-
+            editorForm
             Divider()
-            HStack(spacing: 10) {
-                if let errorText = editor.errorText {
-                    Label(errorText, systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
-                        .lineLimit(2)
-                } else if let original, model.runState(original.id) != .stopped {
-                    Label("这个环境正在运行，修改在下次启动时生效", systemImage: "info.circle")
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
-                if editor.isSaving { ProgressView().controlSize(.small) }
-                if inline, let original {
-                    if editor.hasChanges { Text("未保存的修改").foregroundStyle(.secondary) }
-                    Button("还原") { editor.reset(to: model.profile(original.id) ?? original) }
-                        .disabled(!editor.hasChanges && editor.errorText == nil)
-                } else {
-                    Button("取消", role: .cancel) { dismiss() }
-                        .keyboardShortcut(.cancelAction)
-                }
-                Button(original == nil ? L10n.text("创建") : L10n.text("保存")) { save() }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(editor.values.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (inline && !editor.hasChanges))
-            }
-            .padding(16)
+            footerBar
         }
         .frame(width: inline ? nil : 580, height: inline ? nil : 600)
         .disabled(editor.isSaving)
         .interactiveDismissDisabled(editor.isSaving)
-        .onChange(of: [editor.values.name, editor.values.languages, editor.values.timeZone]) { editor.errorText = nil }
-        .onChange(of: editor.values.startupTabs) { editor.errorText = nil }
-        .onChange(of: editor.values.subscriptionID) {
-            // 单节点订阅直接选中；多节点订阅保留仍然有效的原选择。
-            if let nodes = selectedSubscription?.nodes, nodes.count == 1 {
-                editor.values.nodeName = nodes[0].name
-            } else if let nodeName = editor.values.nodeName, selectedSubscription?.nodes.contains(where: { $0.name == nodeName }) != true {
-                editor.values.nodeName = nil
-            }
+        .outsideClickDismissDisabled(editor.isSaving)
+        .onChange(of: editor.values.subscriptionID) { handleSubscriptionChange() }
+        .onChange(of: editor.values.outboundKind) { handleOutboundKindChange() }
+        .onChange(of: editor.values.bypassSystemProxy) { handleBypassSystemProxyChange() }
+        .onChange(of: editor.values.localNetworkInterface) {
             editor.errorText = nil
+            syncAutomaticWebRTCState()
         }
-        .onChange(of: editor.values.outboundKind) {
-            editor.errorText = nil
-            if editor.values.outboundKind != .direct {
-                editor.values.bypassSystemProxy = false
-                editor.values.localNetworkInterface = nil
-            }
-            let follow = editor.values.outboundKind != .direct
-            // 未手动改过 WebRTC 开关时：新环境或原本直连的环境切到代理/节点/自定义出站自动开启「关闭 WebRTC」，新环境切回直连则恢复默认。
-            if !editor.userToggledWebRTC, original == nil || original?.hasOutboundProxy == false {
-                if follow {
-                    editor.values.spi.insert(.disableWebRTC)
-                } else if original == nil {
-                    editor.values.spi.remove(.disableWebRTC)
+    }
+
+    private var editorForm: some View {
+        Form {
+            if inline, let original {
+                Section {
+                    ProfileDetailHeader(model: model, profile: original, editor: editor)
                 }
+
+                if !model.profileGroups.isEmpty {
+                    Section {
+                        Picker("所属分组", selection: Binding(
+                            get: { model.effectiveGroupID(for: original) },
+                            set: { newGroupID in
+                                guard newGroupID != model.effectiveGroupID(for: original) else { return }
+                                model.moveProfile(original.id, toGroup: newGroupID)
+                            }
+                        )) {
+                            Text("未分组").tag(UUID?.none)
+                            ForEach(model.profileGroups) { group in
+                                Text(group.name).tag(UUID?.some(group.id))
+                            }
+                        }
+                    }
+                }
+
+                networkSection
+                regionSection
+                StartupTabsSection(tabs: $editor.values.startupTabs, showsAllValidationErrors: editor.errorText != nil)
+                ProfileExtensionsSection(model: model, profile: original)
+                deviceModelSection
+                privacySection
+                ProfileMetadataSections(model: model, profile: original)
+                otherSection(original: original)
+            } else {
+                modalIdentitySection
+                networkSection
+                regionSection
+                StartupTabsSection(tabs: $editor.values.startupTabs, showsAllValidationErrors: editor.errorText != nil)
+                deviceModelSection
+                privacySection
+                otherSection(original: nil)
             }
-            // 新环境：选了代理或节点就默认跟随代理出口，改回直连就回到跟随系统（自定义的不动）。
-            guard original == nil else { return }
-            if follow ? editor.values.languageSource == .system : editor.values.languageSource == .proxy { editor.values.languageSource = follow ? .proxy : .system }
-            if follow ? editor.values.timeZoneSource == .system : editor.values.timeZoneSource == .proxy { editor.values.timeZoneSource = follow ? .proxy : .system }
         }
-        .onChange(of: [editor.values.languageSource, editor.values.timeZoneSource]) { editor.errorText = nil }
-        .onChange(of: editor.values.bypassSystemProxy) {
-            editor.errorText = nil
-            if !editor.values.bypassSystemProxy {
-                editor.values.localNetworkInterface = nil
+        .formStyle(.grouped)
+    }
+
+    private var footerBar: some View {
+        HStack(spacing: 10) {
+            if let errorText = editor.errorText {
+                Label(errorText, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+            } else if let original, model.runState(original.id) != .stopped {
+                Label("这个环境正在运行，修改在下次启动时生效", systemImage: "info.circle")
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            if editor.isSaving { ProgressView().controlSize(.small) }
+            if inline, let original {
+                if editor.hasChanges { Text("未保存的修改").foregroundStyle(.secondary) }
+                Button("还原") {
+                    strictSignupFeedback = nil
+                    editor.reset(to: model.profile(original.id) ?? original)
+                }
+                .disabled(!editor.hasChanges && editor.errorText == nil)
+            } else {
+                Button("取消", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+            Button(original == nil ? L10n.text("创建") : L10n.text("保存")) { save() }
+                .keyboardShortcut(.defaultAction)
+                .disabled(editor.values.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (inline && !editor.hasChanges))
+        }
+        .padding(16)
+    }
+
+    private func handleSubscriptionChange() {
+        // 单节点订阅直接选中；多节点订阅保留仍然有效的原选择。
+        if let nodes = selectedSubscription?.nodes, nodes.count == 1 {
+            editor.values.nodeName = nodes[0].name
+        } else if let nodeName = editor.values.nodeName, selectedSubscription?.nodes.contains(where: { $0.name == nodeName }) != true {
+            editor.values.nodeName = nil
+        }
+        editor.errorText = nil
+    }
+
+    private func handleOutboundKindChange() {
+        editor.errorText = nil
+        strictSignupFeedback = nil
+        if editor.values.outboundKind != .direct {
+            editor.values.bypassSystemProxy = false
+            editor.values.localNetworkInterface = nil
+        }
+        let supportsFollow = editor.values.outboundKind != .direct || editor.values.bypassSystemProxy
+        syncAutomaticWebRTCState()
+        if !supportsFollow {
+            if editor.values.languageSource == .proxy { editor.values.languageSource = .system }
+            if editor.values.timeZoneSource == .proxy { editor.values.timeZoneSource = .system }
+            return
+        }
+        // 新环境：选了代理或节点就默认跟随代理出口（自定义的不动）。
+        guard original == nil, editor.values.outboundKind != .direct else { return }
+        if editor.values.languageSource == .system { editor.values.languageSource = .proxy }
+        if editor.values.timeZoneSource == .system { editor.values.timeZoneSource = .proxy }
+    }
+
+    private func handleBypassSystemProxyChange() {
+        editor.errorText = nil
+        if !editor.values.bypassSystemProxy {
+            editor.values.localNetworkInterface = nil
+            if editor.values.outboundKind == .direct {
+                if editor.values.languageSource == .proxy { editor.values.languageSource = .system }
+                if editor.values.timeZoneSource == .proxy { editor.values.timeZoneSource = .system }
             }
         }
-        .onChange(of: editor.values.localNetworkInterface) { editor.errorText = nil }
-        .onChange(of: editor.values.mode) {
-            if original == nil { editor.values.spi = Self.defaultSPI(for: editor.values.mode, hasProxy: editor.values.outboundKind != .direct) }
+        syncAutomaticWebRTCState()
+    }
+
+    private func handleModeChange() {
+        if editor.values.mode == .ephemeral {
+            editor.values.cleanDisposable = false
+            if original == nil {
+                strictSignupFeedback = nil
+            }
         }
     }
 
@@ -200,6 +228,37 @@ struct ProfileEditorView: View {
     }
 
     // MARK: - 表单分区
+
+    private var modalIdentitySection: some View {
+        Section {
+            TextField("名称", text: $editor.values.name, prompt: Text("例如：美国-工作"))
+            Picker("沙盒模式", selection: $editor.values.mode) {
+                Text("持久").tag(ProfileMode.persistent)
+                Text("临时").tag(ProfileMode.ephemeral)
+            }
+            .pickerStyle(.segmented)
+            .disabled(original != nil)
+            if editor.values.mode == .persistent {
+                Toggle(isOn: $editor.values.cleanDisposable) {
+                    Text("洁净注册试用")
+                    Text("底层使用持久存储避开无痕检测；关闭窗口时询问转为正式环境或彻底销毁数据。")
+                }
+            }
+            if !model.profileGroups.isEmpty {
+                Picker("所属分组", selection: $editor.values.groupID) {
+                    Text("未分组").tag(UUID?.none)
+                    ForEach(model.profileGroups) { group in
+                        Text(group.name).tag(UUID?.some(group.id))
+                    }
+                }
+            }
+        } footer: {
+            Text(DisplayText.modeDetail(editor.values.mode) + (original == nil ? L10n.text("。") : L10n.text("。模式创建后不能更改。")))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
 
     private var networkSection: some View {
         Section {
@@ -272,6 +331,7 @@ struct ProfileEditorView: View {
                 Text(outboundFooter)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
@@ -316,6 +376,7 @@ struct ProfileEditorView: View {
                 Text(regionFooter)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
@@ -344,11 +405,118 @@ struct ProfileEditorView: View {
             Text(DisplayText.deviceModelNote)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var localDirectResolution: LocalDirectResolution {
+        LocalNetworkInterfaceResolver.evaluate(
+            from: model.localNetworkSnapshot,
+            pinned: editor.values.localNetworkInterface
+        )
+    }
+
+    private var shouldRecommendDisablingWebRTC: Bool {
+        if editor.values.outboundKind != .direct { return true }
+        guard editor.values.bypassSystemProxy else { return false }
+        return localDirectResolution.isIsolatedFromPrimary
+            || (model.localNetworkSnapshot.hasActiveTunnel && localDirectResolution.onlineService != nil)
+    }
+
+    private var shouldAutoDisableWebRTC: Bool {
+        editor.values.outboundKind != .direct
+            || (editor.values.bypassSystemProxy && localDirectResolution.isIsolatedFromPrimary)
+    }
+
+    private func syncAutomaticWebRTCState() {
+        let originalWasPlainDirect: Bool = {
+            guard let original else { return true }
+            if original.hasOutboundProxy { return false }
+            if original.bypassSystemProxy,
+               LocalNetworkInterfaceResolver.evaluate(
+                   from: model.localNetworkSnapshot,
+                   pinned: original.localNetworkInterface
+               ).isIsolatedFromPrimary {
+                return false
+            }
+            return true
+        }()
+        guard !editor.userToggledWebRTC, original == nil || originalWasPlainDirect else { return }
+        if shouldAutoDisableWebRTC {
+            editor.values.spi.insert(.disableWebRTC)
+        } else if original == nil {
+            editor.values.spi.remove(.disableWebRTC)
         }
     }
 
     private var privacySection: some View {
-        Section {
+        let isNew = original == nil
+        let isStrictPresetApplied = editor.values.matchesStrictSignupPreset(
+            isNew: isNew,
+            shouldDisableWebRTC: shouldRecommendDisablingWebRTC
+        )
+        return Section {
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("强风控注册 / 支付兼容")
+                    Text("适用于甲骨文云注册、3DS 绑卡验证：关闭高级防指纹与智能防跟踪、允许自动弹窗并忽略全局扩展。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                HStack(spacing: 6) {
+                    Button {
+                        showStrictSignupAudit = true
+                    } label: {
+                        Label("注册体检", systemImage: "stethoscope")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    if isStrictPresetApplied {
+                        SemanticStatusBadge(
+                            title: L10n.text("已适配"),
+                            systemImage: "checkmark.shield",
+                            tone: .positive
+                        )
+                    } else {
+                        Button("一键套用") {
+                            let switched = editor.values.applyStrictSignupPreset(
+                                isNew: isNew,
+                                shouldDisableWebRTC: shouldRecommendDisablingWebRTC
+                            )
+                            if shouldRecommendDisablingWebRTC {
+                                editor.userToggledWebRTC = true
+                            }
+                            if switched {
+                                strictSignupFeedback = L10n.text("已套用强风控注册配置，并切换为洁净持久环境以避开无痕存储风控（关闭窗口时可转正或销毁）。")
+                            } else if !isNew && editor.values.mode == .ephemeral {
+                                strictSignupFeedback = L10n.text("已套用强风控注册配置。当前环境为临时模式，若仍触发无痕检测建议新建洁净持久环境。")
+                            } else {
+                                strictSignupFeedback = L10n.text("已套用强风控注册配置，请确认后点击保存。")
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+            if isStrictPresetApplied, let feedback = strictSignupFeedback {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(palette.positiveBadgeText)
+                    Text(feedback)
+                        .font(.caption)
+                        .foregroundStyle(palette.positiveBadgeText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(RoundedRectangle(cornerRadius: 8).fill(palette.positiveBadgeBackground))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.positiveBadgeBorder, lineWidth: 1))
+            }
             ForEach(SPIFeatures.tokens, id: \.name) { token in
                 let text = DisplayText.spi(token.feature)
                 Toggle(isOn: binding(for: token.feature)) {
@@ -361,12 +529,25 @@ struct ProfileEditorView: View {
                 Text("仅在 Safari 专有接口开启时生效。关闭银行卡状态查询以改善检测兼容性；不提供 Apple Pay 支付权限。修改后重启环境生效。")
             }
             .disabled(!editor.values.spi.contains(.safariAPIs))
+            Toggle(isOn: $editor.values.disableTrackingPrevention) {
+                Text("关闭智能防跟踪（ITP）")
+                Text("允许第三方支付网关与 3DS 验证 iframe 跨站读取 Cookie；注册强风控站点或绑卡失败时建议开启。")
+            }
+            Toggle(isOn: $editor.values.allowAutomaticPopups) {
+                Text("允许网页自动打开弹窗")
+                Text("允许异步脚本触发 window.open（兼容银行 3DS 验证等非点击直触发弹窗）。")
+            }
+            Toggle(isOn: $editor.values.ignoreGlobalExtensions) {
+                Text("忽略全局启用的扩展")
+                Text("本环境不继承全局扩展，仅加载单独为本环境启用的扩展，避免广告拦截器或油猴脚本干扰注册与支付。")
+            }
         } header: {
             Text("隐私与指纹保护")
         } footer: {
-            Text("基于系统 WebKit 原生能力实现，不向网页注入任何篡改脚本。高级隐私保护、Safari 专有接口与字体、按语言收窄字体已默认开启；配置代理或节点时默认一并关闭 WebRTC，防止 STUN 泄露真实 IP。")
+            Text("基于系统 WebKit 原生能力实现，不向网页注入任何篡改脚本。高级隐私保护、Safari 专有接口与字体、按语言收窄字体已默认开启；配置代理、节点或锁定副网卡隔离时默认一并关闭 WebRTC，防止出口分裂。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -419,6 +600,9 @@ struct ProfileEditorView: View {
         guard editor.values.languageSource == .proxy || editor.values.timeZoneSource == .proxy else {
             return L10n.text("自动语言按配置的时区匹配；未设置地区时区时跟随系统。自定义语言优先，字体按生效语言过滤。修改后需重启环境。")
         }
+        if editor.values.outboundKind == .direct && editor.values.bypassSystemProxy {
+            return L10n.text("跟随本机网卡出口：每次启动经目标物理网卡查询出口地区与时区，时区跟随时一并开启引擎层同步；查询失败时跟随系统。自定义语言优先。")
+        }
         return L10n.text("跟随代理：每次启动经代理查询出口地区和时区，时区跟随时一并开启引擎层同步。自动语言优先匹配生效时区；查询失败时按节点名称推断，仍无法判断则跟随系统。自定义语言优先。")
     }
 
@@ -434,8 +618,11 @@ struct ProfileEditorView: View {
     }
 
     private func regionSourcePicker(_ title: String, selection: Binding<RegionSource>, isLanguage: Bool = false) -> some View {
-        Picker(title, selection: selection) {
-            Text(DisplayText.followProxy).tag(RegionSource.proxy)
+        let followLabel = (editor.values.outboundKind == .direct && editor.values.bypassSystemProxy)
+            ? L10n.text("跟随出口（按出口 IP 自动匹配）")
+            : DisplayText.followProxy
+        return Picker(title, selection: selection) {
+            Text(followLabel).tag(RegionSource.proxy)
             if isLanguage {
                 Text("跟随时区").tag(RegionSource.system)
             } else {
@@ -462,7 +649,10 @@ struct ProfileEditorView: View {
 
     private func save() {
         Task { @MainActor in
-            if await editor.save(using: model, selectSavedProfile: !inline), !inline { dismiss() }
+            if await editor.save(using: model, selectSavedProfile: !inline) {
+                strictSignupFeedback = nil
+                if !inline { dismiss() }
+            }
         }
     }
 

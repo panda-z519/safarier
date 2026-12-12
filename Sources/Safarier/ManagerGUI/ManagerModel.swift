@@ -813,6 +813,69 @@ final class ManagerModel: ObservableObject {
         }
     }
 
+    /// 将洁净注册试用环境转为常规正式持久环境（保留当前全部 Cookie 与登录态，此后关闭不再提示销毁）。
+    func promoteDisposableProfile(_ profile: Profile) {
+        guard profile.isCleanDisposablePersistent,
+              !purging.contains(profile.id),
+              !importingCookies.contains(profile.id) else { return }
+        do {
+            try workspace.profiles.mutate(id: profile.id) { persisted in
+                persisted.cleanDisposable = false
+            }
+            reload()
+            message = Message(
+                title: L10n.text("已将「%@」转为正式环境", profile.name),
+                detail: L10n.text("登录状态与网站数据将长期保留，后续关闭窗口不再提示销毁。")
+            )
+        } catch {
+            report(L10n.text("保存「%@」失败", profile.name), error)
+        }
+    }
+
+    /// 销毁旧洁净环境数据并以全新 UUID 创建同配置洁净持久环境重试（注册失败时 1 秒零残留重来）。
+    func recreateCleanDisposableProfile(_ profile: Profile) {
+        Task {
+            await performRecreateCleanDisposableProfile(profile)
+        }
+    }
+
+    func performRecreateCleanDisposableProfile(_ profile: Profile) async {
+        guard profile.mode == .persistent,
+              runState(profile.id) == .stopped,
+              !purging.contains(profile.id),
+              !importingCookies.contains(profile.id) else { return }
+        purging.insert(profile.id)
+        defer { purging.remove(profile.id) }
+        let replacement = profile.duplicated(name: profile.name)
+        do {
+            try workspace.profiles.insert(replacement)
+            do {
+                try workspace.cloneExtensionScopes(from: profile.id, to: replacement.id)
+            } catch {
+                _ = try? workspace.profiles.delete(id: replacement.id)
+                workspace.removeRunnerArtifacts(for: replacement.id)
+                throw error
+            }
+            do {
+                try await DataStoreManager().removePersistentData(for: profile.id)
+            } catch {
+                _ = try? workspace.profiles.delete(id: replacement.id)
+                workspace.removeRunnerArtifacts(for: replacement.id)
+                throw error
+            }
+            try workspace.profiles.delete(id: profile.id)
+            workspace.removeRunnerArtifacts(for: profile.id)
+            reload()
+            selection = .profile(replacement.id)
+            message = Message(
+                title: L10n.text("已重建洁净环境「%@」", replacement.name),
+                detail: L10n.text("原环境的 Cookie 与网站数据已彻底清除，已为你生成全新隔离 ID 的洁净环境。")
+            )
+        } catch {
+            report(L10n.text("重建洁净环境「%@」失败", profile.name), error)
+        }
+    }
+
     func importCookies(from raw: String, for profile: Profile, preParsed: CookieImportResult? = nil) async throws -> CookieImportResult {
         guard let latest = self.profile(profile.id),
               latest.mode == .persistent,

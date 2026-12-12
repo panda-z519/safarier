@@ -10,6 +10,7 @@ extension ManagerCLI {
         profileID: UUID? = nil
     ) throws -> (header: [String], rows: [[String]]) {
         let records = try workspace.extensionRecords()
+        let ignoreGlobal = profileID.flatMap { (try? workspace.profiles.record(id: $0))?.ignoreGlobalExtensions } ?? false
         let header = profileID != nil
             ? ["ID", "NAME", "VERSION", "MANIFEST", "SCOPE", "ENABLED", "PROFILES"]
             : ["ID", "NAME", "VERSION", "MANIFEST", "SCOPE", "PROFILES"]
@@ -22,7 +23,11 @@ extension ManagerCLI {
                 extensionScopeLabel(record),
             ]
             if let profileID {
-                row.append(extensionProfileEnabledLabel(record.scopeState(for: profileID)))
+                if ignoreGlobal && record.isEnabledGlobally {
+                    row.append("global-ignored")
+                } else {
+                    row.append(extensionProfileEnabledLabel(record.scopeState(for: profileID, ignoreGlobal: ignoreGlobal)))
+                }
             }
             row.append(extensionProfilesSummary(record))
             return row
@@ -144,11 +149,26 @@ extension ManagerCLI {
             lines.append("DESCRIPTION: \(descriptionText)")
         }
         if record.isEnabledGlobally {
-            let disabledNames = record.disabledProfileIDs.compactMap { profileNames[$0] ?? $0.uuidString }.sorted()
-            if disabledNames.isEmpty {
+            let ignoredProfileIDs = Set(profiles.filter(\.ignoreGlobalExtensions).map(\.id))
+            let disabledNames = record.disabledProfileIDs
+                .filter { !ignoredProfileIDs.contains($0) }
+                .compactMap { profileNames[$0] ?? $0.uuidString }
+                .sorted()
+            let ignoredNames = profiles
+                .filter(\.ignoreGlobalExtensions)
+                .map(\.name)
+                .sorted()
+            var details: [String] = []
+            if !disabledNames.isEmpty {
+                details.append("disabled: \(disabledNames.joined(separator: ", "))")
+            }
+            if !ignoredNames.isEmpty {
+                details.append("ignored: \(ignoredNames.joined(separator: ", "))")
+            }
+            if details.isEmpty {
                 lines.append("SCOPE: global (all)")
             } else {
-                lines.append("SCOPE: global (disabled: \(disabledNames.joined(separator: ", ")))")
+                lines.append("SCOPE: global (\(details.joined(separator: "; ")))")
             }
         } else {
             let enabledNames = record.enabledProfileIDs.compactMap { profileNames[$0] ?? $0.uuidString }.sorted()
@@ -346,6 +366,14 @@ extension ManagerCLI {
         let profile = try resolveProfile(workspace, rawProfile!, emptyError: L10n.text("--profile 不能为空"))
         let record = try resolveExtension(workspace, identifierOrName)
         if enabled {
+            if record.isEnabledGlobally && profile.ignoreGlobalExtensions {
+                throw CLIError(L10n.text(
+                    "环境「%@」已开启「忽略全局启用的扩展」，全局扩展「%@」无法单独启用；请先对该环境执行 profile update %@ --inherit-global-extensions",
+                    profile.name,
+                    record.name,
+                    profile.id.uuidString
+                ))
+            }
             try workspace.enableExtension(record.id, for: profile.id)
             if record.isEnabledGlobally {
                 print(L10n.text("已为环境「%@」恢复全局扩展 %@", profile.name, record.name))

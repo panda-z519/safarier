@@ -366,8 +366,9 @@ struct InstalledExtensionDetailDrawer: View {
         color: ProfileGroupColor?,
         profiles: [Profile]
     ) -> some View {
-        let enabledCount = profiles.filter { record.isEnabled(for: $0.id) }.count
-        let allEnabled = enabledCount == profiles.count
+        let enabledCount = profiles.filter { record.isEnabled(for: $0.id, ignoreGlobal: $0.ignoreGlobalExtensions) }.count
+        let eligibleProfiles = profiles.filter { !(record.isEnabledGlobally && $0.ignoreGlobalExtensions) }
+        let allEnabled = !eligibleProfiles.isEmpty && enabledCount == eligibleProfiles.count
         let columns = [GridItem(.adaptive(minimum: 150), spacing: 6, alignment: .leading)]
 
         return VStack(alignment: .leading, spacing: 6) {
@@ -390,16 +391,18 @@ struct InstalledExtensionDetailDrawer: View {
                     .foregroundStyle(palette.tertiaryText)
                 Spacer(minLength: 8)
                 Button(allEnabled ? L10n.text("整组取消") : L10n.text("整组全选")) {
-                    model.setExtension(record, enabled: !allEnabled, for: profiles.map(\.id))
+                    model.setExtension(record, enabled: !allEnabled, for: eligibleProfiles.map(\.id))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
+                .disabled(eligibleProfiles.isEmpty)
             }
 
             LazyVGrid(columns: columns, alignment: .leading, spacing: 6) {
                 ForEach(profiles) { profile in
-                    let isOn = record.isEnabled(for: profile.id)
-                    let isGlobalOverrideOff = record.scopeState(for: profile.id) == .globalDisabledForProfile
+                    let ignoredGlobally = record.isEnabledGlobally && profile.ignoreGlobalExtensions
+                    let isOn = record.isEnabled(for: profile.id, ignoreGlobal: profile.ignoreGlobalExtensions)
+                    let isGlobalOverrideOff = record.scopeState(for: profile.id, ignoreGlobal: profile.ignoreGlobalExtensions) == .globalDisabledForProfile
                     Button {
                         model.setExtension(record, enabled: !isOn, for: profile.id)
                     } label: {
@@ -420,7 +423,7 @@ struct InstalledExtensionDetailDrawer: View {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .font(.system(size: 9.5))
                                     .foregroundStyle(palette.warningBadgeText)
-                                    .help("已在本环境单独禁用全局扩展")
+                                    .help(ignoredGlobally ? L10n.text("该环境已忽略全局扩展") : L10n.text("已在本环境单独禁用全局扩展"))
                             }
                         }
                         .padding(.horizontal, 8)
@@ -441,6 +444,8 @@ struct InstalledExtensionDetailDrawer: View {
                         .contentShape(RoundedRectangle(cornerRadius: 6))
                     }
                     .buttonStyle(.plain)
+                    .disabled(ignoredGlobally)
+                    .opacity(ignoredGlobally ? 0.65 : 1)
                 }
             }
         }

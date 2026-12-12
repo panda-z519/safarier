@@ -75,6 +75,14 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
     public var spi: SPIFeatures
     /// Safari 接口开启时隐藏银行卡状态；仅影响检测，不授予支付权限。
     public var hideApplePayCardStatus: Bool
+    /// 关闭智能防跟踪（ITP）：允许跨站验证与第三方支付 iframe Cookie（用于甲骨文云注册、3DS 验证等强风控场景）。
+    public var disableTrackingPrevention: Bool
+    /// 允许网页自动打开弹窗（映射 `WKPreferences.javaScriptCanOpenWindowsAutomatically`，兼容异步触发的 3DS 验证弹窗）。
+    public var allowAutomaticPopups: Bool
+    /// 忽略全局启用的扩展：本环境仅加载单独为本环境启用的扩展，避免全局拦截类扩展干扰注册或支付。
+    public var ignoreGlobalExtensions: Bool
+    /// 洁净一次性持久环境：底层采用真持久化数据存储以避开无痕检测；关闭窗口时询问「保留为正式环境」或「销毁环境与数据」。仅持久模式有效。
+    public var cleanDisposable: Bool
     /// 绑定的订阅。节点按名字找：订阅刷新后节点的 id 会变，名字通常不变；重名时取第一个。
     public var subscriptionID: UUID?
     public var nodeName: String?
@@ -153,6 +161,16 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         proxyID != nil || subscriptionID != nil || !(customOutboundJSON?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
     }
 
+    /// 是否支持按出口 IP 自动匹配语言/时区（远程代理/节点/自定义出站，或经本地 sing-box 绑定物理网卡的本机直连）。
+    public var supportsFollowExitRegion: Bool {
+        hasOutboundProxy || bypassSystemProxy
+    }
+
+    /// 当前是否处于「洁净一次性持久环境」状态（真持久存储 + 关闭时询问保留或销毁）。
+    public var isCleanDisposablePersistent: Bool {
+        mode == .persistent && cleanDisposable
+    }
+
     /// 自定义语言优先；自动语言按配置或代理解析出的时区匹配，再退回代理国家和系统。
     public func resolvedLanguages(proxyLanguages: [String]? = nil, proxyTimeZone: String? = nil) -> [String] {
         if !followProxyLanguages, !languages.isEmpty { return languages }
@@ -181,6 +199,10 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         bypassSystemProxy: Bool = false,
         localNetworkInterface: LocalNetworkInterfacePin? = nil,
         hideApplePayCardStatus: Bool = true,
+        disableTrackingPrevention: Bool = false,
+        allowAutomaticPopups: Bool = true,
+        ignoreGlobalExtensions: Bool = false,
+        cleanDisposable: Bool = false,
         startupTabs: [StartupTab]? = nil,
         groupID: UUID? = nil
     ) {
@@ -198,6 +220,10 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         self.notes = notes
         self.spi = spi ?? SPIFeatures.defaultFeatures(hasProxy: hasProxy)
         self.hideApplePayCardStatus = hideApplePayCardStatus
+        self.disableTrackingPrevention = disableTrackingPrevention
+        self.allowAutomaticPopups = allowAutomaticPopups
+        self.ignoreGlobalExtensions = ignoreGlobalExtensions
+        self.cleanDisposable = mode == .persistent ? cleanDisposable : false
         self.subscriptionID = subscriptionID
         self.nodeName = nodeName
         self.deviceModel = deviceModel
@@ -211,7 +237,9 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, name, mode, proxyID, createdAt, languages, timeZoneIdentifier, startURL, notes, spi
         case subscriptionID, nodeName, deviceModel, followProxyLanguages, followProxyTimeZone
-        case customOutboundJSON, bypassSystemProxy, localNetworkInterface, hideApplePayCardStatus, startupTabs, groupID
+        case customOutboundJSON, bypassSystemProxy, localNetworkInterface, hideApplePayCardStatus
+        case disableTrackingPrevention, allowAutomaticPopups, ignoreGlobalExtensions, cleanDisposable
+        case startupTabs, groupID
     }
 
     public init(from decoder: Decoder) throws {
@@ -234,6 +262,11 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         notes = try container.decodeIfPresent(String.self, forKey: .notes) ?? ""
         spi = try container.decodeIfPresent(SPIFeatures.self, forKey: .spi) ?? []
         hideApplePayCardStatus = try container.decodeIfPresent(Bool.self, forKey: .hideApplePayCardStatus) ?? true
+        disableTrackingPrevention = try container.decodeIfPresent(Bool.self, forKey: .disableTrackingPrevention) ?? false
+        allowAutomaticPopups = try container.decodeIfPresent(Bool.self, forKey: .allowAutomaticPopups) ?? true
+        ignoreGlobalExtensions = try container.decodeIfPresent(Bool.self, forKey: .ignoreGlobalExtensions) ?? false
+        let decodedDisposable = try container.decodeIfPresent(Bool.self, forKey: .cleanDisposable) ?? false
+        cleanDisposable = mode == .persistent ? decodedDisposable : false
         subscriptionID = try container.decodeIfPresent(UUID.self, forKey: .subscriptionID)
         nodeName = try container.decodeIfPresent(String.self, forKey: .nodeName)
         customOutboundJSON = try container.decodeIfPresent(String.self, forKey: .customOutboundJSON)
@@ -262,6 +295,10 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         try container.encode(notes, forKey: .notes)
         try container.encode(spi, forKey: .spi)
         try container.encode(hideApplePayCardStatus, forKey: .hideApplePayCardStatus)
+        try container.encode(disableTrackingPrevention, forKey: .disableTrackingPrevention)
+        try container.encode(allowAutomaticPopups, forKey: .allowAutomaticPopups)
+        try container.encode(ignoreGlobalExtensions, forKey: .ignoreGlobalExtensions)
+        try container.encode(isCleanDisposablePersistent, forKey: .cleanDisposable)
         try container.encodeIfPresent(subscriptionID, forKey: .subscriptionID)
         try container.encodeIfPresent(nodeName, forKey: .nodeName)
         try container.encodeIfPresent(deviceModel, forKey: .deviceModel)
@@ -300,6 +337,10 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
             customOutboundJSON: customOutboundJSON, bypassSystemProxy: bypassSystemProxy,
             localNetworkInterface: localNetworkInterface,
             hideApplePayCardStatus: hideApplePayCardStatus,
+            disableTrackingPrevention: disableTrackingPrevention,
+            allowAutomaticPopups: allowAutomaticPopups,
+            ignoreGlobalExtensions: ignoreGlobalExtensions,
+            cleanDisposable: isCleanDisposablePersistent,
             startupTabs: startupTabs.map { StartupTab(url: $0.url, isEnabled: $0.isEnabled) },
             groupID: groupID
         )

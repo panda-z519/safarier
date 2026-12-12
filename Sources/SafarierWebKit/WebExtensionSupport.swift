@@ -308,6 +308,7 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
     private let workspace: SafarierWorkspace
     private let profileID: UUID
     private let profileMode: ProfileMode
+    private let ignoreGlobalExtensions: Bool
     private var contexts: [UUID: WKWebExtensionContext] = [:]
     private var recordsByID: [UUID: SafarierExtensionRecord] = [:]
     private var orderedRecordIDs: [UUID] = []
@@ -334,12 +335,14 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
         workspace: SafarierWorkspace,
         profileID: UUID,
         profileMode: ProfileMode,
+        ignoreGlobalExtensions: Bool = false,
         records: [SafarierExtensionRecord]
     ) {
         self.controller = controller
         self.workspace = workspace
         self.profileID = profileID
         self.profileMode = profileMode
+        self.ignoreGlobalExtensions = ignoreGlobalExtensions
         for record in records {
             recordsByID[record.id] = record
             if !orderedRecordIDs.contains(record.id) {
@@ -407,7 +410,7 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
             guard !self.isShutDown, !Task.isCancelled else { return }
             let records: [SafarierExtensionRecord]
             do {
-                records = try self.workspace.enabledExtensions(for: self.profileID)
+                records = try self.workspace.enabledExtensions(for: self.profileID, ignoreGlobal: self.ignoreGlobalExtensions)
             } catch {
                 guard !self.isShutDown, !Task.isCancelled else { return }
                 // 启动阶段读取扩展列表失败时，将未显式操作过的初始 `.pending` 条目标记为 `.failed`，避免永久卡死。
@@ -893,7 +896,7 @@ public enum WebExtensionSupport {
         }
         let records: [SafarierExtensionRecord]
         do {
-            records = try workspace.enabledExtensions(for: profile.id)
+            records = try workspace.enabledExtensions(for: profile)
         } catch {
             return (nil, .degraded("Extension metadata could not be read"))
         }
@@ -937,6 +940,7 @@ public enum WebExtensionSupport {
             workspace: workspace,
             profileID: profile.id,
             profileMode: profile.mode,
+            ignoreGlobalExtensions: profile.ignoreGlobalExtensions,
             records: records
         )
         runtime.start()

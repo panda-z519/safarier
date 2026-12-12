@@ -225,8 +225,10 @@ final class BrowserExtensionsSheetController: NSObject, NSSearchFieldDelegate {
     }
 
     private func makeRowView(for record: SafarierExtensionRecord, profileID: UUID) -> ExtensionManagementRowView {
-        let scopeState = record.scopeState(for: profileID)
-        let enabled = record.isEnabled(for: profileID)
+        let ignoreGlobal = session.profile.ignoreGlobalExtensions
+        let ignoredGlobally = ignoreGlobal && record.isEnabledGlobally
+        let scopeState = record.scopeState(for: profileID, ignoreGlobal: ignoreGlobal)
+        let enabled = record.isEnabled(for: profileID, ignoreGlobal: ignoreGlobal)
         let presentation = resolvePresentation(for: record, scopeState: scopeState)
         let row = ExtensionManagementRowView(
             record: record,
@@ -235,10 +237,11 @@ final class BrowserExtensionsSheetController: NSObject, NSSearchFieldDelegate {
             isEnabled: enabled,
             statusColor: presentation.color,
             statusTextColor: presentation.textColor,
-            statusText: presentation.text,
-            statusToolTip: presentation.toolTip,
+            statusText: ignoredGlobally ? L10n.text("已忽略全局扩展") : presentation.text,
+            statusToolTip: ignoredGlobally ? L10n.text("当前环境已开启「忽略全局启用的扩展」，全局扩展不生效。") : presentation.toolTip,
             canOpenOptions: presentation.canOpenOptions,
             isBusy: busyRecordIDs.contains(record.id),
+            isGlobalIgnored: ignoredGlobally,
             warningBadgeTitle: presentation.warningBadgeTitle,
             diagnosticMessages: presentation.diagnosticMessages,
             isDiagnosticsExpanded: expandedDiagnosticsIDs.contains(record.id),

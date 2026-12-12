@@ -372,6 +372,20 @@ struct ProfileRow: View {
                         if profile.mode == .ephemeral {
                             ModeBadge(mode: profile.mode, isSelected: isSelected)
                                 .fixedSize()
+                        } else if profile.isCleanDisposablePersistent {
+                            Text("试用")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(isSelected ? palette.selectedPillText : palette.positiveBadgeText)
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 1.5)
+                                .background(
+                                    Capsule().fill(isSelected ? palette.selectedPillBackground : palette.positiveBadgeBackground)
+                                )
+                                .overlay(
+                                    Capsule().strokeBorder(isSelected ? palette.selectedPillBorder : palette.positiveBadgeBorder, lineWidth: 0.75)
+                                )
+                                .fixedSize()
+                                .help("洁净注册试用环境：关闭窗口时询问保留为正式环境或销毁")
                         }
                     }
                     HStack(spacing: 8) {

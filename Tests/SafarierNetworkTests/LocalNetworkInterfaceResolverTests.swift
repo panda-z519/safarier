@@ -476,4 +476,117 @@ final class LocalNetworkInterfaceResolverTests: XCTestCase {
         XCTAssertNil(LocalNetworkExitIPProber.probe(for: offline, dnsLookup: { _, _, _, _ in XCTFail("离线不应探测"); return [] }))
         XCTAssertNil(LocalNetworkExitIPProber.probe(for: virtual, dnsLookup: { _, _, _, _ in XCTFail("虚拟网卡不应探测"); return [] }))
     }
+
+    func testIsolatedPrimaryDetectionAndOverseasFallbackDNSSelection() throws {
+        let eth = NetworkServiceState(
+            id: "svc-eth",
+            interfaceName: "en5",
+            displayName: "USB LAN",
+            kind: .ethernet,
+            ipv4Addresses: ["192.168.1.42"],
+            router: "192.168.1.1"
+        )
+        let wifi = NetworkServiceState(
+            id: "svc-wifi",
+            interfaceName: "en0",
+            displayName: "Wi-Fi",
+            kind: .wifi,
+            ipv4Addresses: ["172.20.10.2"],
+            router: nil,
+            dnsServers: []
+        )
+        let snapshot = NetworkStateSnapshot(
+            primaryInterface: "en5",
+            primaryServiceID: "svc-eth",
+            serviceOrder: ["svc-eth", "svc-wifi"],
+            services: [eth, wifi]
+        )
+
+        let autoResolution = LocalNetworkInterfaceResolver.evaluate(from: snapshot, pinned: nil)
+        XCTAssertFalse(autoResolution.isIsolatedFromPrimary)
+        XCTAssertNil(autoResolution.isolatedPrimaryService)
+
+        let pinnedPrimary = LocalNetworkInterfaceResolver.evaluate(from: snapshot, pinned: eth.pin)
+        XCTAssertFalse(pinnedPrimary.isIsolatedFromPrimary)
+
+        let pinnedSecondary = LocalNetworkInterfaceResolver.evaluate(from: snapshot, pinned: wifi.pin)
+        XCTAssertTrue(pinnedSecondary.isIsolatedFromPrimary)
+        XCTAssertEqual(pinnedSecondary.isolatedPrimaryService?.id, "svc-eth")
+
+        XCTAssertTrue(LocalNetworkInterfaceResolver.shouldPreferOverseasFallbackDNS(languages: ["zh-CN"], timeZoneIdentifier: "America/Los_Angeles"))
+        XCTAssertTrue(LocalNetworkInterfaceResolver.shouldPreferOverseasFallbackDNS(languages: ["en-US", "en"], timeZoneIdentifier: nil))
+        XCTAssertFalse(LocalNetworkInterfaceResolver.shouldPreferOverseasFallbackDNS(languages: ["en-US"], timeZoneIdentifier: "Asia/Shanghai"))
+        XCTAssertFalse(LocalNetworkInterfaceResolver.shouldPreferOverseasFallbackDNS(languages: ["zh-CN"], timeZoneIdentifier: nil))
+        XCTAssertFalse(LocalNetworkInterfaceResolver.shouldPreferOverseasFallbackDNS(languages: ["zh_CN"], timeZoneIdentifier: nil))
+        XCTAssertFalse(LocalNetworkInterfaceResolver.shouldPreferOverseasFallbackDNS(languages: ["zh_Hans_CN"], timeZoneIdentifier: nil))
+        XCTAssertFalse(LocalNetworkInterfaceResolver.shouldPreferOverseasFallbackDNS(languages: [], timeZoneIdentifier: nil))
+
+        let overseasTarget = try LocalNetworkInterfaceResolver.resolve(
+            from: snapshot,
+            pinned: wifi.pin,
+            preferOverseasFallback: true
+        )
+        XCTAssertEqual(overseasTarget.dnsServers, LocalNetworkInterfaceResolver.overseasFallbackDirectDNSServers)
+        XCTAssertEqual(overseasTarget.candidateDNSServers, ["1.1.1.1", "8.8.8.8", "223.5.5.5"])
+    }
+
+    func testExitIPProberGeoLookupAndFallback() {
+        let wifi = NetworkServiceState(
+            id: "svc-wifi",
+            interfaceName: "en0",
+            displayName: "Wi-Fi",
+            kind: .wifi,
+            ipv4Addresses: ["172.20.10.2"],
+            router: "172.20.10.1",
+            dnsServers: ["172.20.10.1"]
+        )
+
+        // 1. 首选端点 api.ip.sb/geoip 返回完整国家、时区与公网 IP
+        let ipsb = LocalNetworkExitIPProber.probeGeo(
+            for: wifi,
+            dnsLookup: { _, _, _, _ in ["192.0.2.10"] },
+            httpFetch: { _, _, host, _, _, _ in
+                if host == "api.ip.sb" {
+                    return "HTTP/1.1 200 OK\r\n\r\n{\"ip\":\"198.51.100.20\",\"country_code\":\"JP\",\"timezone\":\"Asia/Tokyo\"}"
+                }
+                return nil
+            }
+        )
+        XCTAssertEqual(
+            ipsb,
+            LocalNetworkExitGeoResult(
+                exitIP: "198.51.100.20",
+                countryCode: "JP",
+                languages: ["ja-JP", "ja"],
+                timeZoneIdentifier: "Asia/Tokyo",
+                sourceHost: "api.ip.sb"
+            )
+        )
+
+        // 2. api.ip.sb 301/失败时自动回退 Cloudflare trace 提取 loc= 与 ip=
+        let fallback = LocalNetworkExitIPProber.probeGeo(
+            for: wifi,
+            dnsLookup: { _, _, _, _ in ["192.0.2.10"] },
+            httpFetch: { _, _, host, _, _, _ in
+                if host == "api.ip.sb" {
+                    return "HTTP/1.1 301 Moved Permanently\r\n\r\n"
+                }
+                return "HTTP/1.1 200 OK\r\n\r\nip=203.0.113.77\nloc=US\n"
+            }
+        )
+        XCTAssertEqual(
+            fallback,
+            LocalNetworkExitGeoResult(
+                exitIP: "203.0.113.77",
+                countryCode: "US",
+                languages: ["en-US", "en"],
+                timeZoneIdentifier: "America/Los_Angeles",
+                sourceHost: "www.cloudflare.com"
+            )
+        )
+
+        // 3. 离线网卡必须短路，不发任何探测请求
+        let offline = NetworkServiceState(id: "svc-off", interfaceName: "en0", displayName: "Wi-Fi", kind: .wifi, ipv4Addresses: [])
+        XCTAssertNil(LocalNetworkExitIPProber.probeGeo(for: offline, dnsLookup: { _, _, _, _ in XCTFail("离线不应探测"); return [] }))
+    }
 }

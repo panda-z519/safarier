@@ -160,14 +160,21 @@ public struct SafarierExtensionRecord: Codable, Equatable, Identifiable, Sendabl
     }
 
     /// 判断该扩展在指定环境下是否实际生效。
-    public func isEnabled(for profileID: UUID) -> Bool {
-        isEnabledGlobally ? !disabledProfileIDs.contains(profileID) : enabledProfileIDs.contains(profileID)
+    /// 当环境开启 `ignoreGlobal` 时，全局启用的扩展一律不继承加载，仅非全局且单独为本环境启用的扩展生效。
+    public func isEnabled(for profileID: UUID, ignoreGlobal: Bool = false) -> Bool {
+        if isEnabledGlobally {
+            return ignoreGlobal ? false : !disabledProfileIDs.contains(profileID)
+        }
+        return enabledProfileIDs.contains(profileID)
     }
 
     /// 返回该扩展在指定环境下的详细作用域状态。
-    public func scopeState(for profileID: UUID) -> ExtensionProfileScopeState {
+    public func scopeState(for profileID: UUID, ignoreGlobal: Bool = false) -> ExtensionProfileScopeState {
         if isEnabledGlobally {
-            return disabledProfileIDs.contains(profileID) ? .globalDisabledForProfile : .globalInherited
+            if ignoreGlobal || disabledProfileIDs.contains(profileID) {
+                return .globalDisabledForProfile
+            }
+            return .globalInherited
         }
         return enabledProfileIDs.contains(profileID) ? .profileEnabled : .disabled
     }
@@ -537,8 +544,17 @@ public extension SafarierWorkspace {
         try setExtension(id, enabled: false, for: CollectionOfOne(profileID))
     }
 
+    func enabledExtensions(for profileID: UUID, ignoreGlobal: Bool) throws -> [SafarierExtensionRecord] {
+        try extensionRecords().filter { $0.isEnabled(for: profileID, ignoreGlobal: ignoreGlobal) }
+    }
+
+    func enabledExtensions(for profile: Profile) throws -> [SafarierExtensionRecord] {
+        try enabledExtensions(for: profile.id, ignoreGlobal: profile.ignoreGlobalExtensions)
+    }
+
     func enabledExtensions(for profileID: UUID) throws -> [SafarierExtensionRecord] {
-        try extensionRecords().filter { $0.isEnabled(for: profileID) }
+        let ignoreGlobal = try profiles.record(id: profileID)?.ignoreGlobalExtensions ?? false
+        return try enabledExtensions(for: profileID, ignoreGlobal: ignoreGlobal)
     }
 
     /// 克隆指定环境的扩展作用域与 Userscripts 单环境脚本配置到目标环境：

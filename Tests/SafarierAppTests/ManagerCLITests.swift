@@ -91,8 +91,16 @@ final class ManagerCLITests: XCTestCase {
         XCTAssertNil(updated.proxyID)
         XCTAssertTrue(updated.bypassSystemProxy)
 
-        XCTAssertNotEqual(ManagerCLI.run(["profile", "create", "--name", "InvalidFollow", "--bypass-system-proxy", "--lang", "proxy"]), 0, "本机网络直连不允许跟随代理语言")
-        XCTAssertNotEqual(ManagerCLI.run(["profile", "update", created.id.uuidString, "--tz", "proxy"]), 0, "直连/本机网络环境不允许更新为跟随代理时区")
+        // 本机网络直连支持按出口 IP 自动匹配语言/时区；仅普通直连不允许
+        XCTAssertEqual(ManagerCLI.run(["profile", "create", "--name", "LocalFollow", "--bypass-system-proxy", "--lang", "proxy", "--tz", "proxy"]), 0, "本机网络直连应允许跟随出口语言与时区")
+        let localFollow = try XCTUnwrap(workspace.profiles.all().first { $0.name == "LocalFollow" })
+        XCTAssertTrue(localFollow.followProxyLanguages)
+        XCTAssertTrue(localFollow.followProxyTimeZone)
+
+        XCTAssertEqual(ManagerCLI.run(["profile", "update", created.id.uuidString, "--tz", "proxy"]), 0, "本机网络直连环境应允许更新为跟随出口时区")
+        XCTAssertNotEqual(ManagerCLI.run(["profile", "create", "--name", "PlainDirectInvalidFollow", "--lang", "proxy"]), 0, "普通直连不允许跟随出口语言")
+        XCTAssertEqual(ManagerCLI.run(["profile", "update", created.id.uuidString, "--no-bypass-system-proxy", "--lang", "system", "--tz", "system"]), 0)
+        XCTAssertNotEqual(ManagerCLI.run(["profile", "update", created.id.uuidString, "--tz", "proxy"]), 0, "普通直连环境不允许更新为跟随出口时区")
     }
 
     func testCLIProfileLocalInterfaceSelectionAndValidation() throws {
@@ -170,5 +178,106 @@ final class ManagerCLITests: XCTestCase {
         XCTAssertNotEqual(ManagerCLI.run(["profile", "create", "--name", "Ambiguous", "--bypass-system-proxy", "--local-interface", "USB LAN"]), 0)
         XCTAssertNotEqual(ManagerCLI.run(["profile", "create", "--name", "Missing", "--bypass-system-proxy", "--local-interface", "en99"]), 0)
         XCTAssertNotEqual(ManagerCLI.run(["profile", "create", "--name", "MissingAppleName", "--bypass-system-proxy", "--local-interface", "Apple LAN"]), 0)
+    }
+
+    @MainActor
+    func testProfileStrictSignupFlagsAndIsolatedSecondaryNICAutoDisablesWebRTC() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("safarier-cli-strict-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let previous = ProcessInfo.processInfo.environment["SAFARIER_HOME"]
+        setenv("SAFARIER_HOME", root.path, 1)
+        defer { if let previous { setenv("SAFARIER_HOME", previous, 1) } else { unsetenv("SAFARIER_HOME") } }
+
+        let previousProvider = ManagerCLI.localNetworkSnapshotProvider
+        defer { ManagerCLI.localNetworkSnapshotProvider = previousProvider }
+        ManagerCLI.localNetworkSnapshotProvider = {
+            NetworkStateSnapshot(
+                primaryInterface: "en5",
+                primaryServiceID: "svc-eth",
+                serviceOrder: ["svc-eth", "svc-wifi"],
+                services: [
+                    NetworkServiceState(id: "svc-eth", interfaceName: "en5", displayName: "USB LAN", kind: .ethernet, ipv4Addresses: ["192.168.1.42"]),
+                    NetworkServiceState(id: "svc-wifi", interfaceName: "en0", displayName: "Wi-Fi", kind: .wifi, ipv4Addresses: ["172.20.10.2"]),
+                ]
+            )
+        }
+
+        let workspace = SafarierWorkspace(root: root)
+
+        // 1. 锁定副网卡（与主网 en5 隔离）且未显式指定 --spi：默认自动关闭 WebRTC
+        XCTAssertEqual(ManagerCLI.run([
+            "profile", "create", "--name", "HotspotPreset",
+            "--bypass-system-proxy", "--local-interface", "en0",
+            "--strict-signup-preset",
+        ]), 0)
+        let presetProfile = try XCTUnwrap(workspace.profiles.all().first { $0.name == "HotspotPreset" })
+        XCTAssertFalse(presetProfile.spi.contains(.fingerprintingProtections))
+        XCTAssertTrue(presetProfile.spi.contains(.safariAPIs))
+        XCTAssertTrue(presetProfile.spi.contains(.disableWebRTC))
+        XCTAssertTrue(presetProfile.disableTrackingPrevention)
+        XCTAssertTrue(presetProfile.allowAutomaticPopups)
+        XCTAssertTrue(presetProfile.ignoreGlobalExtensions)
+
+        // 2. 独立开关可单独覆盖/还原
+        XCTAssertEqual(ManagerCLI.run([
+            "profile", "update", presetProfile.id.uuidString,
+            "--enable-itp", "--no-allow-popups", "--inherit-global-extensions",
+        ]), 0)
+        let reverted = try XCTUnwrap(workspace.profiles.record(id: presetProfile.id))
+        XCTAssertFalse(reverted.disableTrackingPrevention)
+        XCTAssertFalse(reverted.allowAutomaticPopups)
+        XCTAssertFalse(reverted.ignoreGlobalExtensions)
+
+        // 3. 互斥参数报错
+        XCTAssertNotEqual(ManagerCLI.run(["profile", "create", "--name", "Bad1", "--disable-itp", "--enable-itp"]), 0)
+        XCTAssertNotEqual(ManagerCLI.run(["profile", "create", "--name", "Bad2", "--allow-popups", "--no-allow-popups"]), 0)
+        XCTAssertNotEqual(ManagerCLI.run(["profile", "create", "--name", "Bad3", "--ignore-global-extensions", "--inherit-global-extensions"]), 0)
+
+        // 4. 存在活跃虚拟隧道（Clash TUN）且使用本机直连 + --strict-signup-preset 时，即使未锁副网卡也自动关闭 WebRTC
+        ManagerCLI.localNetworkSnapshotProvider = {
+            NetworkStateSnapshot(
+                primaryInterface: "en5",
+                primaryServiceID: "svc-eth",
+                serviceOrder: ["svc-eth"],
+                services: [
+                    NetworkServiceState(id: "svc-eth", interfaceName: "en5", displayName: "USB LAN", kind: .ethernet, ipv4Addresses: ["192.168.1.42"]),
+                ],
+                hasActiveTunnel: true
+            )
+        }
+        XCTAssertEqual(ManagerCLI.run([
+            "profile", "create", "--name", "TunnelPreset",
+            "--bypass-system-proxy", "--strict-signup-preset",
+        ]), 0)
+        let tunnelPreset = try XCTUnwrap(workspace.profiles.all().first { $0.name == "TunnelPreset" })
+        XCTAssertTrue(tunnelPreset.spi.contains(.disableWebRTC), "存在活跃虚拟隧道时强风控预设应自动关闭 WebRTC")
+
+        // 5. CLI ext list --profile 对开启忽略全局扩展的环境输出 global-ignored
+        let extDir = root.appendingPathComponent("global-ext", isDirectory: true)
+        try FileManager.default.createDirectory(at: extDir, withIntermediateDirectories: true)
+        try Data(#"{"manifest_version":3,"name":"Global AdGuard","version":"1.0.0"}"#.utf8)
+            .write(to: extDir.appendingPathComponent("manifest.json"))
+        let imported = try workspace.importOrUpgradeExtension(from: extDir).record
+        try workspace.setGlobalExtension(imported.id, enabled: true)
+
+        let table = try ManagerCLI.extensionListTable(workspace, profileID: tunnelPreset.id)
+        let enabledCol = try XCTUnwrap(table.header.firstIndex(of: "ENABLED"))
+        let row = try XCTUnwrap(table.rows.first { $0.first == imported.id.uuidString })
+        XCTAssertEqual(row[enabledCol], "global-ignored")
+
+        // 6. ext info 同步标注 ignored 环境，ext enable --profile 拦截对忽略全局扩展的环境启用全局扩展
+        let infoLines = try ManagerCLI.extensionInfoLines(workspace, identifierOrName: imported.id.uuidString)
+        XCTAssertTrue(infoLines.contains { $0.contains("SCOPE: global") && $0.contains("ignored: TunnelPreset") }, "\(infoLines)")
+        XCTAssertNotEqual(ManagerCLI.run(["ext", "enable", imported.id.uuidString, "--profile", tunnelPreset.id.uuidString]), 0)
+
+        // 7. --clean-disposable / --keep-persistent 与互斥/临时模式拒绝校验
+        XCTAssertEqual(ManagerCLI.run(["profile", "create", "--name", "CleanTrial", "--clean-disposable"]), 0)
+        let trial = try XCTUnwrap(workspace.profiles.all().first { $0.name == "CleanTrial" })
+        XCTAssertTrue(trial.cleanDisposable)
+        XCTAssertEqual(ManagerCLI.run(["profile", "update", trial.id.uuidString, "--keep-persistent"]), 0)
+        XCTAssertEqual(try workspace.profiles.record(id: trial.id)?.cleanDisposable, false)
+        XCTAssertNotEqual(ManagerCLI.run(["profile", "create", "--name", "BadTrial1", "--clean-disposable", "--keep-persistent"]), 0)
+        XCTAssertNotEqual(ManagerCLI.run(["profile", "create", "--name", "BadTrial2", "--mode", "ephemeral", "--clean-disposable"]), 0)
     }
 }

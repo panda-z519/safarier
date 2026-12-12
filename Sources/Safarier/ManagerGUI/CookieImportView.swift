@@ -80,6 +80,8 @@ struct CookieImportView: View {
         }
         .frame(width: 560)
         .fixedSize(horizontal: false, vertical: true)
+        .interactiveDismissDisabled(isBusy)
+        .outsideClickDismissDisabled(isBusy)
         .task(id: PreviewRequest(text: rawText, revision: previewRevision)) {
             await refreshPreview(for: rawText)
         }
