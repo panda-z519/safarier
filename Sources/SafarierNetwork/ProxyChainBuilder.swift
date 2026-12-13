@@ -97,7 +97,7 @@ public extension ProxyConnectionTester {
         executableURL: URL = SingboxProcessManager.defaultExecutableURL,
         using tester: @escaping Test = { try await check(proxy: $0, password: $1) }
     ) async throws -> ProxyConnectionResult {
-        try await checkLocal(executableURL: executableURL, using: tester) { manager, id in
+        try await checkLocal(executableURL: executableURL, using: tester) { manager, id, _ in
             try manager.start(profileID: id, node: node)
         }
     }
@@ -108,14 +108,14 @@ public extension ProxyConnectionTester {
         executableURL: URL = SingboxProcessManager.defaultExecutableURL,
         using tester: @escaping Test = { try await check(proxy: $0, password: $1) }
     ) async throws -> ProxyConnectionResult {
-        try await checkLocal(executableURL: executableURL, using: tester) { manager, id in
-            try manager.start(profileID: id, chain: chain)
+        try await checkLocal(executableURL: executableURL, using: tester) { manager, id, isCancelled in
+            try manager.start(profileID: id, chain: chain, isCancelled: isCancelled)
         }
     }
 
     private static func checkLocal(
         executableURL: URL, using tester: @escaping Test,
-        start: @escaping @Sendable (SingboxProcessManager, UUID) throws -> Int32
+        start: @escaping @Sendable (SingboxProcessManager, UUID, () -> Bool) throws -> Int32
     ) async throws -> ProxyConnectionResult {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("safarier-chain-test-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -125,17 +125,12 @@ public extension ProxyConnectionTester {
             try? FileManager.default.removeItem(at: directory)
         }
         let id = UUID()
-        let startup = Task.detached {
-            try Task.checkCancellation()
-            _ = try start(manager, id)
-            let port = try manager.waitUntilReady(profileID: id)
-            try Task.checkCancellation()
+        let port = try await CooperativePoolOffloader.run { isCancelled in
+            if isCancelled() { throw CancellationError() }
+            _ = try start(manager, id, isCancelled)
+            let port = try manager.waitUntilReady(profileID: id, isCancelled: isCancelled)
+            if isCancelled() { throw CancellationError() }
             return port
-        }
-        let port = try await withTaskCancellationHandler {
-            try await startup.value
-        } onCancel: {
-            startup.cancel()
         }
         try Task.checkCancellation()
         let local = ProxySettings(name: L10n.text("链式代理测试"), kind: .socks5, host: "127.0.0.1", port: port)

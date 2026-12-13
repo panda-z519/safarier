@@ -119,6 +119,64 @@ final class ProxyConnectionTesterTests: XCTestCase {
             XCTFail("取消链路测试后不能成功")
         } catch is CancellationError { XCTAssertTrue(task.isCancelled) }
     }
+
+    /// S5：同时发起 16 路以上阻塞代理测试期间，Swift Concurrency 合作线程池上的独立异步任务必须能在 100ms 内完成调度响应。
+    func testConcurrentBlockingChecksDoNotStarveSwiftConcurrencyCooperativePool() async throws {
+        let fixture = try HTTPSProxyFixture()
+        defer { fixture.stop() }
+        let stallPort = try XCTUnwrap(fixture.ports["stall-http"])
+        let targetPort = try XCTUnwrap(fixture.ports["https"])
+        let target = URL(string: "https://localhost:\(targetPort)/trace")!
+        let certificate = fixture.root.appendingPathComponent("cert.pem")
+        let proxy = ProxySettings(name: "Stall", kind: .httpConnect, host: "127.0.0.1", port: stallPort, username: "test-user")
+
+        let blockingTasks = (0..<16).map { _ in
+            Task {
+                try await ProxyConnectionTester.check(
+                    proxy: proxy,
+                    password: "test-secret",
+                    target: target,
+                    certificate: certificate,
+                    timeout: 4
+                )
+            }
+        }
+        defer {
+            for task in blockingTasks { task.cancel() }
+        }
+
+        // 留出足够时间确保 16 路阻塞请求全部进入后台等待循环。
+        try await Task.sleep(for: .milliseconds(120))
+
+        for round in 0..<4 {
+            let scheduledAt = ContinuousClock.now
+            let ping = Task.detached(priority: .userInitiated) {
+                await Task.yield()
+                return true
+            }
+            let ok = await ping.value
+            let elapsed = scheduledAt.duration(to: .now)
+            XCTAssertTrue(ok)
+            XCTAssertLessThan(
+                elapsed,
+                .milliseconds(100),
+                "第 \(round) 轮独立异步任务调度耗时过长（\(elapsed)），疑似合作线程池发生饥饿"
+            )
+        }
+
+        for task in blockingTasks {
+            task.cancel()
+        }
+        for task in blockingTasks {
+            do {
+                _ = try await task.value
+                XCTFail("已取消的阻塞代理测试不能成功返回")
+            } catch is CancellationError {
+            } catch {
+                XCTFail("取消后预期 CancellationError，实际：\(error)")
+            }
+        }
+    }
 }
 
 /// 只连接本机：临时 CA、HTTPS 目标及 HTTP/SOCKS5 认证代理，不修改系统证书或使用公网服务。

@@ -160,13 +160,124 @@ final class ProxyGeoResolverTests: XCTestCase {
     func testCurlArgumentsAndEnvironmentAreIsolated() {
         let arguments = ProxyGeoResolver.curlArguments(timeout: 4)
         XCTAssertEqual(arguments.first, "-q", "-q 必须是第一个参数才会跳过 ~/.curlrc")
-        XCTAssertEqual(arguments, ["-q", "-fsS", "--max-time", "4", "-K", "-"])
-        XCTAssertEqual(ProxyGeoResolver.curlArguments(timeout: 0.2)[3], "1", "超时至少 1 秒")
+        XCTAssertEqual(
+            arguments,
+            ["-q", "-fsS", "--max-filesize", "65536", "--connect-timeout", "4", "--max-time", "4", "-K", "-"]
+        )
+        XCTAssertEqual(
+            ProxyGeoResolver.curlArguments(timeout: 2.5),
+            ["-q", "-fsS", "--max-filesize", "65536", "--connect-timeout", "2.5", "--max-time", "2.5", "-K", "-"],
+            "默认 2.5 秒小数超时不得被截断为整数"
+        )
+        XCTAssertEqual(
+            ProxyGeoResolver.curlArguments(timeout: 0.02),
+            ["-q", "-fsS", "--max-filesize", "65536", "--connect-timeout", "0.1", "--max-time", "0.1", "-K", "-"],
+            "极小超时夹紧至至少 0.1 秒"
+        )
         XCTAssertFalse(arguments.contains { $0.contains("proxy") || $0.contains("@") }, "代理和账号不出现在进程参数里")
 
         let environment = ProxyGeoResolver.curlEnvironment
         XCTAssertEqual(Set(environment.keys), ["PATH", "LC_ALL"])
         XCTAssertFalse(environment.keys.contains { $0.lowercased().contains("proxy") || $0 == "HOME" || $0 == "CURL_HOME" })
+    }
+
+    func testResolveDefaultsTo2500msTimeout() throws {
+        final class RecordedTimeout: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [TimeInterval] = []
+            func append(_ value: TimeInterval) { lock.withLock { values.append(value) } }
+            var all: [TimeInterval] { lock.withLock { values } }
+        }
+        let recorded = RecordedTimeout()
+        let result = ProxyGeoResolver.resolve(proxy: proxy, password: nil, nodeHint: nil) { _, _, _, timeout in
+            recorded.append(timeout)
+            return #"{"success":true,"country_code":"SG"}"#
+        }
+        XCTAssertEqual(result?.countryCode, "SG")
+        XCTAssertEqual(recorded.all, [2.5])
+    }
+
+    /// S4：首跳返回超过 128KB（256KB）chunked 劫持 HTML 响应时，立即截断强杀返回 nil，不死锁、不超时挂死，并顺延命中下一正常端点。
+    func testS4OversizedChunkedHijackResponseAbortsQuicklyAndFallsBackToNextEndpoint() throws {
+        let proxyServer = try StreamingHTTPProxy { rawRequest in
+            let firstLine = rawRequest.components(separatedBy: "\r\n").first ?? ""
+            if firstLine.contains("ipwho.is") {
+                return .chunkedOverflow(chunkCount: 16, chunkSize: 16 * 1024) // 256KB 劫持响应
+            }
+            if firstLine.contains("api.ip.sb") {
+                return .plain(#"{"country_code":"JP","timezone":"Asia/Tokyo"}"#)
+            }
+            return .plain("")
+        }
+        defer { proxyServer.stop() }
+
+        let localProxy = ProxySettings(name: "hijack-proxy", kind: .httpConnect, host: "127.0.0.1", port: Int(proxyServer.port))
+
+        // 1. 直接调用 curlFetch 请求返回 256KB chunked HTML 的端点，应在远短于超时的时间内截断返回 nil。
+        let fetchStarted = Date()
+        let directBody = ProxyGeoResolver.curlFetch("http://ipwho.is/", localProxy, nil, 2.5)
+        XCTAssertNil(directBody, "超过 65536 字节的劫持响应必须被截断强杀并返回 nil")
+        XCTAssertLessThan(Date().timeIntervalSince(fetchStarted), 2.0, "不能等待超时才退出")
+
+        // 2. 在 resolve 顺序探测中，首跳超限被拒后顺延命中下一端点 api.ip.sb。
+        let localFetch: ProxyGeoResolver.Fetch = { url, proxy, password, timeout in
+            let plainURL = url.replacingOccurrences(of: "https://", with: "http://")
+            return ProxyGeoResolver.curlFetch(plainURL, proxy, password, timeout)
+        }
+        let resolveStarted = Date()
+        let geo = try XCTUnwrap(ProxyGeoResolver.resolve(proxy: localProxy, password: nil, nodeHint: nil, fetch: localFetch))
+        XCTAssertEqual(geo.countryCode, "JP")
+        XCTAssertEqual(geo.timeZoneIdentifier, "Asia/Tokyo")
+        XCTAssertEqual(geo.source, .lookup(Self.ipsb))
+        XCTAssertLessThan(Date().timeIntervalSince(resolveStarted), 2.5)
+        XCTAssertEqual(proxyServer.requests.count, 3, "direct curlFetch(1) + resolve 首跳(1) + resolve 次跳(1)")
+    }
+
+    /// 验证共享管道执行器面对持续灌入 256KB stdout 的子进程时，边读边排空并在超限瞬间强杀回收，绝不发生 64KB 管道死锁。
+    func testBoundedPipeSubprocessRunnerKillsOversizedStdoutWithoutDeadlock() {
+        let started = Date()
+        let data = BoundedPipeSubprocessRunner.run(
+            executableURL: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "dd if=/dev/zero bs=16384 count=16 2>/dev/null"],
+            maxBytes: 65_536,
+            timeout: 5.0
+        )
+        XCTAssertNil(data)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2.0, "必须立即截断并强杀，不能等满 5 秒超时")
+    }
+
+    /// 验证可取消版 resolve 在请求挂起时能够立即通过 isCancelled 强杀子进程并退出。
+    func testCancellableResolveAbortsPromptly() throws {
+        let slowProxy = try StreamingHTTPProxy { _ in .stall(seconds: 5) }
+        defer { slowProxy.stop() }
+        let localProxy = ProxySettings(name: "slow-proxy", kind: .httpConnect, host: "127.0.0.1", port: Int(slowProxy.port))
+        let flag = AtomicCancellationFlag()
+        let deadline = Date().addingTimeInterval(0.15)
+
+        let started = Date()
+        let result = ProxyGeoResolver.resolve(
+            proxy: localProxy,
+            password: nil,
+            nodeHint: nil,
+            timeout: 2.5,
+            isCancelled: {
+                if !flag.isCancelled && Date() >= deadline {
+                    flag.cancel()
+                }
+                return flag.isCancelled
+            },
+            fetch: { url, proxy, password, timeout, isCancelled in
+                ProxyGeoResolver.cancellableCurlFetch(
+                    url.replacingOccurrences(of: "https://", with: "http://"),
+                    proxy,
+                    password,
+                    timeout,
+                    isCancelled
+                )
+            }
+        )
+        XCTAssertNil(result)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1.5)
     }
 
     /// curl 提前退出（管道没有读端）时写配置不能触发 SIGPIPE 把整个进程杀掉（没有 F_SETNOSIGPIPE 时这个测试进程会直接退出）。
@@ -413,6 +524,105 @@ final class OneShotHTTPProxy: @unchecked Sendable {
             let response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
             _ = response.withCString { write(client, $0, strlen($0)) }
             close(client)
+        }
+    }
+
+    func stop() {
+        shutdown(listener, SHUT_RDWR)
+        close(listener)
+    }
+}
+
+/// 支持返回普通 JSON、超大 chunked HTML 流或阻塞响应的本地测试 HTTP 代理。
+private final class StreamingHTTPProxy: @unchecked Sendable {
+    enum ResponseMode: Sendable {
+        case plain(String)
+        case chunkedOverflow(chunkCount: Int, chunkSize: Int)
+        case stall(seconds: TimeInterval)
+    }
+
+    let port: UInt16
+    private let listener: Int32
+    private let lock = NSLock()
+    private var recorded: [String] = []
+    private let handler: @Sendable (String) -> ResponseMode
+
+    var requests: [String] { lock.withLock { recorded } }
+
+    init(handler: @escaping @Sendable (String) -> ResponseMode) throws {
+        self.handler = handler
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw POSIXError(.EMFILE) }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = 0
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        guard bound == 0, listen(fd, 8) == 0 else { close(fd); throw POSIXError(.EADDRINUSE) }
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
+        }
+        self.listener = fd
+        self.port = UInt16(bigEndian: address.sin_port)
+        Thread.detachNewThread { [self] in serve() }
+    }
+
+    private func serve() {
+        while true {
+            let client = accept(listener, nil, nil)
+            guard client >= 0 else { return }
+            Thread.detachNewThread { [self] in handleClient(client) }
+        }
+    }
+
+    private func handleClient(_ client: Int32) {
+        _ = fcntl(client, F_SETNOSIGPIPE, 1)
+        defer { close(client) }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while !(String(data: data, encoding: .utf8) ?? "").contains("\r\n\r\n") {
+            let count = read(client, &buffer, buffer.count)
+            guard count > 0 else { break }
+            data.append(buffer, count: count)
+        }
+        let rawRequest = String(data: data, encoding: .utf8) ?? ""
+        lock.withLock { recorded.append(rawRequest) }
+
+        switch handler(rawRequest) {
+        case .plain(let body):
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n"
+            _ = writeAll(client: client, bytes: Array((header + body).utf8))
+        case .chunkedOverflow(let chunkCount, let chunkSize):
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            guard writeAll(client: client, bytes: Array(header.utf8)) else { return }
+            let prefix = "<html><body>"
+            let payload = prefix + String(repeating: "H", count: max(0, chunkSize - prefix.utf8.count))
+            let chunkHeader = "\(String(payload.utf8.count, radix: 16))\r\n"
+            let chunkFrame = Array((chunkHeader + payload + "\r\n").utf8)
+            for _ in 0..<chunkCount {
+                guard writeAll(client: client, bytes: chunkFrame) else { return }
+                usleep(2_000)
+            }
+            _ = writeAll(client: client, bytes: Array("0\r\n\r\n".utf8))
+        case .stall(let seconds):
+            Thread.sleep(forTimeInterval: seconds)
+        }
+    }
+
+    private func writeAll(client: Int32, bytes: [UInt8]) -> Bool {
+        bytes.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return true }
+            var offset = 0
+            while offset < rawBuf.count {
+                let written = write(client, base.advanced(by: offset), rawBuf.count - offset)
+                if written <= 0 { return false }
+                offset += written
+            }
+            return true
         }
     }
 

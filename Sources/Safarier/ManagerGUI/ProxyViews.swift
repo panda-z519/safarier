@@ -280,14 +280,7 @@ struct ProxyEditorView: View {
             }
             Button("新增代理…") { showNewProxy = true }
             if let entry = upstreamProxyID.flatMap(model.proxy) {
-                HStack {
-                    ProxyLatencyView(state: model.proxyTests[entry.id])
-                    if model.proxyTests[entry.id] == .running {
-                        Button("取消测试") { model.cancelProxyTest(entry.id) }
-                    } else {
-                        Button("测试前置延迟") { model.testProxy(entry) }
-                    }
-                }
+                UpstreamProxyLatencyRow(model: model, probeState: model.probeState, entry: entry)
             }
         case .node:
             Picker("订阅", selection: $subscriptionID) {
@@ -305,19 +298,25 @@ struct ProxyEditorView: View {
                 }
                 .disabled(selectedSubscription == nil)
                 .popover(isPresented: $showNodes) {
-                    NodePickerView(model: model, subscriptionID: subscriptionID, nodes: selectedSubscription?.nodes ?? [], selection: nodeName) { name in
+                    NodePickerView(
+                        model: model,
+                        probeState: model.probeState,
+                        subscriptionID: subscriptionID,
+                        nodes: selectedSubscription?.nodes ?? [],
+                        selection: nodeName
+                    ) { name in
                         nodeName = name
                         showNodes = false
                     }
                 }
             }
             if let subscriptionID, let node = selectedSubscription?.nodes.first(where: { $0.name == nodeName }) {
-                HStack {
-                    ProxyLatencyView(state: model.nodeTestState(subscriptionID: subscriptionID, node: node))
-                    Button("测试前置延迟") { model.testNodes([node], subscriptionID: subscriptionID) }
-                        .disabled(model.nodeTestState(subscriptionID: subscriptionID, node: node) == .running
-                                  || model.nodeTestState(subscriptionID: subscriptionID, node: node) == .queued)
-                }
+                UpstreamNodeLatencyRow(
+                    model: model,
+                    probeState: model.probeState,
+                    subscriptionID: subscriptionID,
+                    node: node
+                )
             }
             if let nodeName, selectedSubscription?.nodes.contains(where: { $0.name == nodeName }) != true {
                 Text("此节点已不在订阅中，请重新选择。").foregroundStyle(.orange)
@@ -449,35 +448,7 @@ struct ProxyDetailView: View {
                      ? L10n.text("无前置时由 WebKit 直接连接。修改在关联环境下次启动时生效。")
                      : L10n.text("通过前置连接当前出口，任一跳失败都会阻止访问。修改在关联环境下次启动时生效。"))
             }
-            Section {
-                HStack {
-                    Text("连通性")
-                    Spacer()
-                    if model.proxyTests[proxy.id] == .running {
-                        ProgressView().controlSize(.small)
-                        Button("取消测试") { model.cancelProxyTest(proxy.id) }
-                    } else {
-                        Button("测试连接") { model.testProxy(proxy) }
-                    }
-                }
-                switch model.proxyTests[proxy.id] {
-                case .queued, .running:
-                    Text(proxy.upstream == nil
-                         ? L10n.text("正在通过此代理请求 HTTPS…")
-                         : L10n.text("正在通过完整两跳链路请求 HTTPS…")).foregroundStyle(.secondary)
-                case .success(let result):
-                    Label("HTTPS 连接成功", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-                    LabeledContent("出口 IP", value: result.exitIP)
-                    LabeledContent("请求耗时", value: L10n.text("%lld ms", Int(result.duration * 1000)))
-                    LabeledContent("测试时间", value: result.testedAt.formatted(date: .omitted, time: .standard))
-                case .failure(let message):
-                    Label(message, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
-                case nil:
-                    Text("尚未测试").foregroundStyle(.secondary)
-                }
-            } footer: {
-                Text(L10n.text("通过所选代理访问 Cloudflare HTTPS，最多等待 %lld 秒，不回退直连。结果仅代表此测试站点，不修改代理配置。", Int(ProxyConnectionTester.timeout)))
-            }
+            ProxyConnectivitySection(model: model, probeState: model.probeState, proxy: proxy)
             Section("使用此代理的环境") {
                 if model.profiles(using: proxy).isEmpty {
                     Text("尚未关联环境。在新建或编辑环境的「独立代理」中选择此代理。")
@@ -702,6 +673,80 @@ struct ProxyDeletionSheet: View {
         } catch {
             model.reload()
             errorText = DisplayText.describe(error)
+        }
+    }
+}
+
+/// 仅订阅 `probeState` 的前置独立代理延迟行，避免测速期间重绘整个 `ProxyEditorView`。
+private struct UpstreamProxyLatencyRow: View {
+    let model: ManagerModel
+    @ObservedObject var probeState: ManagerProbeState
+    let entry: ProxySettings
+
+    var body: some View {
+        HStack {
+            ProxyLatencyView(state: probeState.proxyTests[entry.id])
+            if probeState.proxyTests[entry.id] == .running {
+                Button("取消测试") { model.cancelProxyTest(entry.id) }
+            } else {
+                Button("测试前置延迟") { model.testProxy(entry) }
+            }
+        }
+    }
+}
+
+/// 仅订阅 `probeState` 的前置订阅节点延迟行。
+private struct UpstreamNodeLatencyRow: View {
+    let model: ManagerModel
+    @ObservedObject var probeState: ManagerProbeState
+    let subscriptionID: UUID
+    let node: SubscriptionNode
+
+    var body: some View {
+        let state = probeState.nodeTestState(subscriptionID: subscriptionID, node: node)
+        HStack {
+            ProxyLatencyView(state: state)
+            Button("测试前置延迟") { model.testNodes([node], subscriptionID: subscriptionID) }
+                .disabled(state == .running || state == .queued)
+        }
+    }
+}
+
+/// 仅订阅 `probeState` 的独立代理连通性分区，避免测速进度更新引发整个详情页刷新。
+private struct ProxyConnectivitySection: View {
+    let model: ManagerModel
+    @ObservedObject var probeState: ManagerProbeState
+    let proxy: ProxySettings
+
+    var body: some View {
+        Section {
+            HStack {
+                Text("连通性")
+                Spacer()
+                if probeState.proxyTests[proxy.id] == .running {
+                    ProgressView().controlSize(.small)
+                    Button("取消测试") { model.cancelProxyTest(proxy.id) }
+                } else {
+                    Button("测试连接") { model.testProxy(proxy) }
+                }
+            }
+            switch probeState.proxyTests[proxy.id] {
+            case .queued, .running:
+                Text(proxy.upstream == nil
+                     ? L10n.text("正在通过此代理请求 HTTPS…")
+                     : L10n.text("正在通过完整两跳链路请求 HTTPS…")).foregroundStyle(.secondary)
+            case .success(let result):
+                Label("HTTPS 连接成功", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                LabeledContent("出口 IP", value: result.exitIP)
+                LabeledContent("请求耗时", value: L10n.text("%lld ms", Int(result.duration * 1000)))
+                LabeledContent("测试时间", value: result.testedAt.formatted(date: .omitted, time: .standard))
+            case .failure(let message):
+                Label(message, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
+            case nil:
+                Text("尚未测试").foregroundStyle(.secondary)
+            }
+        } footer: {
+            Text(L10n.text("通过所选代理访问 Cloudflare HTTPS，最多等待 %lld 秒，不回退直连。结果仅代表此测试站点，不修改代理配置。", Int(ProxyConnectionTester.timeout)))
         }
     }
 }

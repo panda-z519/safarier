@@ -82,11 +82,12 @@ struct ProfileDetailHeader: View {
                 .disabled(editor.hasChanges || editor.isSaving || model.purging.contains(profile.id) || model.importingCookies.contains(profile.id))
                 .buttonStyle(.borderedProminent)
                 .controlSize(.extraLarge)
-                if !editor.hasChanges, !model.isRefreshingLocalNetworks, !model.isLocalDirectTargetAvailable(for: profile) {
-                    Text("当前快照：所选网卡离线，点击启动将实时复检")
-                        .font(.caption2)
-                        .foregroundStyle(palette.dangerBadgeText)
-                }
+                LocalDirectOfflineHint(
+                    model: model,
+                    probeState: model.probeState,
+                    profile: profile,
+                    hasUnsavedChanges: editor.hasChanges
+                )
             }
         case .starting:
             Button {} label: {
@@ -229,6 +230,25 @@ struct ProfileMetadataSections: View {
             }
         } else {
             Text(L10n.text(missing)).foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// 仅观察 `probeState` 的本地网卡离线提示条，避免网卡后台刷新触发整个环境头部重绘。
+private struct LocalDirectOfflineHint: View {
+    let model: ManagerModel
+    @ObservedObject var probeState: ManagerProbeState
+    let profile: Profile
+    let hasUnsavedChanges: Bool
+    @Environment(\.managerAppearancePalette) private var palette
+
+    var body: some View {
+        if !hasUnsavedChanges,
+           !probeState.isRefreshingLocalNetworks,
+           !model.isLocalDirectTargetAvailable(for: profile) {
+            Text("当前快照：所选网卡离线，点击启动将实时复检")
+                .font(.caption2)
+                .foregroundStyle(palette.dangerBadgeText)
         }
     }
 }

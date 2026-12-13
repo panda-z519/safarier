@@ -33,7 +33,7 @@ public enum ProxyRemoteTextFetchError: Error, Equatable, LocalizedError, Sendabl
 /// - 有 `proxy` 时：经 `/usr/bin/curl -K -` 与 `ProxyGeoResolver` 纯净环境拉取，由 `--write-out` 回传状态码
 ///   与重定向目标并由 Swift 侧逐跳复检 SSRF（绝不做本地 DNS 解析）。
 /// - 无 `proxy` 且 `bypassSystemProxy == true` 时：严格 Fail-Closed 拒绝，绝不回退直连或系统代理。
-/// - 无 `proxy` 且 `bypassSystemProxy == false` 时：先做直连 DNS 预解析，再经 `URLSession.bytes` 流式限流拉取。
+/// - 无 `proxy` 且 `bypassSystemProxy == false` 时：先做直连 DNS 预解析，再经 `URLSessionDataDelegate` 按块流式限流拉取。
 public enum ProxyRemoteTextFetcher {
     private static let maxRedirectCount = 5
     private static let readChunkSize = 16 * 1024
@@ -265,33 +265,198 @@ public enum ProxyRemoteTextFetcher {
         }
     }
 
-    // MARK: - 直连路径（URLSession.bytes 流式限流 + 逐跳 SSRF 与 DNS Rebinding 防护）
+    // MARK: - 直连路径（URLSessionDataDelegate 块流式限流 + 逐跳 SSRF 与 DNS Rebinding 防护）
 
-    private final class RedirectValidatingDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-        private let lock = NSLock(), hostResolver: RemoteURLSafety.HostResolver
-        private var redirectCount = 0, _blockedError: ProxyRemoteTextFetchError?
+    private final class DirectFetchDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private let maxBytes: Int
+        private let hostResolver: RemoteURLSafety.HostResolver
+        private var validatedURLs: Set<URL>
+        private var redirectCount = 0
+        private var _blockedError: ProxyRemoteTextFetchError?
+        private var _customError: Error?
+        private var _cancelled = false
+        private var collected = Data()
+        private var continuation: CheckedContinuation<Data, Error>?
+        private var finished = false
 
-        init(hostResolver: @escaping RemoteURLSafety.HostResolver) { self.hostResolver = hostResolver }
-        var blockedError: ProxyRemoteTextFetchError? { lock.withLock { _blockedError } }
+        init(initialURL: URL, maxBytes: Int, hostResolver: @escaping RemoteURLSafety.HostResolver) {
+            self.maxBytes = maxBytes
+            self.hostResolver = hostResolver
+            self.validatedURLs = [initialURL]
+        }
+
+        func start(task: URLSessionDataTask, continuation: CheckedContinuation<Data, Error>) {
+            let shouldResume: Bool = lock.withLock {
+                if _cancelled || Task.isCancelled {
+                    _cancelled = true
+                    finished = true
+                    return false
+                }
+                self.continuation = continuation
+                return true
+            }
+            if shouldResume {
+                task.resume()
+            } else {
+                task.cancel()
+                continuation.resume(throwing: CancellationError())
+            }
+        }
+
+        func cancelFromCaller(task: URLSessionTask) {
+            lock.withLock {
+                _cancelled = true
+            }
+            task.cancel()
+        }
 
         private func block(_ error: ProxyRemoteTextFetchError, task: URLSessionTask) -> URLRequest? {
-            lock.withLock { if _blockedError == nil { _blockedError = error } }
+            lock.withLock {
+                if _blockedError == nil { _blockedError = error }
+            }
             task.cancel()
             return nil
         }
 
         func urlSession(
-            _ session: URLSession, task: URLSessionTask,
-            willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest
         ) async -> URLRequest? {
-            guard lock.withLock({ redirectCount += 1; return redirectCount }) <= ProxyRemoteTextFetcher.maxRedirectCount else {
+            let count = lock.withLock { () -> Int in
+                redirectCount += 1
+                return redirectCount
+            }
+            guard count <= ProxyRemoteTextFetcher.maxRedirectCount else {
                 return block(.redirectBlocked(L10n.text("重定向次数超过上限（%lld）", ProxyRemoteTextFetcher.maxRedirectCount)), task: task)
             }
-            guard let targetURL = request.url else { return block(.redirectBlocked(L10n.text("重定向目标缺少 URL")), task: task) }
+            guard let targetURL = request.url else {
+                return block(.redirectBlocked(L10n.text("重定向目标缺少 URL")), task: task)
+            }
             do {
                 try await RemoteURLSafety.validateResolvedHostForDirectConnection(targetURL, resolver: hostResolver)
+                lock.withLock {
+                    _ = validatedURLs.insert(targetURL)
+                }
                 return request
-            } catch { return block(.redirectBlocked(error.localizedDescription), task: task) }
+            } catch {
+                return block(.redirectBlocked(error.localizedDescription), task: task)
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            let statusCode = (response as? HTTPURLResponse)?.statusCode
+            let expectedLength = response.expectedContentLength
+            let responseURL = response.url
+
+            let urlToValidate: URL? = lock.withLock {
+                if _blockedError != nil || _customError != nil || _cancelled || finished {
+                    return nil
+                }
+                if let responseURL, !validatedURLs.contains(responseURL) {
+                    return responseURL
+                }
+                return nil
+            }
+
+            let validateAndDecide: @Sendable () -> Void = { [self] in
+                let disposition: URLSession.ResponseDisposition = lock.withLock {
+                    if _blockedError != nil || _customError != nil || _cancelled || finished {
+                        return .cancel
+                    }
+                    if let statusCode, !(200...299).contains(statusCode) {
+                        _customError = ProxyRemoteTextFetchError.httpError(statusCode: statusCode)
+                        return .cancel
+                    }
+                    if expectedLength > Int64(maxBytes) {
+                        _customError = ProxyRemoteTextFetchError.responseTooLarge(limit: maxBytes)
+                        return .cancel
+                    }
+                    if expectedLength > 0 {
+                        collected.reserveCapacity(min(maxBytes, Int(expectedLength)))
+                    }
+                    return .allow
+                }
+                completionHandler(disposition)
+            }
+
+            guard let urlToValidate else {
+                validateAndDecide()
+                return
+            }
+
+            Task { [self] in
+                do {
+                    try await RemoteURLSafety.validateResolvedHostForDirectConnection(urlToValidate, resolver: hostResolver)
+                    lock.withLock {
+                        _ = validatedURLs.insert(urlToValidate)
+                    }
+                    validateAndDecide()
+                } catch {
+                    lock.withLock {
+                        if _blockedError == nil {
+                            _blockedError = .redirectBlocked(error.localizedDescription)
+                        }
+                    }
+                    completionHandler(.cancel)
+                }
+            }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            let shouldCancel = lock.withLock { () -> Bool in
+                if _blockedError != nil || _customError != nil || _cancelled || finished {
+                    return false
+                }
+                if data.count > maxBytes - collected.count {
+                    _customError = ProxyRemoteTextFetchError.responseTooLarge(limit: maxBytes)
+                    return true
+                }
+                collected.append(data)
+                return false
+            }
+            if shouldCancel {
+                dataTask.cancel()
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            let resolution: (CheckedContinuation<Data, Error>, Result<Data, Error>)? = lock.withLock {
+                guard !finished else { return nil }
+                finished = true
+                guard let cont = continuation else { return nil }
+                continuation = nil
+
+                let outcome: Result<Data, Error>
+                if let blocked = _blockedError {
+                    outcome = .failure(blocked)
+                } else if let custom = _customError {
+                    outcome = .failure(custom)
+                } else if _cancelled || Task.isCancelled {
+                    outcome = .failure(CancellationError())
+                } else if let error {
+                    if let urlError = error as? URLError, urlError.code == .cancelled {
+                        outcome = .failure(CancellationError())
+                    } else if error is CancellationError {
+                        outcome = .failure(CancellationError())
+                    } else {
+                        outcome = .failure(error)
+                    }
+                } else {
+                    outcome = .success(collected)
+                }
+                return (cont, outcome)
+            }
+            if let (cont, outcome) = resolution {
+                cont.resume(with: outcome)
+            }
         }
     }
 
@@ -301,34 +466,24 @@ public enum ProxyRemoteTextFetcher {
         hostResolver: @escaping RemoteURLSafety.HostResolver = RemoteURLSafety.systemHostResolver
     ) async throws -> String {
         guard maxBytes > 0 else { throw ProxyRemoteTextFetchError.invalidMaxBytes(maxBytes) }
+        try Task.checkCancellation()
         try await RemoteURLSafety.validateResolvedHostForDirectConnection(url, resolver: hostResolver)
 
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: max(0.1, timeout))
         request.httpMethod = "GET"
-        let session = URLSession(configuration: configuration), delegate = RedirectValidatingDelegate(hostResolver: hostResolver)
+        let delegate = DirectFetchDelegate(initialURL: url, maxBytes: maxBytes, hostResolver: hostResolver)
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
 
-        do {
-            let (bytes, response) = try await session.bytes(for: request, delegate: delegate)
-            if let blocked = delegate.blockedError { throw blocked }
-            if let finalURL = response.url, finalURL != url {
-                do { try await RemoteURLSafety.validateResolvedHostForDirectConnection(finalURL, resolver: hostResolver) }
-                catch { throw ProxyRemoteTextFetchError.redirectBlocked(error.localizedDescription) }
+        let task = session.dataTask(with: request)
+        let data = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.start(task: task, continuation: continuation)
             }
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) { throw ProxyRemoteTextFetchError.httpError(statusCode: http.statusCode) }
-            if response.expectedContentLength > Int64(maxBytes) { throw ProxyRemoteTextFetchError.responseTooLarge(limit: maxBytes) }
-            var data = Data()
-            if response.expectedContentLength > 0 { data.reserveCapacity(min(maxBytes, Int(response.expectedContentLength))) }
-            for try await byte in bytes {
-                if data.count >= maxBytes { throw ProxyRemoteTextFetchError.responseTooLarge(limit: maxBytes) }
-                data.append(byte)
-            }
-            return try decodeText(from: data)
-        } catch {
-            if let blocked = delegate.blockedError { throw blocked }
-            if Task.isCancelled { throw CancellationError() }
-            throw error
+        } onCancel: {
+            delegate.cancelFromCaller(task: task)
         }
+        return try decodeText(from: data)
     }
 
     private static func decodeText(from data: Data) throws -> String {

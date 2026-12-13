@@ -6,6 +6,7 @@ import SafarierNetwork
 /// 全部展示逻辑严格消费 `LocalNetworkInterfaceResolver.evaluate(from:pinned:)` 单一真源。
 struct LocalNetworkOutboundView: View {
     @ObservedObject var model: ManagerModel
+    @ObservedObject var probeState: ManagerProbeState
     @ObservedObject var editor: ProfileEditorState
     @Environment(\.managerAppearancePalette) private var palette
 
@@ -126,7 +127,7 @@ struct LocalNetworkOutboundView: View {
                         Text(Self.interfaceOptionLabel(
                             for: service,
                             isPrimary: snapshot.isPrimaryOnlineService(service),
-                            exitIPState: model.localNetworkExitIPState(for: service)
+                            exitIPState: probeState.localNetworkExitIPState(for: service)
                         ))
                             .tag(String?.some(service.id))
                     }
@@ -147,7 +148,7 @@ struct LocalNetworkOutboundView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .fixedSize()
-                .disabled(model.isRefreshingLocalNetworks)
+                .disabled(probeState.isRefreshingLocalNetworks)
                 .help("重新扫描本机物理网卡并刷新公网出口 IP")
                 .accessibilityLabel(Text("重新扫描本机物理网卡并刷新公网出口 IP"))
             }
@@ -185,7 +186,7 @@ struct LocalNetworkOutboundView: View {
 
     @ViewBuilder
     private var localInterfaceStatusCard: some View {
-        if model.isRefreshingLocalNetworks {
+        if probeState.isRefreshingLocalNetworks {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text("正在重新读取本机物理网卡状态…")
@@ -252,7 +253,7 @@ struct LocalNetworkOutboundView: View {
 
     private func onlineStatusCard(service: NetworkServiceState, isolatedFromPrimary: NetworkServiceState?) -> some View {
         let isIsolated = isolatedFromPrimary != nil
-        let exitIPState = model.localNetworkExitIPState(for: service)
+        let exitIPState = probeState.localNetworkExitIPState(for: service)
         let candidates = LocalNetworkInterfaceResolver.candidateDNSServers(
             for: service,
             preferOverseasFallback: preferOverseasFallbackDNS

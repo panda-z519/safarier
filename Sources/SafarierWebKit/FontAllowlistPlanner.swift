@@ -1,8 +1,12 @@
 import CoreText
+import CryptoKit
+import Darwin
 import Foundation
+import SafarierCore
+import os
 
 /// 按 Profile 语言算出的字体白名单（交给 原生引擎桥接）。
-public struct FontAllowlistPlan: Equatable, Sendable {
+public struct FontAllowlistPlan: Codable, Equatable, Sendable {
     /// 网页能按名字使用的字体名（字族名、PostScript 名、全名等）。空表示不设置白名单，行为和现在一样。
     public let names: [String]
     /// 被排除的字族（排序后）。
@@ -25,6 +29,36 @@ public struct FontAllowlistPlan: Equatable, Sendable {
     static let noOp = FontAllowlistPlan(names: [], excludedFamilies: [], excludedFontCount: 0, sharedNamesDropped: 0)
 }
 
+/// 字体白名单缓存内部观测计数：用于单元测试验证命中磁盘缓存跳过全盘字体扫描。
+internal enum FontAllowlistPlannerMetrics {
+    private struct State: Sendable {
+        var fullScanCount = 0
+        var diskCacheHitCount = 0
+    }
+
+    private static let stateLock = OSAllocatedUnfairLock<State>(initialState: State())
+
+    static func reset() {
+        stateLock.withLock { $0 = State() }
+    }
+
+    static var fullScanCount: Int {
+        stateLock.withLock { $0.fullScanCount }
+    }
+
+    static var diskCacheHitCount: Int {
+        stateLock.withLock { $0.diskCacheHitCount }
+    }
+
+    fileprivate static func recordFullScan() {
+        stateLock.withLock { $0.fullScanCount += 1 }
+    }
+
+    fileprivate static func recordDiskCacheHit() {
+        stateLock.withLock { $0.diskCacheHitCount += 1 }
+    }
+}
+
 /// 字体白名单按来源、资产安装前提和专用中日韩字体的语言过滤。
 /// - 系统卷内的专用中日韩字体也按语言过滤，避免英文环境暴露宋体等地区特征；泛 Unicode 字体保留。
 /// - AssetsV2 `com_apple_MobileAsset_Font*`（macOS 15 及以前是 Font7，macOS 26 起是 Font8）按需资产只在 Profile 满足安装前提时保留；没有前提的额外下载资产不保留。
@@ -36,6 +70,11 @@ public enum FontAllowlistPlanner {
     /// 按需下载的字体资产所在的父目录；其下每个 `com_apple_MobileAsset_Font*` 是一代资产目录。
     public static let assetsV2Directory = "/System/Library/AssetsV2"
     static let assetRootPrefix = "com_apple_MobileAsset_Font"
+    private static let baseSystemRoots = [
+        "/System/Library/Fonts",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Resources",
+    ]
+    static let defaultCacheRelativePath = "cache/font-allowlist-v1.json"
 
     /// 本机全部字体资产目录（Font7、Font8……按名字排序）。Apple 每隔几代会换一个版本号，不写死。
     public static var defaultAssetRoots: [String] { discoverAssetRoots(in: assetsV2Directory) }
@@ -55,10 +94,13 @@ public enum FontAllowlistPlanner {
 
     /// 遍历字体文件的根目录：只有系统卷上的字体。不在这里的字体不进白名单，网页按名字查不到。
     public static var defaultRoots: [String] {
-        [
-            "/System/Library/Fonts",
-            "/System/Library/PrivateFrameworks/FontServices.framework/Resources",
-        ] + defaultAssetRoots
+        baseSystemRoots + defaultAssetRoots
+    }
+
+    static func defaultCacheURL() -> URL? {
+        try? FileManager.safarierSupportDirectory()
+            .appendingPathComponent("cache", isDirectory: true)
+            .appendingPathComponent("font-allowlist-v1.json")
     }
 
     /// Profile 语言标签 → 与资产前提比对用的 key：语言码（ja、ko、th…）和"语言码-文字"（zh-Hans、zh-Hant…）。
@@ -67,8 +109,47 @@ public enum FontAllowlistPlanner {
     }
 
     /// languages 为空或没有需要排除的字体时返回空计划（不设置白名单）。
+    /// 仅当 `roots` 与 `assetRoots` 均完全匹配当前系统默认根目录时才读写默认磁盘缓存；自定义测试目录自动绕过默认缓存。
     public static func plan(languages: [String], roots: [String] = defaultRoots, assetRoots: [String] = defaultAssetRoots) -> FontAllowlistPlan {
+        let canonicalDefaultAssetRoots = defaultAssetRoots
+        let canonicalDefaultRoots = baseSystemRoots + canonicalDefaultAssetRoots
+        let cacheURL: URL? = (roots == canonicalDefaultRoots && assetRoots == canonicalDefaultAssetRoots)
+            ? defaultCacheURL()
+            : nil
+        return plan(languages: languages, roots: roots, assetRoots: assetRoots, cacheURL: cacheURL)
+    }
+
+    internal static func plan(
+        languages: [String],
+        roots: [String] = defaultRoots,
+        assetRoots: [String] = defaultAssetRoots,
+        cacheURL: URL?
+    ) -> FontAllowlistPlan {
         guard !languages.isEmpty else { return .noOp }
+        guard let cacheURL else {
+            return computePlanUncached(languages: languages, roots: roots, assetRoots: assetRoots)
+        }
+
+        let languageKey = cacheLanguageKey(for: languages)
+        let environment = EnvironmentFingerprint.current(roots: roots, assetRoots: assetRoots)
+
+        if let cached = readCachedPlan(at: cacheURL, languageKey: languageKey, environment: environment) {
+            FontAllowlistPlannerMetrics.recordDiskCacheHit()
+            return cached
+        }
+
+        let computed = computePlanUncached(languages: languages, roots: roots, assetRoots: assetRoots)
+        writeCachedPlan(computed, to: cacheURL, languageKey: languageKey, environment: environment)
+        return computed
+    }
+
+    private static func computePlanUncached(
+        languages: [String],
+        roots: [String],
+        assetRoots: [String]
+    ) -> FontAllowlistPlan {
+        guard !languages.isEmpty else { return .noOp }
+        FontAllowlistPlannerMetrics.recordFullScan()
         let keys = LanguageMatcher.keys(for: languages)
         let catalog = FontAssetCatalog.load(roots: assetRoots)
         var keep = Set<String>(), drop = Set<String>(), dropFamilies = Set<String>(), dropCount = 0
@@ -101,6 +182,177 @@ public enum FontAllowlistPlanner {
             excludedFontCount: dropCount,
             sharedNamesDropped: keep.intersection(drop).count
         )
+    }
+
+    // MARK: - 跨进程私有磁盘缓存
+
+    private struct EnvironmentFingerprint: Equatable {
+        let osBuildVersion: String
+        let rootsFingerprint: String
+
+        static func current(roots: [String], assetRoots: [String]) -> EnvironmentFingerprint {
+            EnvironmentFingerprint(
+                osBuildVersion: currentOSBuildVersion(),
+                rootsFingerprint: computeRootsFingerprint(roots: roots, assetRoots: assetRoots)
+            )
+        }
+
+        private static func currentOSBuildVersion() -> String {
+            var size = 0
+            var sysctlBuild: String?
+            if sysctlbyname("kern.osversion", nil, &size, nil, 0) == 0, size > 0 {
+                var buffer = [CChar](repeating: 0, count: size)
+                if sysctlbyname("kern.osversion", &buffer, &size, nil, 0) == 0 {
+                    let trimmed = String(cString: buffer).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        sysctlBuild = trimmed
+                    }
+                }
+            }
+            let osVersionString = ProcessInfo.processInfo.operatingSystemVersionString
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            switch (sysctlBuild, osVersionString.isEmpty ? nil : osVersionString) {
+            case let (build?, version?):
+                return "\(build)|\(version)"
+            case let (build?, nil):
+                return build
+            case let (nil, version?):
+                return version
+            case (nil, nil):
+                let v = ProcessInfo.processInfo.operatingSystemVersion
+                return "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)"
+            }
+        }
+
+        private static func computeRootsFingerprint(roots: [String], assetRoots: [String]) -> String {
+            var targetPaths = Set<String>()
+            targetPaths.formUnion(roots)
+            targetPaths.formUnion(assetRoots)
+            targetPaths.insert(assetsV2Directory)
+
+            let discoveredAssetRoots = discoverAssetRoots(in: assetsV2Directory)
+            targetPaths.formUnion(discoveredAssetRoots)
+
+            let allAssetRoots = Set(assetRoots).union(discoveredAssetRoots)
+            for assetRoot in allAssetRoots {
+                let entries = (try? FileManager.default.contentsOfDirectory(atPath: assetRoot)) ?? []
+                for name in entries where name.hasSuffix(".asset") {
+                    let assetDirectory = "\(assetRoot)/\(name)"
+                    targetPaths.insert(assetDirectory)
+                    targetPaths.insert("\(assetDirectory)/Info.plist")
+                    targetPaths.insert("\(assetDirectory)/AssetData")
+                }
+            }
+
+            var lines: [String] = [
+                "roots=\(roots.joined(separator: "\u{1F}"))",
+                "assetRoots=\(assetRoots.joined(separator: "\u{1F}"))",
+            ]
+            lines.reserveCapacity(lines.count + targetPaths.count)
+
+            for path in targetPaths.sorted() {
+                var st = Darwin.stat()
+                if stat(path, &st) == 0 {
+                    lines.append("\(path)|1|\(st.st_dev)|\(st.st_ino)|\(st.st_mtimespec.tv_sec)|\(st.st_mtimespec.tv_nsec)")
+                } else {
+                    lines.append("\(path)|0|0|0|0|0")
+                }
+            }
+
+            let joined = lines.joined(separator: "\n")
+            let digest = SHA256.hash(data: Data(joined.utf8))
+            return digest.map { String(format: "%02x", $0) }.joined()
+        }
+    }
+
+    private struct DiskCachePayload: Codable {
+        static let currentSchemaVersion = 1
+        static let maxEntries = 32
+
+        var schemaVersion: Int
+        var osBuildVersion: String
+        var rootsFingerprint: String
+        var entries: [String: FontAllowlistPlan]
+        var recentKeys: [String]?
+    }
+
+    private static func cacheLanguageKey(for languages: [String]) -> String {
+        let sortedKeys = LanguageMatcher.keys(for: languages).sorted()
+        if let encoded = try? JSONEncoder().encode(sortedKeys),
+           let json = String(data: encoded, encoding: .utf8) {
+            return json
+        }
+        return sortedKeys.joined(separator: "\u{1F}")
+    }
+
+    private static func readCachedPlan(
+        at cacheURL: URL,
+        languageKey: String,
+        environment: EnvironmentFingerprint
+    ) -> FontAllowlistPlan? {
+        do {
+            let lock = AdvisoryFileLock(lockURL: cacheURL.appendingPathExtension("lock"))
+            return try lock.withLock(exclusive: false, createIfMissing: false) {
+                loadValidCache(at: cacheURL, matching: environment)?.entries[languageKey]
+            }
+        } catch {
+            return nil
+        }
+    }
+
+    private static func writeCachedPlan(
+        _ plan: FontAllowlistPlan,
+        to cacheURL: URL,
+        languageKey: String,
+        environment: EnvironmentFingerprint
+    ) {
+        do {
+            let lock = AdvisoryFileLock(lockURL: cacheURL.appendingPathExtension("lock"))
+            try lock.withLock(exclusive: true, createIfMissing: true) {
+                var payload = loadValidCache(at: cacheURL, matching: environment) ?? DiskCachePayload(
+                    schemaVersion: DiskCachePayload.currentSchemaVersion,
+                    osBuildVersion: environment.osBuildVersion,
+                    rootsFingerprint: environment.rootsFingerprint,
+                    entries: [:],
+                    recentKeys: []
+                )
+
+                payload.entries[languageKey] = plan
+                var order = (payload.recentKeys ?? payload.entries.keys.sorted()).filter {
+                    $0 != languageKey && payload.entries[$0] != nil
+                }
+                order.append(languageKey)
+                while order.count > DiskCachePayload.maxEntries {
+                    let evicted = order.removeFirst()
+                    payload.entries.removeValue(forKey: evicted)
+                }
+                payload.recentKeys = order
+
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                let data = try encoder.encode(payload)
+                try FileSystemSecurity.writePrivateAtomically(data, to: cacheURL)
+            }
+        } catch {
+            // 磁盘缓存只作冷启动加速优化：目录只读、文件锁或写入异常时安全忽略，绝不阻塞浏览器启动。
+        }
+    }
+
+    private static func loadValidCache(
+        at cacheURL: URL,
+        matching environment: EnvironmentFingerprint
+    ) -> DiskCachePayload? {
+        guard FileManager.default.fileExists(atPath: cacheURL.path) else {
+            return nil
+        }
+        guard let data = try? Data(contentsOf: cacheURL),
+              let payload = try? JSONDecoder().decode(DiskCachePayload.self, from: data),
+              payload.schemaVersion == DiskCachePayload.currentSchemaVersion,
+              payload.osBuildVersion == environment.osBuildVersion,
+              payload.rootsFingerprint == environment.rootsFingerprint else {
+            return nil
+        }
+        return payload
     }
 
     /// 中文字体通常也含假名，优先归为中文；韩文字体可能含汉字，优先于日文。

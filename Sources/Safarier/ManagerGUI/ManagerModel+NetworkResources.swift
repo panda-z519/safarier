@@ -90,21 +90,39 @@ extension ManagerModel {
     }
 
     func nodeTestState(subscriptionID: UUID, node: SubscriptionNode) -> ProxyTestState? {
-        nodeTests[NodeTestKey(subscriptionID: subscriptionID, nodeID: node.id)]
+        probeState.nodeTestState(subscriptionID: subscriptionID, node: node)
     }
 
     func isTestingNodes(subscriptionID: UUID) -> Bool {
-        nodeTests.contains { $0.key.subscriptionID == subscriptionID && ($0.value == .running || $0.value == .queued) }
+        probeState.isTestingNodes(subscriptionID: subscriptionID)
     }
 
     /// 一次启动整批请求，完成一个就显示一个；打开节点选择器不会自动拨测。
     func testNodes(_ nodes: [SubscriptionNode], subscriptionID: UUID) {
         guard let current = try? workspace.subscriptions.record(id: subscriptionID) else { return }
-        for node in nodes where current.nodes.contains(node) {
+        let currentByID = Dictionary(current.nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let willStartImmediately = (nodeTestTasks[subscriptionID] == nil)
+        var queuedNodes: [SubscriptionNode] = []
+        var queuedIDs = Set<UUID>()
+        var updatedNodeTests = probeState.nodeTests
+        var changed = false
+
+        for node in nodes where currentByID[node.id] == node {
             let key = NodeTestKey(subscriptionID: subscriptionID, nodeID: node.id)
-            guard nodeTests[key] != .running, nodeTests[key] != .queued else { continue }
-            nodeTests[key] = .queued
-            nodeTestQueue[subscriptionID, default: []].append(node)
+            guard updatedNodeTests[key] != .running,
+                  updatedNodeTests[key] != .queued,
+                  queuedIDs.insert(node.id).inserted else { continue }
+            queuedNodes.append(node)
+            if !willStartImmediately {
+                updatedNodeTests[key] = .queued
+                changed = true
+            }
+        }
+        if !queuedNodes.isEmpty {
+            nodeTestQueue[subscriptionID, default: []].append(contentsOf: queuedNodes)
+        }
+        if changed {
+            probeState.nodeTests = updatedNodeTests
         }
         startQueuedNodeTests()
     }
@@ -112,26 +130,54 @@ extension ManagerModel {
     func cancelNodeTests(subscriptionID: UUID) {
         nodeTestQueue[subscriptionID] = nil
         nodeTestRuns[subscriptionID] = nil
+        nodeTestFlushTasks.removeValue(forKey: subscriptionID)?.cancel()
+        nodeTestPendingBuffers[subscriptionID] = nil
         // 等旧批次清理完再启动重试，避免连续取消累积后台辅助进程。
         nodeTestTasks[subscriptionID]?.cancel()
-        nodeTests = nodeTests.filter {
+        let filtered = probeState.nodeTests.filter {
             $0.key.subscriptionID != subscriptionID || ($0.value != .running && $0.value != .queued)
+        }
+        if filtered != probeState.nodeTests {
+            probeState.nodeTests = filtered
         }
         startQueuedNodeTests()
     }
 
     private func startQueuedNodeTests() {
+        var startedBatches: [(subscriptionID: UUID, run: UUID, nodes: [SubscriptionNode], nodesByID: [UUID: SubscriptionNode])] = []
+        var updatedNodeTests = probeState.nodeTests
+        var changed = false
+
         for subscriptionID in Array(nodeTestQueue.keys) where nodeTestTasks[subscriptionID] == nil {
             guard let nodes = nodeTestQueue.removeValue(forKey: subscriptionID), !nodes.isEmpty else { continue }
-            let tester = nodeBatchTester
             let run = UUID()
+            let nodesByID = Dictionary(nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             nodeTestRuns[subscriptionID] = run
-            for node in nodes { nodeTests[NodeTestKey(subscriptionID: subscriptionID, nodeID: node.id)] = .running }
+            for node in nodes {
+                let key = NodeTestKey(subscriptionID: subscriptionID, nodeID: node.id)
+                if updatedNodeTests[key] != .running {
+                    updatedNodeTests[key] = .running
+                    changed = true
+                }
+            }
+            startedBatches.append((subscriptionID, run, nodes, nodesByID))
+        }
+
+        if changed {
+            probeState.nodeTests = updatedNodeTests
+        }
+
+        let tester = nodeBatchTester
+        for batch in startedBatches {
+            let subscriptionID = batch.subscriptionID
+            let run = batch.run
+            let nodes = batch.nodes
+            let nodesByID = batch.nodesByID
             nodeTestTasks[subscriptionID] = Task { @MainActor [weak self] in
                 var failure: ProxyTestState?
                 do {
                     try await tester(nodes) { [weak self] id, result in
-                        await self?.receiveNodeTest(result, nodeID: id, nodes: nodes,
+                        await self?.receiveNodeTest(result, nodeID: id, nodesByID: nodesByID,
                                                     subscriptionID: subscriptionID, run: run)
                     }
                 } catch is CancellationError { }
@@ -139,12 +185,32 @@ extension ManagerModel {
                 guard let self else { return }
                 self.nodeTestTasks[subscriptionID] = nil
                 if self.nodeTestRuns[subscriptionID] == run {
+                    self.nodeTestFlushTasks.removeValue(forKey: subscriptionID)?.cancel()
+                    self.flushPendingNodeTests(for: subscriptionID, expectedRun: run)
                     self.nodeTestRuns[subscriptionID] = nil
-                    let latest = try? self.workspace.subscriptions.record(id: subscriptionID)
-                    for node in nodes {
-                        let key = NodeTestKey(subscriptionID: subscriptionID, nodeID: node.id)
-                        if self.nodeTests[key] == .running {
-                            self.nodeTests[key] = latest?.nodes.contains(node) == true ? failure : nil
+                    let currentNodeTests = self.probeState.nodeTests
+                    let hasRemainingRunning = nodes.contains {
+                        currentNodeTests[NodeTestKey(subscriptionID: subscriptionID, nodeID: $0.id)] == .running
+                    }
+                    if hasRemainingRunning {
+                        let latest = try? self.workspace.subscriptions.record(id: subscriptionID)
+                        let latestByID = latest.map {
+                            Dictionary($0.nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                        } ?? [:]
+                        var finalNodeTests = currentNodeTests
+                        var finalChanged = false
+                        for node in nodes {
+                            let key = NodeTestKey(subscriptionID: subscriptionID, nodeID: node.id)
+                            if finalNodeTests[key] == .running {
+                                let nextState: ProxyTestState? = (latestByID[node.id] == node) ? failure : nil
+                                if finalNodeTests[key] != nextState {
+                                    finalNodeTests[key] = nextState
+                                    finalChanged = true
+                                }
+                            }
+                        }
+                        if finalChanged {
+                            self.probeState.nodeTests = finalNodeTests
                         }
                     }
                 }
@@ -153,17 +219,71 @@ extension ManagerModel {
         }
     }
 
-    private func receiveNodeTest(_ result: Result<ProxyConnectionResult, Error>, nodeID: UUID,
-                                 nodes: [SubscriptionNode], subscriptionID: UUID, run: UUID) {
-        guard nodeTestRuns[subscriptionID] == run, let node = nodes.first(where: { $0.id == nodeID }) else { return }
+    private func receiveNodeTest(
+        _ result: Result<ProxyConnectionResult, Error>,
+        nodeID: UUID,
+        nodesByID: [UUID: SubscriptionNode],
+        subscriptionID: UUID,
+        run: UUID
+    ) {
+        guard nodeTestRuns[subscriptionID] == run, nodesByID[nodeID] != nil else { return }
         let key = NodeTestKey(subscriptionID: subscriptionID, nodeID: nodeID)
-        guard nodeTests[key] == .running else { return }
-        // 刷新、删除或外部 CLI 修改后，旧节点的延迟不能覆盖新节点。
+        guard probeState.nodeTests[key] == .running else { return }
+
+        var buffer = nodeTestPendingBuffers[subscriptionID] ?? PendingNodeTestBuffer(
+            run: run,
+            nodesByID: nodesByID,
+            results: [:]
+        )
+        guard buffer.run == run else { return }
+        buffer.results[nodeID] = result
+        nodeTestPendingBuffers[subscriptionID] = buffer
+
+        if nodeTestFlushTasks[subscriptionID] == nil {
+            nodeTestFlushTasks[subscriptionID] = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(80))
+                guard !Task.isCancelled, let self else { return }
+                self.nodeTestFlushTasks[subscriptionID] = nil
+                self.flushPendingNodeTests(for: subscriptionID, expectedRun: run)
+            }
+        }
+    }
+
+    private func flushPendingNodeTests(for subscriptionID: UUID, expectedRun: UUID) {
+        guard nodeTestRuns[subscriptionID] == expectedRun,
+              let buffer = nodeTestPendingBuffers.removeValue(forKey: subscriptionID),
+              buffer.run == expectedRun,
+              !buffer.results.isEmpty else {
+            return
+        }
         let latest = try? workspace.subscriptions.record(id: subscriptionID)
-        guard latest?.nodes.contains(node) == true else { nodeTests[key] = nil; return }
-        switch result {
-        case .success(let value): nodeTests[key] = .success(value)
-        case .failure(let error): nodeTests[key] = .failure(DisplayText.describe(error))
+        let latestByID = latest.map {
+            Dictionary($0.nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        } ?? [:]
+
+        var updated = probeState.nodeTests
+        var changed = false
+        for (nodeID, result) in buffer.results {
+            guard let node = buffer.nodesByID[nodeID] else { continue }
+            let key = NodeTestKey(subscriptionID: subscriptionID, nodeID: nodeID)
+            guard updated[key] == .running else { continue }
+            // 刷新、删除或外部 CLI 修改后，旧节点的延迟不能覆盖新节点。
+            let nextState: ProxyTestState?
+            if latestByID[nodeID] == node {
+                switch result {
+                case .success(let value): nextState = .success(value)
+                case .failure(let error): nextState = .failure(DisplayText.describe(error))
+                }
+            } else {
+                nextState = nil
+            }
+            if updated[key] != nextState {
+                updated[key] = nextState
+                changed = true
+            }
+        }
+        if changed {
+            probeState.nodeTests = updated
         }
     }
 

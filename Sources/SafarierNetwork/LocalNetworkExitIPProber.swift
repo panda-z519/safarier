@@ -944,128 +944,13 @@ public enum LocalNetworkExitIPProber {
             return nil
         }
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-        process.arguments = arguments
-        process.standardInput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        let stdoutPipe = Pipe()
-        process.standardOutput = stdoutPipe
-
-        let readHandle = stdoutPipe.fileHandleForReading
-        let writeHandle = stdoutPipe.fileHandleForWriting
-        defer {
-            try? readHandle.close()
-            try? writeHandle.close()
-        }
-
-        do {
-            try process.run()
-        } catch {
-            return nil
-        }
-        // 关闭父进程持有的写端，确保子进程退出后读端立即看到确定性 EOF。
-        try? writeHandle.close()
-
-        let readFD = readHandle.fileDescriptor
-        let fdFlags = fcntl(readFD, F_GETFL, 0)
-        if fdFlags >= 0 {
-            _ = fcntl(readFD, F_SETFL, fdFlags | O_NONBLOCK)
-        }
-
-        let deadline = makeDeadline(timeout: clampedTimeout(timeout, fallback: defaultEndpointTimeout) + 0.3)
-        var responseData = Data()
-        var chunk = [UInt8](repeating: 0, count: 2048)
-        var terminatedByControl = false
-        var exceededLimit = false
-        var reachedEOF = false
-
-        while true {
-            if isCancelled() || remainingMilliseconds(until: deadline) == nil {
-                terminatedByControl = true
-                break
-            }
-            guard let remainingMs = remainingMilliseconds(until: deadline) else {
-                terminatedByControl = true
-                break
-            }
-            var pfd = pollfd(fd: readFD, events: Int16(POLLIN), revents: 0)
-            let ready = poll(&pfd, 1, min(remainingMs, 20))
-            if ready < 0 {
-                if errno == EINTR { continue }
-                break
-            }
-            if ready == 0 {
-                if !process.isRunning {
-                    // 子进程已退出时尝试排空剩余字节并确认 EOF，避免丢失最后一批数据。
-                    let drained = chunk.withUnsafeMutableBytes { ptr in
-                        read(readFD, ptr.baseAddress, ptr.count)
-                    }
-                    if drained > 0 {
-                        if responseData.count + drained > maxHTTPResponseBytes {
-                            exceededLimit = true
-                            break
-                        }
-                        responseData.append(contentsOf: chunk.prefix(drained))
-                        continue
-                    }
-                    if drained == 0 {
-                        reachedEOF = true
-                        break
-                    }
-                    if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
-                        continue
-                    }
-                    break
-                }
-                continue
-            }
-            if (pfd.revents & Int16(POLLNVAL)) != 0 {
-                break
-            }
-            if (pfd.revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
-                let received = chunk.withUnsafeMutableBytes { ptr in
-                    read(readFD, ptr.baseAddress, ptr.count)
-                }
-                if received > 0 {
-                    if responseData.count + received > maxHTTPResponseBytes {
-                        exceededLimit = true
-                        break
-                    }
-                    responseData.append(contentsOf: chunk.prefix(received))
-                    continue
-                }
-                if received == 0 {
-                    reachedEOF = true
-                    break
-                }
-                if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
-                    continue
-                }
-                break
-            }
-        }
-
-        if terminatedByControl || exceededLimit || !reachedEOF {
-            if process.isRunning {
-                process.terminate()
-            }
-        }
-        if process.isRunning {
-            for _ in 0..<15 where process.isRunning {
-                usleep(10_000)
-            }
-            if process.isRunning, process.processIdentifier > 0 {
-                kill(process.processIdentifier, SIGKILL)
-            }
-        }
-        process.waitUntilExit()
-
-        guard !terminatedByControl,
-              !exceededLimit,
-              reachedEOF,
-              process.terminationReason == .exit,
-              process.terminationStatus == 0,
+        let timeout = clampedTimeout(timeout, fallback: defaultEndpointTimeout) + 0.3
+        guard let responseData = BoundedPipeSubprocessRunner.run(
+            arguments: arguments,
+            maxBytes: maxHTTPResponseBytes,
+            timeout: timeout,
+            isCancelled: isCancelled
+        ),
               !responseData.isEmpty else {
             return nil
         }
@@ -1094,16 +979,10 @@ public enum LocalNetworkExitIPProber {
     }
 
     private static func makeDeadline(timeout: TimeInterval) -> UInt64 {
-        let timeoutMs = UInt64((timeout * 1000.0).rounded(.up))
-        let timeoutNs = timeoutMs * 1_000_000
-        let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-        let (deadline, overflow) = now.addingReportingOverflow(timeoutNs)
-        return overflow ? UInt64.max : deadline
+        BoundedPipeSubprocessRunner.makeDeadline(timeout: timeout)
     }
 
     private static func remainingMilliseconds(until deadline: UInt64) -> Int32? {
-        let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-        guard now < deadline else { return nil }
-        return Int32(max(1, min(UInt64(Int32.max), (deadline - now + 999_999) / 1_000_000)))
+        BoundedPipeSubprocessRunner.remainingMilliseconds(until: deadline)
     }
 }

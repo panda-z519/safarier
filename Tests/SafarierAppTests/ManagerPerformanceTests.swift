@@ -1,6 +1,7 @@
 import XCTest
+import Combine
 import Darwin
-import SafarierCore
+@testable import SafarierCore
 @testable import SafarierNetwork
 @testable import Safarier
 
@@ -113,5 +114,102 @@ final class ManagerPerformanceTests: XCTestCase {
         let tail = try XCTUnwrap(ManagerModel.logTail(url, from: 0))
         XCTAssertLessThanOrEqual(tail.utf8.count, 64 * 1024 + 3, "没有换行的日志也受字节预算限制")
         XCTAssertTrue(tail.hasSuffix("中"), "截到 UTF-8 字符中间仍保留后续文本")
+    }
+
+    func testBackgroundRefreshAndReloadFor100ProfilesSkipRedundantDecodesAndStayNonBlocking() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("manager-s6-perf-\(UUID())")
+        let workspace = SafarierWorkspace(root: root)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let group = ProfileGroup(name: "Batch", color: .blue)
+        try workspace.profileGroups.insert(group)
+        let proxy = ProxySettings(name: "Proxy", kind: .socks5, host: "127.0.0.1", port: 1080)
+        try workspace.proxies.insert(proxy)
+        let subscription = Subscription(
+            name: "Sub",
+            url: URL(string: "https://example.com/sub")!,
+            nodes: [SubscriptionNode(name: "N1", type: .vless, server: "198.51.100.1", serverPort: 443, uuid: UUID().uuidString)]
+        )
+        try workspace.subscriptions.insert(subscription)
+
+        var createdProfiles: [Profile] = []
+        createdProfiles.reserveCapacity(100)
+        for index in 0..<100 {
+            createdProfiles.append(Profile(name: "Env-\(index)", mode: .persistent, groupID: group.id))
+        }
+        try workspace.profiles.mutateAll { $0 = createdProfiles }
+
+        let model = ManagerModel(workspace: workspace, syncInitialLocalNetworkSnapshot: true)
+        XCTAssertEqual(model.profiles.count, 100)
+
+        var modelChangeCount = 0
+        let cancellable = model.objectWillChange.sink { _ in
+            modelChangeCount += 1
+        }
+        defer { cancellable.cancel() }
+
+        JSONDocumentSnapshotCache.resetMetrics()
+
+        // 连续触发多轮后台刷新与锁扫描：发起瞬间在主线程非阻塞完成，且未改盘不触发多余解码和广播。
+        let start = Date()
+        var refreshTasks: [Task<Void, Never>] = []
+        var reloadTasks: [Task<Void, Never>] = []
+        for _ in 0..<3 {
+            if let task = model.refreshRunningStateInBackground() {
+                refreshTasks.append(task)
+            }
+            reloadTasks.append(model.reloadInBackground())
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 0.25, "发起后台刷新不应阻塞主线程")
+
+        for task in refreshTasks { await task.value }
+        for task in reloadTasks { await task.value }
+
+        XCTAssertEqual(modelChangeCount, 0, "磁盘文件与运行状态未变化时，后台刷新不应触发多余 objectWillChange")
+        XCTAssertEqual(JSONDocumentSnapshotCache.decodeCount(for: root.appendingPathComponent("profiles.json")), 0)
+        XCTAssertEqual(JSONDocumentSnapshotCache.decodeCount(for: root.appendingPathComponent("profile-groups.json")), 0)
+        XCTAssertEqual(JSONDocumentSnapshotCache.decodeCount(for: root.appendingPathComponent("proxies.json")), 0)
+        XCTAssertEqual(JSONDocumentSnapshotCache.decodeCount(for: root.appendingPathComponent("subscriptions.json")), 0)
+
+        // 外部进程写入新环境后，仅变动文件重新解码 1 次，其余未变文件仍命中缓存。
+        let added = Profile(name: "Env-100", mode: .ephemeral, groupID: group.id)
+        try workspace.profiles.insert(added)
+        await model.reloadInBackground().value
+
+        XCTAssertEqual(model.profiles.count, 101)
+        XCTAssertEqual(model.profiles.last?.id, added.id)
+        XCTAssertEqual(modelChangeCount, 1)
+        XCTAssertEqual(JSONDocumentSnapshotCache.decodeCount(for: root.appendingPathComponent("profiles.json")), 1)
+        XCTAssertEqual(JSONDocumentSnapshotCache.decodeCount(for: root.appendingPathComponent("profile-groups.json")), 0)
+        XCTAssertEqual(JSONDocumentSnapshotCache.decodeCount(for: root.appendingPathComponent("proxies.json")), 0)
+        XCTAssertEqual(JSONDocumentSnapshotCache.decodeCount(for: root.appendingPathComponent("subscriptions.json")), 0)
+    }
+
+    func testBackgroundReloadStaleSnapshotDoesNotOverwriteNewSave() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("manager-s6-stale-\(UUID())")
+        let workspace = SafarierWorkspace(root: root)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        var target = Profile(name: "Initial Name", mode: .persistent)
+        var initialProfiles = [target]
+        for index in 1..<100 {
+            initialProfiles.append(Profile(name: "Env-\(index)", mode: .persistent))
+        }
+        try workspace.profiles.mutateAll { $0 = initialProfiles }
+
+        let model = ManagerModel(workspace: workspace, syncInitialLocalNetworkSnapshot: true)
+        XCTAssertEqual(model.profile(target.id)?.name, "Initial Name")
+
+        // 先发起后台重载读取旧盘面，紧接着用户执行本地保存新配置；旧后台快照即使稍后完成也必须因代次过期被丢弃。
+        let staleReloads = (0..<4).map { _ in model.reloadInBackground() }
+        target.name = "Edited After Reload"
+        try model.save(target, isNew: false)
+
+        for task in staleReloads {
+            await task.value
+        }
+
+        XCTAssertEqual(model.profile(target.id)?.name, "Edited After Reload")
+        XCTAssertEqual(try workspace.profiles.record(id: target.id)?.name, "Edited After Reload")
     }
 }

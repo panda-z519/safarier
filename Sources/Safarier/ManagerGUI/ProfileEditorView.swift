@@ -274,7 +274,7 @@ struct ProfileEditorView: View {
                     Text("即使电脑开着 Clash 等代理软件或 VPN，这个窗口也直接走指定物理网卡，不影响其他软件。")
                 }
                 if editor.values.bypassSystemProxy {
-                    LocalNetworkOutboundView(model: model, editor: editor)
+                    LocalNetworkOutboundView(model: model, probeState: model.probeState, editor: editor)
                 }
             case .custom:
                 CustomOutboundJSONEditor(json: $editor.values.customJSON)
@@ -317,7 +317,13 @@ struct ProfileEditorView: View {
                     }
                     .disabled(selectedSubscription == nil)
                     .popover(isPresented: $showNodePicker, arrowEdge: .trailing) {
-                        NodePickerView(model: model, subscriptionID: selectedSubscription?.id, nodes: selectedSubscription?.nodes ?? [], selection: editor.values.nodeName) { name in
+                        NodePickerView(
+                            model: model,
+                            probeState: model.probeState,
+                            subscriptionID: selectedSubscription?.id,
+                            nodes: selectedSubscription?.nodes ?? [],
+                            selection: editor.values.nodeName
+                        ) { name in
                             editor.values.nodeName = name
                             showNodePicker = false
                         }
@@ -702,7 +708,8 @@ struct TimeZoneMenu: View {
 
 /// 订阅节点选择：按名称或服务器搜索。
 struct NodePickerView: View {
-    @ObservedObject var model: ManagerModel
+    let model: ManagerModel
+    @ObservedObject var probeState: ManagerProbeState
     let subscriptionID: UUID?
     let nodes: [SubscriptionNode]
     let selection: String?
@@ -713,7 +720,7 @@ struct NodePickerView: View {
 
     private var rows: [SubscriptionNodeTableRow] {
         SubscriptionNodeTableRow.makeRows(nodes, query: query) { node in
-            subscriptionID.flatMap { model.nodeTestState(subscriptionID: $0, node: node) }
+            subscriptionID.flatMap { probeState.nodeTestState(subscriptionID: $0, node: node) }
         }.sorted(using: SubscriptionLatencyComparator(order: latencyOrder))
     }
 
@@ -737,7 +744,7 @@ struct NodePickerView: View {
                     .help("切换延迟升序或降序，失败节点始终置底。")
                     .accessibilityValue(latencyOrder == .forward ? L10n.text("延迟从低到高") : L10n.text("延迟从高到低"))
                     Spacer()
-                    if model.isTestingNodes(subscriptionID: subscriptionID) {
+                    if probeState.isTestingNodes(subscriptionID: subscriptionID) {
                         Button("取消测试") { model.cancelNodeTests(subscriptionID: subscriptionID) }
                     } else {
                         Button("测试当前列表") { model.testNodes(rows.map(\.node), subscriptionID: subscriptionID) }

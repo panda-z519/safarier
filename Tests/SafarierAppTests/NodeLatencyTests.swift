@@ -1,5 +1,6 @@
 import XCTest
-import SafarierCore
+import os
+@testable import SafarierCore
 import SafarierNetwork
 @testable import Safarier
 
@@ -154,6 +155,110 @@ final class NodeLatencyTests: XCTestCase {
         try await finish(model, subscription)
         XCTAssertEqual(model.nodeTests.count, 1)
         XCTAssertEqual(model.nodeTestState(subscriptionID: subscription.id, node: subscription.nodes[0]), .success(result))
+    }
+
+    func testBatch500NodesDecodesSubscriptionsJSONOnlyOnceAndCountsProtocolsInSinglePass() async throws {
+        let allTypes = SubscriptionNodeType.allCases
+        let nodes = (0..<500).map { index -> SubscriptionNode in
+            let type = allTypes[index % allTypes.count]
+            return SubscriptionNode(
+                name: "Node \(index)",
+                type: type,
+                server: "proxy.example.com",
+                serverPort: 443,
+                uuid: (type == .vless || type == .vmess) ? UUID().uuidString : nil,
+                username: type == .mieru ? "user" : nil,
+                password: (type == .socks || type == .http || type == .vless || type == .vmess) ? nil : "sample",
+                method: type == .shadowsocks ? "aes-256-gcm" : nil
+            )
+        }
+        let subscription = Subscription(name: "Large", url: URL(string: "https://example.com/large")!, nodes: nodes)
+        try workspace.subscriptions.insert(subscription)
+
+        let subscriptionsURL = root.appendingPathComponent("subscriptions.json")
+        let model = ManagerModel(
+            workspace: workspace,
+            nodeBatchTester: { batch, update in
+                // 分两段回传并在中间跨越一次 80ms 合帧窗，确保同时验证定时 flush 与批末同步 flush 均命中缓存。
+                for node in batch.prefix(250) {
+                    await update(node.id, .success(ProxyConnectionResult(exitIP: "203.0.113.10", duration: 0.05)))
+                }
+                try await Task.sleep(for: .milliseconds(110))
+                for node in batch.dropFirst(250) {
+                    await update(node.id, .success(ProxyConnectionResult(exitIP: "203.0.113.10", duration: 0.06)))
+                }
+            },
+            syncInitialLocalNetworkSnapshot: true
+        )
+
+        JSONDocumentSnapshotCache.invalidateAll()
+        JSONDocumentSnapshotCache.resetMetrics()
+
+        model.testNodes(subscription.nodes, subscriptionID: subscription.id)
+        try await finish(model, subscription)
+
+        XCTAssertEqual(model.nodeTests.count, 500)
+        XCTAssertEqual(JSONDocumentSnapshotCache.decodeCount(for: subscriptionsURL), 1, "500 节点测速期间 subscriptions.json 未变更时仅应解码 1 次")
+
+        let counts = SubscriptionDetailView.protocolCounts(for: subscription.nodes)
+        XCTAssertEqual(counts.map(\.type), allTypes)
+        XCTAssertEqual(counts.reduce(0) { $0 + $1.count }, 500)
+    }
+
+    func testCancelDuring80msBufferWindowDropsPendingResultsAndDoesNotPolluteRetry() async throws {
+        let subscription = try subscription(count: 4)
+        let nodes = subscription.nodes
+        let oldBufferedResult = ProxyConnectionResult(exitIP: "198.51.100.1", duration: 0.9)
+        let newRetryResult = ProxyConnectionResult(exitIP: "203.0.113.99", duration: 0.1)
+
+        let firstBatchBuffered = expectation(description: "old batch buffered within 80ms window")
+        let gate = Gate()
+        let invocationCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        let model = ManagerModel(
+            workspace: workspace,
+            nodeBatchTester: { batch, update in
+                let batchIndex = invocationCount.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+
+                if batchIndex == 1 {
+                    await update(nodes[0].id, .success(oldBufferedResult))
+                    await update(nodes[1].id, .success(oldBufferedResult))
+                    firstBatchBuffered.fulfill()
+                    // 保持旧批次尚未完全结束，确保前两条结果停留在 80ms 待刷出缓冲中。
+                    await gate.hold()
+                    await update(nodes[2].id, .success(oldBufferedResult))
+                    await update(nodes[3].id, .success(oldBufferedResult))
+                } else {
+                    for node in batch {
+                        await update(node.id, .success(newRetryResult))
+                    }
+                }
+            },
+            syncInitialLocalNetworkSnapshot: true
+        )
+
+        model.testNodes(nodes, subscriptionID: subscription.id)
+        await fulfillment(of: [firstBatchBuffered], timeout: 2)
+        // 在 80ms flush 到期前，节点状态仍处于 .running（结果尚未刷出缓冲）。
+        XCTAssertEqual(model.nodeTestState(subscriptionID: subscription.id, node: nodes[0]), .running)
+        XCTAssertEqual(model.nodeTestState(subscriptionID: subscription.id, node: nodes[1]), .running)
+
+        // 取消旧测速并立即对其中 1 个节点发起新测速。
+        model.cancelNodeTests(subscriptionID: subscription.id)
+        model.testNodes([nodes[2]], subscriptionID: subscription.id)
+
+        // 放行旧批次阻塞任务，并等待足够超过 80ms 的时间窗口，确认旧缓冲与旧批次晚到回调绝不污染新状态。
+        await gate.releaseAll()
+        try await finish(model, subscription)
+        try await Task.sleep(for: .milliseconds(120))
+
+        XCTAssertNil(model.nodeTestState(subscriptionID: subscription.id, node: nodes[0]), "取消时旧批次缓冲结果必须被物理清空")
+        XCTAssertNil(model.nodeTestState(subscriptionID: subscription.id, node: nodes[1]), "取消时旧批次缓冲结果必须被物理清空")
+        XCTAssertEqual(model.nodeTestState(subscriptionID: subscription.id, node: nodes[2]), .success(newRetryResult))
+        XCTAssertNil(model.nodeTestState(subscriptionID: subscription.id, node: nodes[3]))
     }
 
     private func waitForCalls(_ count: Int, gate: Gate) async {

@@ -768,6 +768,103 @@ final class ProxyRemoteTextFetcherTests: XCTestCase {
         }
     }
 
+    /// S7：块流式拉取 4.9MB 快速通过、恰好 5MB 通过，而 5MB + 1 字节在越限块到达时立即中止并抛出 responseTooLarge；同时保持取消契约。
+    func testS7DirectFetchStreamsFiveMegabytesBoundaryAndCancelsPromptly() async throws {
+        let config = makeStubbedEphemeralConfiguration()
+        let publicResolver: RemoteURLSafety.HostResolver = { _ in ["93.184.216.34"] }
+        let limit = 5 * 1024 * 1024 // 5MB
+        let nearLimitURL = try XCTUnwrap(URL(string: "https://example.invalid/s7-4_9mb.js"))
+        let exactLimitURL = try XCTUnwrap(URL(string: "https://example.invalid/s7-5mb-exact.js"))
+        let overLimitURL = try XCTUnwrap(URL(string: "https://example.invalid/s7-5mb-plus-1.js"))
+        let hangingURL = try XCTUnwrap(URL(string: "https://example.invalid/s7-hanging.js"))
+
+        let chunk64K = Data(repeating: 0x41, count: 64 * 1024)
+        let nearLimitBytes = 4_900_000
+        let nearChunks = Self.splitIntoChunks(totalBytes: nearLimitBytes, chunkSize: 64 * 1024, byte: 0x41)
+        let exactChunks = Array(repeating: chunk64K, count: limit / (64 * 1024))
+        let overChunks = exactChunks + [Data([0x42]), Data(repeating: 0x43, count: 64 * 1024)]
+
+        StubRemoteURLProtocol.register(url: nearLimitURL) { .stream(statusCode: 200, chunks: nearChunks) }
+        StubRemoteURLProtocol.register(url: exactLimitURL) { .stream(statusCode: 200, chunks: exactChunks) }
+        StubRemoteURLProtocol.register(url: overLimitURL) { .stream(statusCode: 200, chunks: overChunks) }
+        StubRemoteURLProtocol.register(url: hangingURL) { .waitUntilCancelled }
+        defer {
+            for url in [nearLimitURL, exactLimitURL, overLimitURL, hangingURL] {
+                StubRemoteURLProtocol.unregister(url: url)
+            }
+        }
+
+        // 1. 4.9MB 分块流式拉取快速通过
+        let nearStarted = Date()
+        let nearText = try await ProxyRemoteTextFetcher.fetchTextDirect(
+            from: nearLimitURL,
+            maxBytes: limit,
+            timeout: 5,
+            configuration: config,
+            hostResolver: publicResolver
+        )
+        XCTAssertEqual(nearText.utf8.count, nearLimitBytes)
+        XCTAssertLessThan(Date().timeIntervalSince(nearStarted), 2.0)
+
+        // 2. 恰好 5MB 整好通过
+        let exactText = try await ProxyRemoteTextFetcher.fetchTextDirect(
+            from: exactLimitURL,
+            maxBytes: limit,
+            timeout: 5,
+            configuration: config,
+            hostResolver: publicResolver
+        )
+        XCTAssertEqual(exactText.utf8.count, limit)
+
+        // 3. 5MB + 1 字节越限块到达时立即中止并抛出 responseTooLarge(limit: 5 * 1024 * 1024)
+        do {
+            _ = try await ProxyRemoteTextFetcher.fetchTextDirect(
+                from: overLimitURL,
+                maxBytes: limit,
+                timeout: 5,
+                configuration: config,
+                hostResolver: publicResolver
+            )
+            XCTFail("5MB + 1 字节必须在流式块越限时立即拦截")
+        } catch let error as ProxyRemoteTextFetchError {
+            XCTAssertEqual(error, .responseTooLarge(limit: limit))
+        }
+
+        // 4. 挂起中的直连请求被 Task.cancel() 后立即抛出 CancellationError
+        let cancelTask = Task {
+            try await ProxyRemoteTextFetcher.fetchTextDirect(
+                from: hangingURL,
+                maxBytes: limit,
+                timeout: 10,
+                configuration: config,
+                hostResolver: publicResolver
+            )
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        let cancelStarted = Date()
+        cancelTask.cancel()
+        do {
+            _ = try await cancelTask.value
+            XCTFail("取消后的直连任务必须抛出 CancellationError")
+        } catch is CancellationError {
+            XCTAssertLessThan(Date().timeIntervalSince(cancelStarted), 1.0)
+        } catch {
+            XCTFail("预期 CancellationError，实际：\(error)")
+        }
+    }
+
+    private static func splitIntoChunks(totalBytes: Int, chunkSize: Int, byte: UInt8) -> [Data] {
+        var chunks: [Data] = []
+        var remaining = totalBytes
+        let fullChunk = Data(repeating: byte, count: chunkSize)
+        while remaining > 0 {
+            let count = min(remaining, chunkSize)
+            chunks.append(count == chunkSize ? fullChunk : Data(repeating: byte, count: count))
+            remaining -= count
+        }
+        return chunks
+    }
+
     func testLocalizedErrorDescriptionsContainFormattedValuesWithoutRawPlaceholders() {
         let errors: [ProxyRemoteTextFetchError] = [
             .invalidURLScheme("ftp"),
@@ -894,10 +991,12 @@ private final class StubRemoteURLProtocol: URLProtocol, @unchecked Sendable {
     enum StubResponse: Sendable {
         case stream(statusCode: Int, chunks: [Data])
         case redirect(to: URL)
+        case waitUntilCancelled
     }
 
     private static let lock = NSLock()
     private static var handlers: [URL: @Sendable () -> StubResponse] = [:]
+    private let cancelSemaphore = DispatchSemaphore(value: 0)
 
     static func register(url: URL, handler: @escaping @Sendable () -> StubResponse) {
         lock.lock()
@@ -949,8 +1048,22 @@ private final class StubRemoteURLProtocol: URLProtocol, @unchecked Sendable {
                 client?.urlProtocol(self, didLoad: chunk)
             }
             client?.urlProtocolDidFinishLoading(self)
+        case .waitUntilCancelled:
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "text/plain; charset=utf-8"]
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            DispatchQueue.global(qos: .utility).async { [self] in
+                _ = cancelSemaphore.wait(timeout: .now() + 10)
+                client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+            }
         }
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        cancelSemaphore.signal()
+    }
 }

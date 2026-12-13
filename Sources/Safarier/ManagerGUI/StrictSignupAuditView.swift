@@ -802,9 +802,15 @@ struct StrictSignupAuditSheet: View {
                 timeZoneIdentifier: values.timeZoneSource == .custom ? values.timeZone : nil
             )
             probeTask = Task {
-                let result = await Task.detached(priority: .userInitiated) {
-                    LocalNetworkExitIPProber.probeGeo(for: service, preferOverseasFallback: preferOverseas)
-                }.value
+                let result = await CooperativePoolOffloader.run(
+                    on: CooperativePoolOffloader.userInitiatedQueue
+                ) { isCancelled in
+                    LocalNetworkExitIPProber.probeGeo(
+                        for: service,
+                        preferOverseasFallback: preferOverseas,
+                        isCancelled: isCancelled
+                    )
+                }
                 guard !Task.isCancelled else { return }
                 isProbingGeo = false
                 if let result {
@@ -825,9 +831,18 @@ struct StrictSignupAuditSheet: View {
         if values.outboundKind == .proxy, let proxy = values.proxyID.flatMap(model.proxy), proxy.upstream == nil {
             let password = (try? model.credentials.password(forKey: proxy.credentialKey)) ?? nil
             probeTask = Task {
-                let result = await Task.detached(priority: .userInitiated) {
-                    ProxyGeoResolver.resolve(proxy: proxy, password: password, nodeHint: nil, timeout: 5)
-                }.value
+                let result = await CooperativePoolOffloader.run(
+                    on: CooperativePoolOffloader.userInitiatedQueue
+                ) { isCancelled -> ProxyGeoResult? in
+                    guard !isCancelled() else { return nil }
+                    return ProxyGeoResolver.resolve(
+                        proxy: proxy,
+                        password: password,
+                        nodeHint: nil,
+                        timeout: 5,
+                        isCancelled: isCancelled
+                    )
+                }
                 guard !Task.isCancelled else { return }
                 isProbingGeo = false
                 // 仅采信真实经代理联网查到的 .lookup 结果，绝不把离线代理回退的 .nameHint 名称猜测当成实测通过。

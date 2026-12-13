@@ -220,10 +220,7 @@ struct NetworkResourcesView: View {
                                     .font(.system(size: 11))
                                     .foregroundStyle(isSelected ? palette.selectedRowSubtitle : palette.secondaryText)
                                     .lineLimit(1)
-                                if let testState = model.proxyTests[proxy.id] {
-                                    ProxyLatencyView(state: testState)
-                                        .font(.caption2)
-                                }
+                                ProxySidebarLatencyBadge(probeState: model.probeState, proxyID: proxy.id)
                             }
                             Spacer(minLength: 0)
                         }
@@ -295,5 +292,18 @@ struct NetworkResourcesView: View {
             return subscription
         }
         return model.subscriptions.first
+    }
+}
+
+/// 仅订阅 `probeState` 的独立代理侧栏延迟徽章，避免测速期间整张列表重绘。
+private struct ProxySidebarLatencyBadge: View {
+    @ObservedObject var probeState: ManagerProbeState
+    let proxyID: UUID
+
+    var body: some View {
+        if let testState = probeState.proxyTests[proxyID] {
+            ProxyLatencyView(state: testState)
+                .font(.caption2)
+        }
     }
 }
