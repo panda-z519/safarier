@@ -6,13 +6,6 @@ import SafarierCore
 struct SubscriptionDetailView: View {
     @ObservedObject var model: ManagerModel
     let subscription: Subscription
-    @State private var sortOrder = [SubscriptionLatencyComparator()]
-
-    private var rows: [SubscriptionNodeTableRow] {
-        SubscriptionNodeTableRow.makeRows(subscription.nodes) { node in
-            model.nodeTestState(subscriptionID: subscription.id, node: node)
-        }.sorted(using: sortOrder.isEmpty ? [SubscriptionLatencyComparator()] : sortOrder)
-    }
 
     var body: some View {
         let refreshing = model.refreshing.contains(subscription.id)
@@ -31,66 +24,20 @@ struct SubscriptionDetailView: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                Table(rows, sortOrder: $sortOrder) {
-                    TableColumn("名称") { row in Text(row.node.name) }
-                        .width(min: 110, ideal: 150)
-                    TableColumn("协议") { row in ProtocolBadge(type: row.node.type) }
-                        .width(min: 60, ideal: 70, max: 90)
-                    TableColumn("服务器") { row in
-                        let node = row.node
-                        let endpoint = "\(node.server):\(node.serverPort)"
-                        Text(verbatim: endpoint)
-                            .monospaced()
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .help(endpoint)
-                    }
-                    .width(min: 145, ideal: 185)
-                    TableColumn("传输") { row in Text(row.node.transport ?? "tcp") }
-                        .width(min: 50, ideal: 60, max: 90)
-                    TableColumn("TLS") { row in
-                        let node = row.node
-                        if node.tls {
-                            Image(systemName: "lock.fill").foregroundStyle(.green).help(node.serverName ?? "TLS")
-                        } else {
-                            Text("—").foregroundStyle(.secondary)
-                        }
-                    }
-                    .width(min: 36, ideal: 40, max: 60)
-                    TableColumn("HTTPS 延迟", sortUsing: SubscriptionLatencyComparator()) { row in
-                        HStack {
-                            ProxyLatencyView(state: row.testState)
-                            Spacer(minLength: 4)
-                            Button { model.testNodes([row.node], subscriptionID: subscription.id) } label: {
-                                Image(systemName: "speedometer")
-                            }
-                            .buttonStyle(.borderless)
-                            .help("测试延迟")
-                            .disabled(row.testState == .running || row.testState == .queued)
-                        }
-                    }
-                    .width(min: 110, ideal: 130, max: 180)
-                    TableColumn("绑定环境") { row in
-                        let node = row.node
-                        Text(usage[node.name]?.map(\.name).joined(separator: L10n.text("、")) ?? "")
-                            .foregroundStyle(.secondary)
-                    }
-                    .width(min: 60, ideal: 110)
-                    TableColumn("用作前置") { row in
-                        let node = row.node
-                        Text(upstreamUsage[node.name]?.map(\.name).joined(separator: L10n.text("、")) ?? "")
-                            .foregroundStyle(.secondary)
-                    }
-                    .width(min: 60, ideal: 110)
-                }
+                SubscriptionNodesTableView(
+                    model: model,
+                    probeState: model.probeState,
+                    subscription: subscription,
+                    usage: usage,
+                    upstreamUsage: upstreamUsage
+                )
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
     private func header(_ refreshing: Bool) -> some View {
-        let isTesting = model.isTestingNodes(subscriptionID: subscription.id)
-        return VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 14) {
                 Image(systemName: "antenna.radiowaves.left.and.right")
                     .font(.system(size: 22, weight: .semibold))
@@ -144,22 +91,12 @@ struct SubscriptionDetailView: View {
             Divider()
 
             HStack(spacing: 8) {
-                if isTesting {
-                    Button { model.cancelNodeTests(subscriptionID: subscription.id) } label: {
-                        Label("取消测试", systemImage: "xmark.circle")
-                            .lineLimit(1)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
-                } else {
-                    Button { model.testNodes(subscription.nodes, subscriptionID: subscription.id) } label: {
-                        Label("测试全部延迟", systemImage: "bolt")
-                            .lineLimit(1)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
-                    .disabled(subscription.nodes.isEmpty || refreshing)
-                }
+                SubscriptionLatencyActionButton(
+                    model: model,
+                    probeState: model.probeState,
+                    subscription: subscription,
+                    refreshing: refreshing
+                )
                 Button { model.sheet = .renameSubscription(subscription) } label: {
                     Label("重命名…", systemImage: "pencil")
                         .lineLimit(1)
@@ -178,16 +115,122 @@ struct SubscriptionDetailView: View {
         }
     }
 
-    private var protocolCounts: [(type: SubscriptionNodeType, count: Int)] {
-        SubscriptionNodeType.allCases.compactMap { type in
-            let count = subscription.nodes.filter { $0.type == type }.count
-            return count == 0 ? nil : (type, count)
+    static func protocolCounts(for nodes: [SubscriptionNode]) -> [(type: SubscriptionNodeType, count: Int)] {
+        var counts: [SubscriptionNodeType: Int] = [:]
+        for node in nodes {
+            counts[node.type, default: 0] += 1
         }
+        return SubscriptionNodeType.allCases.compactMap { type in
+            guard let count = counts[type], count > 0 else { return nil }
+            return (type, count)
+        }
+    }
+
+    private var protocolCounts: [(type: SubscriptionNodeType, count: Int)] {
+        Self.protocolCounts(for: subscription.nodes)
     }
 
     private var updatedText: String {
         guard let updatedAt = subscription.updatedAt else { return L10n.text("从未更新") }
         return L10n.text("· 更新于 %@", updatedAt.formatted(.relative(presentation: .named)))
+    }
+}
+
+/// 仅观察 `probeState` 的订阅全量测速 / 取消按钮，避免测速进度更新触发头部及父视图重绘。
+private struct SubscriptionLatencyActionButton: View {
+    let model: ManagerModel
+    @ObservedObject var probeState: ManagerProbeState
+    let subscription: Subscription
+    let refreshing: Bool
+
+    var body: some View {
+        if probeState.isTestingNodes(subscriptionID: subscription.id) {
+            Button { model.cancelNodeTests(subscriptionID: subscription.id) } label: {
+                Label("取消测试", systemImage: "xmark.circle")
+                    .lineLimit(1)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+        } else {
+            Button { model.testNodes(subscription.nodes, subscriptionID: subscription.id) } label: {
+                Label("测试全部延迟", systemImage: "bolt")
+                    .lineLimit(1)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .disabled(subscription.nodes.isEmpty || refreshing)
+        }
+    }
+}
+
+/// 仅观察 `probeState` 的订阅节点延迟表，单帧合帧刷新只重绘此表区域。
+private struct SubscriptionNodesTableView: View {
+    let model: ManagerModel
+    @ObservedObject var probeState: ManagerProbeState
+    let subscription: Subscription
+    let usage: [String: [Profile]]
+    let upstreamUsage: [String: [ProxySettings]]
+    @State private var sortOrder = [SubscriptionLatencyComparator()]
+
+    private var rows: [SubscriptionNodeTableRow] {
+        SubscriptionNodeTableRow.makeRows(subscription.nodes) { node in
+            probeState.nodeTestState(subscriptionID: subscription.id, node: node)
+        }.sorted(using: sortOrder.isEmpty ? [SubscriptionLatencyComparator()] : sortOrder)
+    }
+
+    var body: some View {
+        Table(rows, sortOrder: $sortOrder) {
+            TableColumn("名称") { row in Text(row.node.name) }
+                .width(min: 110, ideal: 150)
+            TableColumn("协议") { row in ProtocolBadge(type: row.node.type) }
+                .width(min: 60, ideal: 70, max: 90)
+            TableColumn("服务器") { row in
+                let node = row.node
+                let endpoint = "\(node.server):\(node.serverPort)"
+                Text(verbatim: endpoint)
+                    .monospaced()
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(endpoint)
+            }
+            .width(min: 145, ideal: 185)
+            TableColumn("传输") { row in Text(row.node.transport ?? "tcp") }
+                .width(min: 50, ideal: 60, max: 90)
+            TableColumn("TLS") { row in
+                let node = row.node
+                if node.tls {
+                    Image(systemName: "lock.fill").foregroundStyle(.green).help(node.serverName ?? "TLS")
+                } else {
+                    Text("—").foregroundStyle(.secondary)
+                }
+            }
+            .width(min: 36, ideal: 40, max: 60)
+            TableColumn("HTTPS 延迟", sortUsing: SubscriptionLatencyComparator()) { row in
+                HStack {
+                    ProxyLatencyView(state: row.testState)
+                    Spacer(minLength: 4)
+                    Button { model.testNodes([row.node], subscriptionID: subscription.id) } label: {
+                        Image(systemName: "speedometer")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("测试延迟")
+                    .disabled(row.testState == .running || row.testState == .queued)
+                }
+            }
+            .width(min: 110, ideal: 130, max: 180)
+            TableColumn("绑定环境") { row in
+                let node = row.node
+                Text(usage[node.name]?.map(\.name).joined(separator: L10n.text("、")) ?? "")
+                    .foregroundStyle(.secondary)
+            }
+            .width(min: 60, ideal: 110)
+            TableColumn("用作前置") { row in
+                let node = row.node
+                Text(upstreamUsage[node.name]?.map(\.name).joined(separator: L10n.text("、")) ?? "")
+                    .foregroundStyle(.secondary)
+            }
+            .width(min: 60, ideal: 110)
+        }
     }
 }
 

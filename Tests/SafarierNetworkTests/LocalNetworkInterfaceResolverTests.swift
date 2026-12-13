@@ -152,7 +152,7 @@ final class LocalNetworkInterfaceResolverTests: XCTestCase {
         XCTAssertEqual(target.interfaceName, "en6")
         XCTAssertEqual(target.displayName, "Wi-Fi")
         XCTAssertEqual(target.kind, .wifi)
-        XCTAssertEqual(target.candidateDNSServers, ["172.20.10.1", "223.5.5.5", "1.1.1.1"])
+        XCTAssertEqual(target.candidateDNSServers, ["223.5.5.5", "1.1.1.1", "172.20.10.1"])
     }
 
     func testPinnedInterfaceFailClosedWhenOfflineDeletedOrVirtual() {
@@ -201,14 +201,14 @@ final class LocalNetworkInterfaceResolverTests: XCTestCase {
             dnsServers: ["198.18.0.2", "127.0.0.1", "172.20.10.53", "172.20.10.1", "172.20.10.53"]
         )
         let candidates = LocalNetworkInterfaceResolver.candidateDNSServers(for: service)
-        XCTAssertEqual(candidates, ["172.20.10.53", "172.20.10.1", "223.5.5.5", "1.1.1.1"])
+        XCTAssertEqual(candidates, ["223.5.5.5", "1.1.1.1", "172.20.10.53", "172.20.10.1"])
 
-        // 1. 首个超时、第二个真实响应 -> 短路选中第二个，不再探活 223.5.5.5 / 1.1.1.1
+        // 1. 封闭内网公网 DNS 均超时、私网 DNS 真实响应 -> 顺延探活命中私网 DNS，不丢内网兼容性
         final class ProbeRecorder: @unchecked Sendable {
             var order: [String] = []
         }
         let recorder = ProbeRecorder()
-        let secondHit = try LocalNetworkDNSProber.selectActiveDNS(
+        let privateHit = try LocalNetworkDNSProber.selectActiveDNS(
             candidates: candidates,
             interfaceName: "en0",
             timeout: 0.25
@@ -216,19 +216,19 @@ final class LocalNetworkInterfaceResolverTests: XCTestCase {
             XCTAssertEqual(iface, "en0")
             XCTAssertEqual(timeout, 0.25)
             recorder.order.append(server)
-            return server == "172.20.10.1"
+            return server == "172.20.10.53"
         }
-        XCTAssertEqual(secondHit.server, "172.20.10.1")
-        XCTAssertTrue(secondHit.probed)
-        XCTAssertEqual(recorder.order, ["172.20.10.53", "172.20.10.1"])
+        XCTAssertEqual(privateHit.server, "172.20.10.53")
+        XCTAssertTrue(privateHit.probed)
+        XCTAssertEqual(recorder.order, ["223.5.5.5", "1.1.1.1", "172.20.10.53"])
 
-        // 2. 全部候选 250ms 超时 -> 回退候选首项并标记 probed == false（不破 Fail-Closed）
+        // 2. 全部候选 250ms 超时 -> 回退候选首项（公网 DNS）并标记 probed == false（不破 Fail-Closed）
         let exhausted = try LocalNetworkDNSProber.selectActiveDNS(
             candidates: candidates,
             interfaceName: "en0",
             timeout: 0.25
         ) { _, _, _ in false }
-        XCTAssertEqual(exhausted.server, "172.20.10.53")
+        XCTAssertEqual(exhausted.server, "223.5.5.5")
         XCTAssertFalse(exhausted.probed)
         XCTAssertEqual(exhausted.candidates, candidates)
 
@@ -239,6 +239,47 @@ final class LocalNetworkInterfaceResolverTests: XCTestCase {
         ) { _, _, _ in true }) { error in
             XCTAssertEqual(error as? LocalNetworkDirectError, .noUsableDNSServer)
         }
+    }
+
+    func testPrivateLANAndHotspotDNSAreDeferredBehindPublicDNS() throws {
+        // 家用 Wi-Fi 路由器私网 DNS + 运营商公网 DNS 混合：优先公网 DHCP DNS，再公共兜底 DNS，私网网关排末尾
+        let mixedWifi = NetworkServiceState(
+            id: "svc-mixed",
+            interfaceName: "en0",
+            displayName: "Wi-Fi",
+            kind: .wifi,
+            ipv4Addresses: ["192.168.31.225"],
+            router: "192.168.31.1",
+            dnsServers: ["192.168.31.1", "203.0.113.53", "10.0.0.53", "fd00::53", "100.64.0.1"]
+        )
+        XCTAssertEqual(
+            LocalNetworkInterfaceResolver.candidateDNSServers(for: mixedWifi),
+            ["203.0.113.53", "223.5.5.5", "1.1.1.1", "192.168.31.1", "10.0.0.53", "100.64.0.1", "fd00::53"]
+        )
+
+        // 仅有私网网关 192.168.31.1 时（典型家庭路由 / 手机热点）：规避 macOS 本地网络隐私首包 EPIPE，优先公网 DNS
+        let lanOnlySnapshot = NetworkStateSnapshot(
+            primaryInterface: "en0",
+            primaryServiceID: "svc-lan-dns",
+            services: [
+                NetworkServiceState(
+                    id: "svc-lan-dns",
+                    interfaceName: "en0",
+                    displayName: "Wi-Fi",
+                    kind: .wifi,
+                    ipv4Addresses: ["192.168.31.225"],
+                    router: "192.168.31.1",
+                    dnsServers: ["192.168.31.1"]
+                )
+            ]
+        )
+        let target = try LocalNetworkInterfaceResolver.resolve(from: lanOnlySnapshot)
+        XCTAssertEqual(target.dnsServers, ["223.5.5.5", "1.1.1.1"])
+        XCTAssertEqual(target.candidateDNSServers, ["223.5.5.5", "1.1.1.1", "192.168.31.1"])
+
+        let overseasTarget = try LocalNetworkInterfaceResolver.resolve(from: lanOnlySnapshot, preferOverseasFallback: true)
+        XCTAssertEqual(overseasTarget.dnsServers, ["1.1.1.1", "8.8.8.8", "223.5.5.5"])
+        XCTAssertEqual(overseasTarget.candidateDNSServers, ["1.1.1.1", "8.8.8.8", "223.5.5.5", "192.168.31.1"])
     }
 
     func testDNSResponseValidationAcceptsNoErrorAndNXDomainAndRejectsServfailOrRefused() {
@@ -435,7 +476,7 @@ final class LocalNetworkInterfaceResolverTests: XCTestCase {
             kind: .wifi,
             ipv4Addresses: ["172.20.10.2"],
             router: "172.20.10.1",
-            dnsServers: ["172.20.10.1"]
+            dnsServers: ["203.0.113.53", "172.20.10.1"]
         )
         final class Recorder: @unchecked Sendable {
             var dnsCalls: [(String, String)] = []
@@ -453,8 +494,8 @@ final class LocalNetworkInterfaceResolverTests: XCTestCase {
             dnsLookup: { host, dnsServer, interfaceName, _ in
                 XCTAssertEqual(interfaceName, "en0")
                 recorder.dnsCalls.append((host, dnsServer))
-                // 模拟首个 DNS 返回 Clash Fake-IP，必须跳过并切到下一个候选 DNS 223.5.5.5
-                if dnsServer == "172.20.10.1" { return ["198.18.0.10"] }
+                // 模拟首个公网 DNS 返回 Clash Fake-IP，必须跳过并切到下一个候选 DNS 223.5.5.5
+                if dnsServer == "203.0.113.53" { return ["198.18.0.10"] }
                 return host == "first.example.com" ? ["192.0.2.53"] : ["192.0.2.31"]
             },
             httpFetch: { ip, _, host, _, interfaceName, _ in
@@ -466,8 +507,8 @@ final class LocalNetworkInterfaceResolverTests: XCTestCase {
         )
 
         XCTAssertEqual(result, LocalNetworkExitIPResult(exitIP: "198.51.100.42", sourceHost: "second.example.com"))
-        // 第二个端点应直接优先复用已验证可用的 223.5.5.5，不再重复查 172.20.10.1
-        XCTAssertEqual(recorder.dnsCalls.map(\.1), ["172.20.10.1", "223.5.5.5", "223.5.5.5"])
+        // 第二个端点应直接优先复用已验证可用的 223.5.5.5，不再重复查 203.0.113.53
+        XCTAssertEqual(recorder.dnsCalls.map(\.1), ["203.0.113.53", "223.5.5.5", "223.5.5.5"])
         XCTAssertEqual(recorder.httpCalls.map(\.0), ["first.example.com", "second.example.com"])
 
         // 离线网卡与虚拟网卡必须短路，不发任何探测请求
@@ -588,5 +629,56 @@ final class LocalNetworkInterfaceResolverTests: XCTestCase {
         // 3. 离线网卡必须短路，不发任何探测请求
         let offline = NetworkServiceState(id: "svc-off", interfaceName: "en0", displayName: "Wi-Fi", kind: .wifi, ipv4Addresses: [])
         XCTAssertNil(LocalNetworkExitIPProber.probeGeo(for: offline, dnsLookup: { _, _, _, _ in XCTFail("离线不应探测"); return [] }))
+    }
+
+    func testDefaultProbeTimeoutAndSystemProxyDetection() {
+        XCTAssertEqual(LocalNetworkDNSProber.defaultProbeTimeout, 0.45, accuracy: 0.001)
+
+        XCTAssertFalse(LocalNetworkInterfaceResolver.hasActiveSystemProxy(in: nil))
+        XCTAssertFalse(LocalNetworkInterfaceResolver.hasActiveSystemProxy(in: ["HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0]))
+        XCTAssertTrue(LocalNetworkInterfaceResolver.hasActiveSystemProxy(in: ["HTTPEnable": 1]))
+        XCTAssertTrue(LocalNetworkInterfaceResolver.hasActiveSystemProxy(in: ["HTTPSEnable": true]))
+        XCTAssertTrue(LocalNetworkInterfaceResolver.hasActiveSystemProxy(in: ["SOCKSEnable": "1"]))
+        XCTAssertTrue(LocalNetworkInterfaceResolver.hasActiveSystemProxy(in: ["ProxyAutoConfigEnable": 1]))
+
+        let proxyOnly = NetworkStateSnapshot(hasActiveTunnel: false, hasActiveSystemProxy: true)
+        XCTAssertTrue(proxyOnly.hasActiveProxyOrTunnel)
+        let tunnelOnly = NetworkStateSnapshot(hasActiveTunnel: true, hasActiveSystemProxy: false)
+        XCTAssertTrue(tunnelOnly.hasActiveProxyOrTunnel)
+        let neither = NetworkStateSnapshot(hasActiveTunnel: false, hasActiveSystemProxy: false)
+        XCTAssertFalse(neither.hasActiveProxyOrTunnel)
+    }
+
+    func testDefaultGeoEndpointsPreferHTTPS443WithHTTP80FallbackAndValidateCurlArgs() {
+        let endpoints = LocalNetworkExitIPProber.defaultGeoEndpoints
+        XCTAssertEqual(endpoints.count, 3)
+        XCTAssertEqual(endpoints[0], .init(host: "api.ip.sb", path: "/geoip", port: 443, format: .ipsbGeoJSON, useTLS: true))
+        XCTAssertEqual(endpoints[1], .init(host: "www.cloudflare.com", path: "/cdn-cgi/trace", port: 443, format: .cloudflareTrace, useTLS: true))
+        XCTAssertEqual(endpoints[2], .init(host: "www.cloudflare.com", path: "/cdn-cgi/trace", port: 80, format: .cloudflareTrace, useTLS: false))
+
+        let args = LocalNetworkExitIPProber.buildBoundHTTPSArguments(
+            ipAddress: "104.26.13.31",
+            port: 443,
+            host: "api.ip.sb",
+            path: "/geoip",
+            interfaceName: "en0",
+            timeout: 2.0
+        )
+        XCTAssertNotNil(args)
+        XCTAssertEqual(args?.first, "-q")
+        XCTAssertTrue(args?.contains("--http1.1") == true)
+        XCTAssertTrue(args?.contains("--raw") == true)
+        XCTAssertTrue(args?.contains("--globoff") == true)
+        XCTAssertTrue(args?.contains("--ipv4") == true)
+        XCTAssertTrue(args?.contains("--noproxy") == true)
+        XCTAssertTrue(args?.contains("api.ip.sb:443:104.26.13.31") == true)
+        XCTAssertEqual(args?.last, "https://api.ip.sb/geoip")
+
+        // 非公网 IP、Fake-IP、虚拟网卡或非法参数字符必须被拒绝
+        XCTAssertNil(LocalNetworkExitIPProber.buildBoundHTTPSArguments(ipAddress: "198.18.0.1", host: "api.ip.sb", path: "/geoip", interfaceName: "en0"))
+        XCTAssertNil(LocalNetworkExitIPProber.buildBoundHTTPSArguments(ipAddress: "104.26.13.31", host: "api.ip.sb", path: "/geoip", interfaceName: "utun4"))
+        XCTAssertNil(LocalNetworkExitIPProber.buildBoundHTTPSArguments(ipAddress: "104.26.13.31", host: "api.ip.sb", path: "/geoip", interfaceName: "--bad"))
+        XCTAssertNil(LocalNetworkExitIPProber.buildBoundHTTPSArguments(ipAddress: "104.26.13.31", host: "bad host", path: "/geoip", interfaceName: "en0"))
+        XCTAssertNil(LocalNetworkExitIPProber.buildBoundHTTPSArguments(ipAddress: "104.26.13.31", host: "api.ip.sb", path: "/geoip\n", interfaceName: "en0"))
     }
 }

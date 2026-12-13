@@ -5,7 +5,7 @@ import Darwin
 public struct LocalNetworkDNSSelection: Equatable, Sendable {
     /// 最终写入 sing-box 的唯一生效 DNS。
     public let server: String
-    /// 是否由 ≤250ms UDP 探活真实确认响应；false 表示全部候选超时后的 Fail-Closed 首项兜底。
+    /// 是否由 ≤450ms UDP 探活真实确认响应；false 表示全部候选超时后的 Fail-Closed 首项兜底。
     public let probed: Bool
     /// 参与本轮排序与探活的去重合法候选 DNS 列表。
     public let candidates: [String]
@@ -22,7 +22,7 @@ public typealias DNSReachabilityProbe = @Sendable (_ server: String, _ interface
 
 /// Runner 启动 sing-box 前对候选 DNS 执行绑定目标网卡（`IP_BOUND_IF` / `IPV6_BOUND_IF`）的快速 UDP 探活。
 public enum LocalNetworkDNSProber {
-    public static let defaultProbeTimeout: TimeInterval = 0.25
+    public static let defaultProbeTimeout: TimeInterval = 0.45
     public static let minProbeTimeout: TimeInterval = 0.01
     public static let maxProbeTimeout: TimeInterval = 60.0
 
@@ -78,7 +78,7 @@ public enum LocalNetworkDNSProber {
 
     /// 校验 DNS 响应头部：
     /// - `valid`：事务 ID 一致、QR=1 且 RCODE 为 NOERROR(0) 或 NXDOMAIN(3)
-    /// - `rejected`：事务 ID 一致、QR=1 但 RCODE 为 SERVFAIL/REFUSED 等错误（立即短路切下一候选，不空等 250ms）
+    /// - `rejected`：事务 ID 一致、QR=1 但 RCODE 为 SERVFAIL/REFUSED 等错误（立即短路切下一候选，不空等 450ms）
     /// - `ignored`：长度不足、非响应包或事务 ID 不匹配（忽略并继续等待剩余窗口）
     enum ResponseVerdict: Equatable {
         case valid
@@ -194,7 +194,7 @@ public enum LocalNetworkDNSProber {
             if ready == 0 { return false }
             if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 { return false }
             if (pfd.revents & Int16(POLLIN)) != 0 {
-                // 使用 MSG_DONTWAIT 防止内核因校验和丢包导致 poll 假唤醒后阻塞突破 250ms 超时。
+                // 使用 MSG_DONTWAIT 防止内核因校验和丢包导致 poll 假唤醒后阻塞突破 450ms 超时。
                 let received = buffer.withUnsafeMutableBytes { ptr in
                     recv(fd, ptr.baseAddress, ptr.count, MSG_DONTWAIT)
                 }

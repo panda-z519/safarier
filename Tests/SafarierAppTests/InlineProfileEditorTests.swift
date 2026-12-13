@@ -3,6 +3,7 @@ import SwiftUI
 import XCTest
 import SafarierCore
 import SafarierNetwork
+import SafarierWebKit
 @testable import Safarier
 
 @MainActor
@@ -1019,5 +1020,98 @@ final class InlineProfileEditorTests: XCTestCase {
         let promoted = try XCTUnwrap(workspace.profiles.record(id: recreated.id))
         XCTAssertFalse(promoted.cleanDisposable)
         XCTAssertFalse(promoted.isCleanDisposablePersistent)
+    }
+
+    @MainActor
+    func testStrictSignupAuditEngineBaselineWithoutCryptex() {
+        var values = ProfileEditorValues(original: nil)
+        values.mode = .persistent
+        values.cleanDisposable = true
+        values.outboundKind = .direct
+        values.bypassSystemProxy = true
+        values.spi = [.safariAPIs, .disableWebRTC, .engineTimeZone]
+        values.disableTrackingPrevention = true
+        values.allowAutomaticPopups = true
+        values.ignoreGlobalExtensions = true
+        values.languageSource = .proxy
+        values.timeZoneSource = .proxy
+
+        let emptySnapshot = NetworkStateSnapshot(
+            primaryInterface: nil,
+            primaryServiceID: nil,
+            serviceOrder: [],
+            services: [],
+            hasActiveTunnel: false
+        )
+        func engineItem(for baseline: EngineBaselineDiagnostic) -> StrictSignupPreflightAuditor.CheckItem? {
+            let input = StrictSignupPreflightAuditor.AuditInput(
+                values: values,
+                isNew: false,
+                localNetworkSnapshot: emptySnapshot,
+                installedExtensions: [],
+                engineBaseline: baseline,
+                liveGeo: nil
+            )
+            return StrictSignupPreflightAuditor.audit(input).items.first { $0.id == .engineBaseline }
+        }
+
+        // 1. 原生 macOS 无独立 Cryptex 覆盖，且加载 WebKit 映射版本与已装 Safari 一致（含三段补丁号）-> 通过
+        let nativeAligned = SafarierWebKitInfo.engineBaseline(
+            loadedWebKit: "22625.2.8.11.9",
+            installedSafari: "27.2",
+            safariStagedWebKit: nil
+        )
+        XCTAssertEqual(nativeAligned.relationship, .unverified)
+        XCTAssertEqual(engineItem(for: nativeAligned)?.severity, .pass)
+
+        let nativePatchAligned = SafarierWebKitInfo.engineBaseline(
+            loadedWebKit: "22625.2.8.11.9",
+            installedSafari: "27.2.1",
+            safariStagedWebKit: nil
+        )
+        XCTAssertEqual(engineItem(for: nativePatchAligned)?.severity, .pass)
+
+        // 1b. 同前缀但不同次版本（如 27.2 vs 27.20）不得误放行 -> 提醒
+        let minorVersionMismatch = SafarierWebKitInfo.engineBaseline(
+            loadedWebKit: "22625.2.8.11.9",
+            installedSafari: "27.20",
+            safariStagedWebKit: nil
+        )
+        XCTAssertEqual(engineItem(for: minorVersionMismatch)?.severity, .warning)
+
+        // 2. 无 Cryptex 覆盖但加载 WebKit 映射版本与已装 Safari 不一致 -> 提醒
+        let versionDrift = SafarierWebKitInfo.engineBaseline(
+            loadedWebKit: "20621.3.11.11.3",
+            installedSafari: "27.0",
+            safariStagedWebKit: nil
+        )
+        XCTAssertEqual(engineItem(for: versionDrift)?.severity, .warning)
+
+        // 3. 存在独立 Cryptex 覆盖且构建号不同 -> 提醒
+        let stagedMismatch = SafarierWebKitInfo.engineBaseline(
+            loadedWebKit: "20621.3.11.11.3",
+            installedSafari: "27.0",
+            safariStagedWebKit: "20625.1.1.1"
+        )
+        XCTAssertTrue(stagedMismatch.hasStagedEngineMismatch)
+        XCTAssertEqual(engineItem(for: stagedMismatch)?.severity, .warning)
+
+        // 4. 加载 WebKit 无法映射到已知版本（matchesEngine == false）-> 提醒
+        let unmapped = SafarierWebKitInfo.engineBaseline(
+            loadedWebKit: "99999.1.1.1",
+            installedSafari: "27.2",
+            safariStagedWebKit: nil
+        )
+        XCTAssertFalse(unmapped.matchesEngine)
+        XCTAssertEqual(engineItem(for: unmapped)?.severity, .warning)
+
+        // 5. 存在非空但格式异常的 staged WebKit -> 仍按未核验提醒
+        let malformedStaged = SafarierWebKitInfo.engineBaseline(
+            loadedWebKit: "22625.2.8.11.9",
+            installedSafari: "27.2",
+            safariStagedWebKit: "invalid-build"
+        )
+        XCTAssertEqual(malformedStaged.relationship, .unverified)
+        XCTAssertEqual(engineItem(for: malformedStaged)?.severity, .warning)
     }
 }

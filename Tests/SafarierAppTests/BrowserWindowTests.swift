@@ -127,4 +127,23 @@ final class BrowserWindowTests: XCTestCase {
         XCTAssertEqual(item?.label, "隐私报告")
         XCTAssertEqual(item?.action, #selector(BrowserWindowController.showPrivacyReport(_:)))
     }
+
+    func testResolvedPopupContentSizeClampsTinyDimensionsAndPreservesLargeOnes() {
+        let fallback = NSSize(width: 640, height: 520)
+
+        let tiny = BrowserWindowController.resolvedPopupContentSize(requestedWidth: 260, requestedHeight: 200, fallbackSize: fallback)
+        XCTAssertEqual(tiny, BrowserWindowController.minimumPopupContentSize)
+
+        let partial = BrowserWindowController.resolvedPopupContentSize(requestedWidth: 500, requestedHeight: 180, fallbackSize: fallback)
+        XCTAssertEqual(partial, NSSize(width: 500, height: 360))
+
+        let unspecified = BrowserWindowController.resolvedPopupContentSize(requestedWidth: nil, requestedHeight: nil, fallbackSize: fallback)
+        XCTAssertEqual(unspecified, fallback)
+
+        let tinyFallback = BrowserWindowController.resolvedPopupContentSize(requestedWidth: nil, requestedHeight: nil, fallbackSize: NSSize(width: 300, height: 240))
+        XCTAssertEqual(tinyFallback, BrowserWindowController.minimumPopupContentSize)
+
+        let large = BrowserWindowController.resolvedPopupContentSize(requestedWidth: 820, requestedHeight: 680, fallbackSize: fallback)
+        XCTAssertEqual(large, NSSize(width: 820, height: 680))
+    }
 }

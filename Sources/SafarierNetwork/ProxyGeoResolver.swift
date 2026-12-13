@@ -72,23 +72,72 @@ public enum ProxyGeoResolver {
 
     /// 经代理取一个 URL 的正文；失败返回 nil。测试里替换成假的。
     public typealias Fetch = @Sendable (_ url: String, _ proxy: ProxySettings, _ password: String?, _ timeout: TimeInterval) -> String?
+    /// 支持协作式取消的经代理取正文回调；供 GUI 等需要提前中断子进程的调用方使用。
+    public typealias CancellableFetch = @Sendable (
+        _ url: String,
+        _ proxy: ProxySettings,
+        _ password: String?,
+        _ timeout: TimeInterval,
+        _ isCancelled: @escaping @Sendable () -> Bool
+    ) -> String?
 
     public static func resolve(
         proxy: ProxySettings?,
         password: String?,
         nodeHint: String?,
-        timeout: TimeInterval = 4,
+        timeout: TimeInterval = 2.5,
         fetch: Fetch = curlFetch
+    ) -> ProxyGeoResult? {
+        resolveImpl(
+            proxy: proxy,
+            password: password,
+            nodeHint: nodeHint,
+            timeout: timeout,
+            isCancelled: { Task.isCancelled },
+            fetch: { url, proxy, password, timeout, _ in
+                fetch(url, proxy, password, timeout)
+            }
+        )
+    }
+
+    /// 可取消版本：`isCancelled` 不设默认值以避免与 `resolve(proxy:password:nodeHint:timeout:fetch:)` 产生重载二义性。
+    public static func resolve(
+        proxy: ProxySettings?,
+        password: String?,
+        nodeHint: String?,
+        timeout: TimeInterval = 2.5,
+        isCancelled: @escaping @Sendable () -> Bool,
+        fetch: CancellableFetch = cancellableCurlFetch
+    ) -> ProxyGeoResult? {
+        resolveImpl(
+            proxy: proxy,
+            password: password,
+            nodeHint: nodeHint,
+            timeout: timeout,
+            isCancelled: isCancelled,
+            fetch: fetch
+        )
+    }
+
+    private static func resolveImpl(
+        proxy: ProxySettings?,
+        password: String?,
+        nodeHint: String?,
+        timeout: TimeInterval,
+        isCancelled: @escaping @Sendable () -> Bool,
+        fetch: CancellableFetch
     ) -> ProxyGeoResult? {
         if let proxy {
             for endpoint in endpoints {
-                guard let body = fetch(endpoint.url, proxy, password, timeout),
+                if isCancelled() { return nil }
+                guard let body = fetch(endpoint.url, proxy, password, timeout, isCancelled),
                       let parsed = parse(body, kind: endpoint.kind),
                       let result = result(country: parsed.country, timeZone: parsed.timeZone, source: .lookup(endpoint.url))
                 else { continue }
                 return result
             }
         }
+        if isCancelled() { return nil }
         for hint in [nodeHint, proxy?.name].compactMap({ $0 }) {
             if let code = inferCountry(from: hint), let result = result(country: code, timeZone: nil, source: .nameHint) {
                 return result
@@ -237,28 +286,38 @@ public enum ProxyGeoResolver {
 
     // MARK: - 经代理请求
 
+    static let maxResponseBytes = 65_536
+
     /// 用系统自带的 /usr/bin/curl 经代理请求：socks5h（DNS 也走代理）或 HTTP CONNECT。
     /// 代理地址和账号经标准输入的配置传给 curl（`-K -`），不出现在进程参数里。
     /// 不读 ~/.curlrc（`-q`）、不继承环境变量（http_proxy / NO_PROXY 等都不生效）、`noproxy` 置空，保证一定走这个代理。
     public static let curlFetch: Fetch = { url, proxy, password, timeout in
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-        process.arguments = curlArguments(timeout: timeout)
-        process.environment = curlEnvironment
-        let input = Pipe(), output = Pipe()
-        process.standardInput = input
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return nil }
-        guard writeConfig(Data(curlConfig(url: url, proxy: proxy, password: password).utf8), to: input.fileHandleForWriting) else {
-            process.terminate()
+        performCurlFetch(url: url, proxy: proxy, password: password, timeout: timeout, isCancelled: { Task.isCancelled })
+    }
+
+    public static let cancellableCurlFetch: CancellableFetch = { url, proxy, password, timeout, isCancelled in
+        performCurlFetch(url: url, proxy: proxy, password: password, timeout: timeout, isCancelled: isCancelled)
+    }
+
+    private static func performCurlFetch(
+        url: String,
+        proxy: ProxySettings,
+        password: String?,
+        timeout: TimeInterval,
+        isCancelled: () -> Bool
+    ) -> String? {
+        let safeTimeout = clampedTimeout(timeout)
+        let configData = Data(curlConfig(url: url, proxy: proxy, password: password).utf8)
+        guard let data = BoundedPipeSubprocessRunner.run(
+            arguments: curlArguments(timeout: safeTimeout),
+            environment: curlEnvironment,
+            stdinData: configData,
+            maxBytes: maxResponseBytes,
+            timeout: safeTimeout + 0.5,
+            isCancelled: isCancelled
+        ) else {
             return nil
         }
-        let deadline = Date().addingTimeInterval(timeout + 2)
-        while process.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
-        if process.isRunning { process.terminate(); return nil }
-        guard process.terminationStatus == 0 else { return nil }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
         return String(data: data, encoding: .utf8)
     }
 
@@ -267,7 +326,28 @@ public enum ProxyGeoResolver {
 
     /// `-q` 必须是第一个参数才会跳过 ~/.curlrc。
     static func curlArguments(timeout: TimeInterval) -> [String] {
-        ["-q", "-fsS", "--max-time", String(Int(max(1, timeout))), "-K", "-"]
+        let formattedTimeout = formatTimeout(timeout)
+        return [
+            "-q",
+            "-fsS",
+            "--max-filesize", "\(maxResponseBytes)",
+            "--connect-timeout", formattedTimeout,
+            "--max-time", formattedTimeout,
+            "-K", "-",
+        ]
+    }
+
+    private static func clampedTimeout(_ timeout: TimeInterval) -> TimeInterval {
+        timeout.isFinite ? max(0.1, timeout) : 2.5
+    }
+
+    private static func formatTimeout(_ timeout: TimeInterval) -> String {
+        var text = String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), clampedTimeout(timeout))
+        if text.contains(".") {
+            while text.last == "0" { text.removeLast() }
+            if text.last == "." { text.removeLast() }
+        }
+        return text
     }
 
     /// 经标准输入交给 curl 的配置：每行一条，值都在引号里并转义，用户名 / 密码里的引号、换行注入不了新的配置行。
@@ -285,14 +365,7 @@ public enum ProxyGeoResolver {
     /// 写配置并关掉 curl 的标准输入。curl 提前退出（管道没有读端）时，写入默认会触发 SIGPIPE 直接杀掉整个进程，
     /// `write(contentsOf:)` 的抛错接不住；先给这个管道设 F_SETNOSIGPIPE，写失败就只是返回 false。
     static func writeConfig(_ data: Data, to handle: FileHandle) -> Bool {
-        _ = fcntl(handle.fileDescriptor, F_SETNOSIGPIPE, 1)
-        defer { try? handle.close() }
-        do {
-            try handle.write(contentsOf: data)
-            return true
-        } catch {
-            return false
-        }
+        BoundedPipeSubprocessRunner.writePipeDataAndClose(data, to: handle)
     }
 
     static func curlEscape(_ value: String) -> String {

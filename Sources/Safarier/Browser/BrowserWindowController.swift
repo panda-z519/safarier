@@ -24,6 +24,8 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     NSMenuItemValidation, NSSharingServicePickerToolbarItemDelegate, WKNavigationDelegate, WKUIDelegate, BrowserActions {
     /// 统一工具栏（标题栏 + 工具栏）的高度。真 Safari 单标签窗口实测 outerHeight − innerHeight = 52。
     static let chromeHeight: CGFloat = 52
+    /// 网页弹窗（如第三方验证或支付窗口）的最小安全内容区尺寸下限，防止极小 `window.open` 尺寸裁切内容。
+    static let minimumPopupContentSize = NSSize(width: 420, height: 360)
     /// Safari 的缩放档位。
     private static let zoomLevels: [CGFloat] = [0.5, 0.75, 0.85, 1, 1.15, 1.25, 1.5, 1.75, 2, 2.5, 3]
 
@@ -148,7 +150,11 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         window.tabbingMode = .automatic
         window.collectionBehavior.insert(.fullScreenPrimary)
         window.title = L10n.text("起始页面")
-        window.minSize = NSSize(width: 500, height: 300)
+        if isPopup {
+            window.contentMinSize = Self.minimumPopupContentSize
+        } else {
+            window.minSize = NSSize(width: 500, height: 300)
+        }
 
         let toolbar = NSToolbar(identifier: "SafarierBrowserToolbar")
         toolbar.delegate = self
@@ -1246,6 +1252,17 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
 
     // MARK: - WKUIDelegate
 
+    /// 计算网页弹窗的目标内容区尺寸：优先采用 `windowFeatures` 指定宽高，缺省回退父窗口内容尺寸，并施加最小安全下限。
+    static func resolvedPopupContentSize(
+        requestedWidth: CGFloat?,
+        requestedHeight: CGFloat?,
+        fallbackSize: NSSize
+    ) -> NSSize {
+        let width = max(minimumPopupContentSize.width, requestedWidth ?? fallbackSize.width)
+        let height = max(minimumPopupContentSize.height, requestedHeight ?? fallbackSize.height)
+        return NSSize(width: width, height: height)
+    }
+
     /// 网页的 target=_blank / window.open：必须用 WebKit 给的 configuration 新建 WebView 并返回，
     /// window.opener 才在（第三方登录弹窗靠它）。带尺寸的 window.open 开成窗口，其它开成标签，和 Safari 一样。
     func webView(
@@ -1259,9 +1276,10 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         self.webView.openNextAsWindow = false
         self.webView.openNextInBackgroundTab = false
         let wantsWindow = forcedWindow || windowFeatures.width != nil || windowFeatures.height != nil
-        let targetSize = NSSize(
-            width: CGFloat(windowFeatures.width?.doubleValue ?? Double(window.contentLayoutRect.width)),
-            height: CGFloat(windowFeatures.height?.doubleValue ?? Double(window.contentLayoutRect.height))
+        let targetSize = Self.resolvedPopupContentSize(
+            requestedWidth: windowFeatures.width.map { CGFloat($0.doubleValue) },
+            requestedHeight: windowFeatures.height.map { CGFloat($0.doubleValue) },
+            fallbackSize: window.contentLayoutRect.size
         )
         let flags = navigationAction.modifierFlags
         let background = forcedBackground || ((flags.contains(.command) || navigationAction.buttonNumber == 2) && !flags.contains(.shift))
@@ -1555,7 +1573,17 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         isLoadingErrorPage = true
         let pageTitle = Self.escape(L10n.text("无法打开页面"))
         let heading = Self.escape(L10n.text("无法打开该页面"))
-        let message = Self.escape(L10n.text("无法打开“%@”，因为：%@", url.host ?? url.absoluteString, Self.errorReason(nsError)))
+        let proxyActive: Bool
+        if case .active = session.report[.proxy] {
+            proxyActive = true
+        } else {
+            proxyActive = false
+        }
+        let message = Self.escape(L10n.text(
+            "无法打开“%@”，因为：%@",
+            url.host ?? url.absoluteString,
+            Self.errorReason(nsError, failingURL: url, proxyActive: proxyActive)
+        ))
         let html = """
         <!doctype html><html><head><meta charset="utf-8"><title>\(pageTitle)</title><style>
         :root { color-scheme: light dark; }
@@ -1581,10 +1609,22 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     }
 
     /// 常见网络错误用中文说明，后面附上系统原文（便于对照日志）。
-    static func errorReason(_ error: NSError) -> String {
+    /// WebKit 在代理或本机直连 `sing-box` 通道遭遇上游 DNS/SOCKS5 解析失败时，常返回误导性的 `-1000 bad URL`；
+    /// 当目标网址本身是合法 `http`/`https` 网址且代理通道已生效时，给出更贴近实际的排障说明。
+    static func errorReason(_ error: NSError, failingURL: URL? = nil, proxyActive: Bool = false) -> String {
         let reason: String?
         switch (error.domain, error.code) {
-        case (NSURLErrorDomain, NSURLErrorBadURL), (NSURLErrorDomain, NSURLErrorUnsupportedURL), ("WebKitErrorDomain", 101):
+        case (NSURLErrorDomain, NSURLErrorBadURL):
+            if proxyActive,
+               let failingURL,
+               let scheme = failingURL.scheme?.lowercased(),
+               (scheme == "http" || scheme == "https"),
+               !(failingURL.host?.isEmpty ?? true) {
+                reason = L10n.text("代理或 DNS 解析失败，请检查网络或刷新重试")
+            } else {
+                reason = L10n.text("网址无效")
+            }
+        case (NSURLErrorDomain, NSURLErrorUnsupportedURL), ("WebKitErrorDomain", 101):
             reason = L10n.text("网址无效")
         case (NSURLErrorDomain, NSURLErrorCannotFindHost), (NSURLErrorDomain, NSURLErrorDNSLookupFailed):
             reason = L10n.text("找不到服务器")

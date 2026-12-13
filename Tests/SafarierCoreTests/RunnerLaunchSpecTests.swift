@@ -38,27 +38,53 @@ final class RunnerLaunchSpecTests: XCTestCase {
 
     func testLanguagesUseOldStylePlistArray() throws {
         let args = RunnerLaunchSpec(profileID: id, languages: ["de-DE", "de"]).arguments()
-        XCTAssertEqual(Array(args.suffix(2)), ["-AppleLanguages", "(\"de-DE\", \"de\")"])
+        XCTAssertEqual(Array(args.suffix(4)), ["-AppleLanguages", "(\"de-DE\", \"de\")", "-AppleLocale", "de_DE"])
 
         let thai = RunnerLaunchSpec(profileID: id, languages: ["th-TH", "th"])
-        XCTAssertEqual(Array(thai.arguments().suffix(2)), ["-AppleLanguages", "(\"th-TH\", \"th\")"])
+        XCTAssertEqual(Array(thai.arguments().suffix(4)), ["-AppleLanguages", "(\"th-TH\", \"th\")", "-AppleLocale", "th_TH"])
         XCTAssertEqual(try RunnerLaunchSpec.parse(thai.arguments()).languages, ["th-TH", "th"])
+
+        // 仅语言码无地区码时只传 -AppleLanguages，不强行覆盖 -AppleLocale
+        let languageOnly = RunnerLaunchSpec(profileID: id, languages: ["en"]).arguments()
+        XCTAssertEqual(Array(languageOnly.suffix(2)), ["-AppleLanguages", "(\"en\")"])
+        XCTAssertFalse(languageOnly.contains("-AppleLocale"))
     }
 
-    /// 跟随代理语言：execv 重启前把 -AppleLanguages 换成查到的语言，其它参数原样保留。
+    func testAppleLocaleDerivationFromLanguages() {
+        XCTAssertEqual(RunnerLaunchSpec.appleLocaleIdentifier(for: ["en-US", "en"]), "en_US")
+        XCTAssertEqual(RunnerLaunchSpec.appleLocaleIdentifier(for: ["zh-Hans-CN", "zh"]), "zh_CN")
+        XCTAssertEqual(RunnerLaunchSpec.appleLocaleIdentifier(for: ["en_GB"]), "en_GB")
+        XCTAssertEqual(RunnerLaunchSpec.appleLocaleIdentifier(for: ["es-419", "es"]), "es_419")
+        XCTAssertNil(RunnerLaunchSpec.appleLocaleIdentifier(for: ["en"]))
+        XCTAssertNil(RunnerLaunchSpec.appleLocaleIdentifier(for: ["fr", "en-US"]))
+        XCTAssertNil(RunnerLaunchSpec.appleLocaleIdentifier(for: ["en-u-ca-gregory"]))
+        XCTAssertNil(RunnerLaunchSpec.appleLocaleIdentifier(for: ["en-x-us"]))
+        XCTAssertNil(RunnerLaunchSpec.appleLocaleIdentifier(for: []))
+    }
+
+    /// 跟随代理语言：execv 重启前把 -AppleLanguages 与 -AppleLocale 同步换成查到的语言，其它参数原样保留。
     func testReplacingAppleLanguages() throws {
         let original = RunnerLaunchSpec(profileID: id, startURL: URL(string: "https://example.com"), languages: ["zh-CN", "zh"]).arguments()
         let replaced = RunnerLaunchSpec.replacingAppleLanguages(["ja-JP", "ja"], in: original)
         XCTAssertEqual(replaced.filter { $0 == "-AppleLanguages" }.count, 1)
-        XCTAssertEqual(Array(replaced.suffix(2)), ["-AppleLanguages", "(\"ja-JP\", \"ja\")"])
+        XCTAssertEqual(replaced.filter { $0 == "-AppleLocale" }.count, 1)
+        XCTAssertEqual(Array(replaced.suffix(4)), ["-AppleLanguages", "(\"ja-JP\", \"ja\")", "-AppleLocale", "ja_JP"])
         let parsed = try RunnerLaunchSpec.parse(replaced)
         XCTAssertEqual(parsed.profileID, id)
         XCTAssertEqual(parsed.startURL, URL(string: "https://example.com"))
         XCTAssertEqual(parsed.languages, ["ja-JP", "ja"])
 
+        // 换成无地区码语言时应移除旧的 -AppleLocale，避免与新语言冲突。
+        let noRegion = RunnerLaunchSpec.replacingAppleLanguages(["fr"], in: replaced)
+        XCTAssertFalse(noRegion.contains("-AppleLocale"))
+        XCTAssertEqual(Array(noRegion.suffix(2)), ["-AppleLanguages", "(\"fr\")"])
+
         // 原来没有 -AppleLanguages 时直接追加。
         let bare = RunnerLaunchSpec(profileID: id).arguments()
-        XCTAssertEqual(RunnerLaunchSpec.replacingAppleLanguages(["en-US"], in: bare), bare + ["-AppleLanguages", "(\"en-US\")"])
+        XCTAssertEqual(
+            RunnerLaunchSpec.replacingAppleLanguages(["en-US"], in: bare),
+            bare + ["-AppleLanguages", "(\"en-US\")", "-AppleLocale", "en_US"]
+        )
     }
 
     func testIgnoresUserDefaultsArgumentsInjectedByTools() throws {

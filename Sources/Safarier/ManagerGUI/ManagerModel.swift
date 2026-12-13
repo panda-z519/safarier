@@ -67,16 +67,32 @@ final class ManagerModel: ObservableObject {
 
     struct Message: Identifiable { let id = UUID(); var title: String; var detail: String }
 
+    struct PendingNodeTestBuffer {
+        let run: UUID
+        let nodesByID: [UUID: SubscriptionNode]
+        var results: [UUID: Result<ProxyConnectionResult, Error>]
+    }
+
+    let probeState = ManagerProbeState()
+
     let workspace: SafarierWorkspace
     let credentials: any CredentialStore
     let proxyTester: ProxyConnectionTester.Test
     var proxyTestTasks: [UUID: Task<Void, Never>] = [:]
-    @Published var proxyTests: [UUID: ProxyTestState] = [:]
+    var proxyTests: [UUID: ProxyTestState] {
+        get { probeState.proxyTests }
+        set { probeState.proxyTests = newValue }
+    }
     let nodeBatchTester: ProxyConnectionTester.NodeBatchTest
     var nodeTestTasks: [UUID: Task<Void, Never>] = [:]
     var nodeTestQueue: [UUID: [SubscriptionNode]] = [:]
     var nodeTestRuns: [UUID: UUID] = [:]
-    @Published var nodeTests: [NodeTestKey: ProxyTestState] = [:]
+    var nodeTestFlushTasks: [UUID: Task<Void, Never>] = [:]
+    var nodeTestPendingBuffers: [UUID: PendingNodeTestBuffer] = [:]
+    var nodeTests: [NodeTestKey: ProxyTestState] {
+        get { probeState.nodeTests }
+        set { probeState.nodeTests = newValue }
+    }
 
     @Published private(set) var profiles: [Profile] = []
     @Published private(set) var profileGroups: [ProfileGroup] = []
@@ -84,8 +100,14 @@ final class ManagerModel: ObservableObject {
     @Published private(set) var proxies: [ProxySettings] = []
     @Published private(set) var subscriptions: [Subscription] = []
     @Published var localNetworkSnapshot: NetworkStateSnapshot = NetworkStateSnapshot()
-    @Published var isRefreshingLocalNetworks = false
-    @Published var localNetworkExitIPs: [String: LocalNetworkExitIPState] = [:]
+    var isRefreshingLocalNetworks: Bool {
+        get { probeState.isRefreshingLocalNetworks }
+        set { probeState.isRefreshingLocalNetworks = newValue }
+    }
+    var localNetworkExitIPs: [String: LocalNetworkExitIPState] {
+        get { probeState.localNetworkExitIPs }
+        set { probeState.localNetworkExitIPs = newValue }
+    }
     /// 扩展库与发现状态（读写逻辑集中在 `ManagerModel+Extensions.swift`）。
     @Published var extensions: [SafarierExtensionRecord] = []
     @Published var extensionsWorkspaceTab: ExtensionsWorkspaceTab = .installed
@@ -177,11 +199,19 @@ final class ManagerModel: ObservableObject {
     var updateCheckGeneration: UInt64 = 0
     var updateCheckTask: Task<Void, Never>?
     private var orphanCleanupTask: Task<Void, Never>?
+    private var reloadGeneration: UInt64 = 0
+    private var runningStateGeneration: UInt64 = 0
+    private var backgroundReloadTask: Task<Void, Never>?
+    private var backgroundRunningStateTask: Task<Void, Never>?
     let localNetworkSnapshotProvider: @Sendable () -> NetworkStateSnapshot
     let localNetworkExitIPProber: @Sendable (NetworkServiceState, @escaping @Sendable () -> Bool) -> String?
     var localNetworkRefreshTask: Task<Void, Never>?
     var localNetworkRefreshGeneration: UInt64 = 0
-    var localNetworkExitIPTask: Task<Void, Never>?
+    var localNetworkExitIPTask: Task<Void, Never>? {
+        didSet {
+            probeState.hasActiveLocalNetworkExitIPTask = (localNetworkExitIPTask != nil)
+        }
+    }
     var localNetworkExitIPGeneration: UInt64 = 0
     var localNetworkExitIPFingerprints: [String: String] = [:]
     var hasRequestedLocalNetworkExitIP = false
@@ -300,6 +330,8 @@ final class ManagerModel: ObservableObject {
     deinit {
         updateCheckTask?.cancel()
         orphanCleanupTask?.cancel()
+        backgroundReloadTask?.cancel()
+        backgroundRunningStateTask?.cancel()
         localNetworkRefreshTask?.cancel()
         localNetworkExitIPTask?.cancel()
         discoveryTask?.cancel()
@@ -318,6 +350,7 @@ final class ManagerModel: ObservableObject {
         betaStagingTracker.cleanupAll()
         for task in proxyTestTasks.values { task.cancel() }
         for task in nodeTestTasks.values { task.cancel() }
+        for task in nodeTestFlushTasks.values { task.cancel() }
         monitor?.invalidate()
         if let betaTerminationObserver { NotificationCenter.default.removeObserver(betaTerminationObserver) }
         if let activationObserver { NotificationCenter.default.removeObserver(activationObserver) }
@@ -327,9 +360,122 @@ final class ManagerModel: ObservableObject {
         if let userscriptsConfigObserver { DistributedNotificationCenter.default().removeObserver(userscriptsConfigObserver) }
     }
 
+    private struct ReloadedWorkspaceData: Sendable {
+        let profiles: [Profile]
+        let profileGroups: [ProfileGroup]
+        let proxies: [ProxySettings]
+        let subscriptions: [Subscription]
+    }
+
+    private struct ReloadedWorkspaceSnapshot: Sendable {
+        let dataResult: Result<ReloadedWorkspaceData, Error>
+        let extensionsResult: Result<[SafarierExtensionRecord], Error>
+        let runningProfileIDs: Set<UUID>
+    }
+
     // MARK: - 读取
 
     func reload() {
+        reloadGeneration &+= 1
+        backgroundReloadTask?.cancel()
+        backgroundReloadTask = nil
+        runningStateGeneration &+= 1
+        backgroundRunningStateTask?.cancel()
+        backgroundRunningStateTask = nil
+
+        let dataResult = Result {
+            ReloadedWorkspaceData(
+                profiles: try workspace.profiles.all(),
+                profileGroups: try workspace.profileGroups.all(),
+                proxies: try workspace.proxies.all(),
+                subscriptions: try workspace.subscriptions.all()
+            )
+        }
+        let extensionsResult = Result { try workspace.extensionRecords() }
+        let targetProfiles = (try? dataResult.get().profiles) ?? self.profiles
+        let runningIDs = Self.scanRunningProfileIDs(
+            profileIDs: targetProfiles.map(\.id),
+            workspace: workspace,
+            currentPID: getpid(),
+            isCancelled: { false }
+        ) ?? []
+        applyReloadedSnapshot(
+            dataResult: dataResult,
+            extensionsResult: extensionsResult,
+            runningProfileIDs: runningIDs
+        )
+    }
+
+    /// 在独立并发队列读取工作区元数据、扩展记录与环境锁状态，通过代次防覆盖后增量合并回主线程。
+    @discardableResult
+    func reloadInBackground() -> Task<Void, Never> {
+        reloadGeneration &+= 1
+        let generation = reloadGeneration
+        runningStateGeneration &+= 1
+        backgroundRunningStateTask?.cancel()
+        backgroundRunningStateTask = nil
+        backgroundReloadTask?.cancel()
+
+        let workspace = self.workspace
+        let fallbackProfiles = self.profiles
+        let currentPID = getpid()
+
+        let task = Task { @MainActor [weak self] in
+            let snapshot: ReloadedWorkspaceSnapshot? = await CooperativePoolOffloader.run(
+                on: CooperativePoolOffloader.userInitiatedQueue
+            ) { isCancelled in
+                guard !isCancelled() else { return nil }
+                let dataResult = Result {
+                    ReloadedWorkspaceData(
+                        profiles: try workspace.profiles.all(),
+                        profileGroups: try workspace.profileGroups.all(),
+                        proxies: try workspace.proxies.all(),
+                        subscriptions: try workspace.subscriptions.all()
+                    )
+                }
+                guard !isCancelled() else { return nil }
+                let extensionsResult = Result { try workspace.extensionRecords() }
+                guard !isCancelled() else { return nil }
+                let targetProfiles = (try? dataResult.get().profiles) ?? fallbackProfiles
+                guard let runningIDs = Self.scanRunningProfileIDs(
+                    profileIDs: targetProfiles.map(\.id),
+                    workspace: workspace,
+                    currentPID: currentPID,
+                    isCancelled: isCancelled
+                ) else {
+                    return nil
+                }
+                return ReloadedWorkspaceSnapshot(
+                    dataResult: dataResult,
+                    extensionsResult: extensionsResult,
+                    runningProfileIDs: runningIDs
+                )
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  self.reloadGeneration == generation,
+                  let snapshot else {
+                return
+            }
+            self.backgroundReloadTask = nil
+            self.runningStateGeneration &+= 1
+            self.backgroundRunningStateTask?.cancel()
+            self.backgroundRunningStateTask = nil
+            self.applyReloadedSnapshot(
+                dataResult: snapshot.dataResult,
+                extensionsResult: snapshot.extensionsResult,
+                runningProfileIDs: snapshot.runningProfileIDs
+            )
+        }
+        backgroundReloadTask = task
+        return task
+    }
+
+    private func applyReloadedSnapshot(
+        dataResult: Result<ReloadedWorkspaceData, Error>,
+        extensionsResult: Result<[SafarierExtensionRecord], Error>,
+        runningProfileIDs: Set<UUID>
+    ) {
         let previousProxyIndex: Int?
         let previousSubscriptionIndex: Int?
         let previousProfileIndex: Int?
@@ -351,11 +497,14 @@ final class ManagerModel: ObservableObject {
             previousSubscriptionIndex = nil
             previousProfileIndex = nil
         }
-        do {
-            let profiles = try workspace.profiles.all()
-            let profileGroups = try workspace.profileGroups.all()
-            let proxies = try workspace.proxies.all()
-            let subscriptions = try workspace.subscriptions.all()
+
+        switch dataResult {
+        case .success(let data):
+            let profiles = data.profiles
+            let profileGroups = data.profileGroups
+            let proxies = data.proxies
+            let subscriptions = data.subscriptions
+
             for (id, editor) in profileEditors {
                 if let profile = profiles.first(where: { $0.id == id }) {
                     editor.receive(profile)
@@ -378,7 +527,10 @@ final class ManagerModel: ObservableObject {
                 let previous = Dictionary(uniqueKeysWithValues: self.subscriptions.map { ($0.id, $0) })
                 for old in self.subscriptions where subscriptions.first(where: { $0.id == old.id })?.nodes != old.nodes {
                     cancelNodeTests(subscriptionID: old.id)
-                    nodeTests = nodeTests.filter { $0.key.subscriptionID != old.id }
+                    let filtered = probeState.nodeTests.filter { $0.key.subscriptionID != old.id }
+                    if filtered != probeState.nodeTests {
+                        probeState.nodeTests = filtered
+                    }
                 }
                 for exit in proxies {
                     guard let id = exit.upstream?.subscriptionID else { continue }
@@ -386,34 +538,81 @@ final class ManagerModel: ObservableObject {
                 }
                 self.subscriptions = subscriptions
             }
-        } catch {
+        case .failure(let error):
             report(L10n.text("读取数据失败"), error)
         }
-        reloadExtensions()
-        refreshRunningState()
+
+        applyReloadedExtensions(extensionsResult)
+        applyRunningState(runningProfileIDs)
+
         switch selection {
         case .profile(let id) where profile(id) == nil:
             if !profiles.isEmpty {
                 let fallback = profiles[min(previousProfileIndex ?? 0, profiles.count - 1)]
-                selection = .profile(fallback.id)
-            } else {
+                let nextSelection = Selection.profile(fallback.id)
+                if selection != nextSelection { selection = nextSelection }
+            } else if selection != nil {
                 selection = nil
             }
         case .subscription(let id) where subscription(id) == nil:
             if !subscriptions.isEmpty {
                 let fallback = subscriptions[min(previousSubscriptionIndex ?? 0, subscriptions.count - 1)]
-                selection = .subscription(fallback.id)
-            } else {
+                let nextSelection = Selection.subscription(fallback.id)
+                if selection != nextSelection { selection = nextSelection }
+            } else if selection != .networkResources {
                 selection = .networkResources
             }
         case .proxy(let id) where proxy(id) == nil:
             if !proxies.isEmpty {
                 let fallback = proxies[min(previousProxyIndex ?? 0, proxies.count - 1)]
-                selection = .proxy(fallback.id)
-            } else {
+                let nextSelection = Selection.proxy(fallback.id)
+                if selection != nextSelection { selection = nextSelection }
+            } else if selection != .networkResources {
                 selection = .networkResources
             }
         default: break
+        }
+    }
+
+    private func applyReloadedExtensions(_ result: Result<[SafarierExtensionRecord], Error>) {
+        switch result {
+        case .success(let loaded):
+            if loaded != extensions { extensions = loaded }
+        case .failure(let error):
+            if !extensions.isEmpty { extensions = [] }
+            if message == nil { report(L10n.text("读取扩展列表失败"), error) }
+        }
+        let nextSelectedExtensionID: UUID?
+        if let currentID = selectedExtensionID, extensions.contains(where: { $0.id == currentID }) {
+            nextSelectedExtensionID = currentID
+        } else {
+            nextSelectedExtensionID = extensions.first?.id
+        }
+        if nextSelectedExtensionID != selectedExtensionID {
+            selectedExtensionID = nextSelectedExtensionID
+        }
+        if !hasInstalledUserscriptsExtension {
+            // 未安装 Userscripts 且状态已是初始空值时跳过无效重复赋值，避免触发多余的 objectWillChange。
+            if userscriptsDirectoryStatus != nil {
+                refreshUserscriptsDirectoryStatus()
+            } else {
+                userscriptsStatusTask?.cancel()
+                userscriptsStatusTask = nil
+            }
+            let needsClear = !userscriptsList.isEmpty
+                || userscriptsSettings != UserscriptsHostSettings()
+                || userscriptsNativeState != .notAvailable
+                || isUserscriptsDirectoryAccessDenied
+                || hasLoadedUserscriptsState
+                || isLoadingUserscripts
+            if needsClear {
+                clearUserscriptsState()
+            }
+        } else {
+            refreshUserscriptsDirectoryStatus()
+            if hasLoadedUserscriptsState {
+                refreshUserscriptsState()
+            }
         }
     }
 
@@ -422,7 +621,7 @@ final class ManagerModel: ObservableObject {
         guard monitor == nil else { return }
         checkForUpdateOnLaunch()
         monitor = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshRunningState() }
+            MainActor.assumeIsolated { _ = self?.refreshRunningStateInBackground() }
         }
         activationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
@@ -430,7 +629,7 @@ final class ManagerModel: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.reload()
+                _ = self?.reloadInBackground()
                 self?.refreshLocalNetworks()
             }
         }
@@ -445,7 +644,7 @@ final class ManagerModel: ObservableObject {
             object: ProfilesSyncNotification.workspaceScope(for: workspace.root),
             queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.reload() }
+            MainActor.assumeIsolated { _ = self?.reloadInBackground() }
         }
         startObservingExtensionsSync()
     }
@@ -459,22 +658,91 @@ final class ManagerModel: ObservableObject {
     }
 
     func refreshRunningState() {
-        // 后台清理也会暂时持有 profile 锁；管理器自己的锁不能当成运行中的 Runner。
-        let now = Set(profiles.map(\.id).filter {
-            workspace.isRunning($0) && workspace.runnerPID($0) != getpid()
-        })
+        runningStateGeneration &+= 1
+        backgroundRunningStateTask?.cancel()
+        backgroundRunningStateTask = nil
+        let now = Self.scanRunningProfileIDs(
+            profileIDs: profiles.map(\.id),
+            workspace: workspace,
+            currentPID: getpid(),
+            isCancelled: { false }
+        ) ?? []
+        applyRunningState(now)
+    }
+
+    /// 在独立并发队列扫描全部环境锁状态，主线程零 `flock` 阻塞，且仅在运行集合变化时触发发布。
+    @discardableResult
+    func refreshRunningStateInBackground() -> Task<Void, Never>? {
+        runningStateGeneration &+= 1
+        let generation = runningStateGeneration
+        backgroundRunningStateTask?.cancel()
+
+        let profileIDs = profiles.map(\.id)
+        guard !profileIDs.isEmpty else {
+            backgroundRunningStateTask = nil
+            if !running.isEmpty { running = [] }
+            return nil
+        }
+
+        let workspace = self.workspace
+        let currentPID = getpid()
+        let task = Task { @MainActor [weak self] in
+            let now: Set<UUID>? = await CooperativePoolOffloader.run(
+                on: CooperativePoolOffloader.utilityQueue
+            ) { isCancelled in
+                Self.scanRunningProfileIDs(
+                    profileIDs: profileIDs,
+                    workspace: workspace,
+                    currentPID: currentPID,
+                    isCancelled: isCancelled
+                )
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  self.runningStateGeneration == generation,
+                  let now else {
+                return
+            }
+            self.backgroundRunningStateTask = nil
+            self.applyRunningState(now)
+        }
+        backgroundRunningStateTask = task
+        return task
+    }
+
+    private nonisolated static func scanRunningProfileIDs(
+        profileIDs: [UUID],
+        workspace: SafarierWorkspace,
+        currentPID: Int32,
+        isCancelled: () -> Bool
+    ) -> Set<UUID>? {
+        var now = Set<UUID>()
+        for id in profileIDs {
+            if isCancelled() { return nil }
+            // 后台清理也会暂时持有 profile 锁；管理器自己的锁不能当成运行中的 Runner。
+            if workspace.isRunning(id) && workspace.runnerPID(id) != currentPID {
+                now.insert(id)
+            }
+        }
+        return now
+    }
+
+    private func applyRunningState(_ now: Set<UUID>) {
         if now != running { running = now }
         if !starting.isDisjoint(with: now) { starting.subtract(now) }
         guard orphanCleanupTask == nil else { return }
         let idle = profiles.map(\.id).filter { !now.contains($0) && !starting.contains($0) }
         guard !idle.isEmpty else { return }
-        // SIGTERM 的等待最多两秒；连同拿锁和进程身份核验一起放到后台，同一时间只清理一批。
-        orphanCleanupTask = Task.detached(priority: .utility) { [weak self, workspace] in
-            for id in idle {
-                guard !Task.isCancelled else { break }
-                SingboxProcessManager.reapOrphanIfIdle(profileID: id, workspace: workspace)
+        // SIGTERM 的等待最多两秒；连同拿锁和进程身份核验一起放到独立并发队列，避免占满合作线程池。
+        let workspace = self.workspace
+        orphanCleanupTask = Task { @MainActor [weak self] in
+            await CooperativePoolOffloader.run(on: CooperativePoolOffloader.utilityQueue) { isCancelled in
+                for id in idle {
+                    guard !isCancelled() else { break }
+                    SingboxProcessManager.reapOrphanIfIdle(profileID: id, workspace: workspace)
+                }
             }
-            await self?.orphanCleanupFinished()
+            self?.orphanCleanupFinished()
         }
     }
 

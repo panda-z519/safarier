@@ -26,15 +26,23 @@ extension ManagerModel {
         localNetworkRefreshGeneration &+= 1
         let generation = localNetworkRefreshGeneration
         let provider = localNetworkSnapshotProvider
-        isRefreshingLocalNetworks = true
+        if !probeState.isRefreshingLocalNetworks {
+            probeState.isRefreshingLocalNetworks = true
+        }
         localNetworkRefreshTask?.cancel()
         localNetworkRefreshTask = Task { @MainActor [weak self] in
-            let snapshot = await Task.detached(priority: .userInitiated) {
+            let snapshot = await CooperativePoolOffloader.run(
+                on: CooperativePoolOffloader.userInitiatedQueue
+            ) { _ in
                 provider()
-            }.value
-            guard let self, self.localNetworkRefreshGeneration == generation else { return }
-            self.localNetworkSnapshot = snapshot
-            self.isRefreshingLocalNetworks = false
+            }
+            guard let self, !Task.isCancelled, self.localNetworkRefreshGeneration == generation else { return }
+            if snapshot != self.localNetworkSnapshot {
+                self.localNetworkSnapshot = snapshot
+            }
+            if self.probeState.isRefreshingLocalNetworks {
+                self.probeState.isRefreshingLocalNetworks = false
+            }
             self.localNetworkRefreshTask = nil
             self.handleLocalNetworkSnapshotUpdated(snapshot)
         }
@@ -43,7 +51,7 @@ extension ManagerModel {
     /// 按需触发在线物理网卡公网出口 IP 探测（由本机直连配置面板出现时调用，已有有效指纹缓存或正在探测时不重复请求）。
     func ensureLocalNetworkExitIPsLoaded() {
         hasRequestedLocalNetworkExitIP = true
-        guard !isRefreshingLocalNetworks else { return }
+        guard !probeState.isRefreshingLocalNetworks else { return }
         let force = pendingForceExitIPRefresh
         pendingForceExitIPRefresh = false
         refreshLocalNetworkExitIPs(for: localNetworkSnapshot, force: force)
@@ -57,12 +65,18 @@ extension ManagerModel {
         localNetworkRefreshTask?.cancel()
         localNetworkRefreshTask = nil
         let provider = localNetworkSnapshotProvider
-        let fresh = await Task.detached(priority: .userInitiated) {
+        let fresh = await CooperativePoolOffloader.run(
+            on: CooperativePoolOffloader.userInitiatedQueue
+        ) { _ in
             provider()
-        }.value
+        }
         if localNetworkRefreshGeneration == generation {
-            localNetworkSnapshot = fresh
-            isRefreshingLocalNetworks = false
+            if fresh != localNetworkSnapshot {
+                localNetworkSnapshot = fresh
+            }
+            if probeState.isRefreshingLocalNetworks {
+                probeState.isRefreshingLocalNetworks = false
+            }
             handleLocalNetworkSnapshotUpdated(fresh)
         }
         return fresh
@@ -83,9 +97,12 @@ extension ManagerModel {
         for service in snapshot.physicalServices where service.isOnline {
             validFingerprints[service.id] = Self.exitIPFingerprint(for: service)
         }
-        localNetworkExitIPs = localNetworkExitIPs.filter { id, _ in
+        let filteredExitIPs = probeState.localNetworkExitIPs.filter { id, _ in
             guard let liveFingerprint = validFingerprints[id] else { return false }
             return localNetworkExitIPFingerprints[id] == liveFingerprint
+        }
+        if filteredExitIPs != probeState.localNetworkExitIPs {
+            probeState.localNetworkExitIPs = filteredExitIPs
         }
         localNetworkExitIPFingerprints = localNetworkExitIPFingerprints.filter { id, fp in
             validFingerprints[id] == fp
@@ -97,7 +114,7 @@ extension ManagerModel {
         let onlineServices = snapshot.physicalServices.filter(\.isOnline)
         let onlineIDs = Set(onlineServices.map(\.id))
 
-        localNetworkExitIPs = localNetworkExitIPs.filter { onlineIDs.contains($0.key) }
+        var nextExitIPs = probeState.localNetworkExitIPs.filter { onlineIDs.contains($0.key) }
         localNetworkExitIPFingerprints = localNetworkExitIPFingerprints.filter { onlineIDs.contains($0.key) }
 
         let hasActiveTask = localNetworkExitIPTask != nil
@@ -107,7 +124,7 @@ extension ManagerModel {
         for service in onlineServices {
             let fingerprint = Self.exitIPFingerprint(for: service)
             let fingerprintChanged = localNetworkExitIPFingerprints[service.id] != fingerprint
-            let state = localNetworkExitIPs[service.id]
+            let state = nextExitIPs[service.id]
             if !force, !fingerprintChanged {
                 if case .resolved = state { continue }
                 if hasActiveTask, state == .loading {
@@ -119,6 +136,9 @@ extension ManagerModel {
         }
 
         if !needsNewProbe {
+            if nextExitIPs != probeState.localNetworkExitIPs {
+                probeState.localNetworkExitIPs = nextExitIPs
+            }
             // 若无任何仍在活跃探测中的同指纹在线网卡，则立刻取消上批次遗留任务（例如已离线网卡的慢探测）。
             if inFlightMatchingCount == 0 {
                 localNetworkExitIPGeneration &+= 1
@@ -133,7 +153,7 @@ extension ManagerModel {
             let fingerprint = Self.exitIPFingerprint(for: service)
             let fingerprintChanged = localNetworkExitIPFingerprints[service.id] != fingerprint
             let hasResolvedIP: Bool
-            if case .resolved = localNetworkExitIPs[service.id] {
+            if case .resolved = nextExitIPs[service.id] {
                 hasResolvedIP = true
             } else {
                 hasResolvedIP = false
@@ -141,9 +161,13 @@ extension ManagerModel {
 
             if force || fingerprintChanged || !hasResolvedIP {
                 localNetworkExitIPFingerprints[service.id] = fingerprint
-                localNetworkExitIPs[service.id] = .loading
+                nextExitIPs[service.id] = .loading
                 targets.append((service, fingerprint))
             }
+        }
+
+        if nextExitIPs != probeState.localNetworkExitIPs {
+            probeState.localNetworkExitIPs = nextExitIPs
         }
 
         guard !targets.isEmpty else {
@@ -161,10 +185,17 @@ extension ManagerModel {
         localNetworkExitIPTask = Task.detached(priority: .utility) { [weak self] in
             await withTaskGroup(of: (String, String, String?).self) { group in
                 for target in probeTargets {
+                    let service = target.service
+                    let fingerprint = target.fingerprint
                     group.addTask {
                         // 在独立 GCD 并发队列上运行阻塞 BSD socket poll，避免占用 Swift Concurrency 协作线程池影响「启动浏览器」。
-                        let ip = await Self.runExitIPProbeOffCooperativePool(service: target.service, prober: prober)
-                        return (target.service.id, target.fingerprint, ip)
+                        let ip: String? = await CooperativePoolOffloader.run(
+                            on: CooperativePoolOffloader.utilityQueue
+                        ) { isCancelled in
+                            guard !isCancelled() else { return nil }
+                            return prober(service, isCancelled)
+                        }
+                        return (service.id, fingerprint, ip)
                     }
                 }
                 for await (serviceID, fingerprint, exitIP) in group {
@@ -173,10 +204,9 @@ extension ManagerModel {
                             return false
                         }
                         guard self.localNetworkExitIPFingerprints[serviceID] == fingerprint else { return true }
-                        if let exitIP, !exitIP.isEmpty {
-                            self.localNetworkExitIPs[serviceID] = .resolved(exitIP)
-                        } else {
-                            self.localNetworkExitIPs[serviceID] = .failed
+                        let nextState: LocalNetworkExitIPState = (exitIP?.isEmpty == false) ? .resolved(exitIP!) : .failed
+                        if self.probeState.localNetworkExitIPs[serviceID] != nextState {
+                            self.probeState.localNetworkExitIPs[serviceID] = nextState
                         }
                         return true
                     }
@@ -196,55 +226,7 @@ extension ManagerModel {
 
     /// 供界面读取某物理网卡的公网出口 IP 状态；无后台探测任务时绝不永久停在 `.loading`。
     func localNetworkExitIPState(for service: NetworkServiceState) -> LocalNetworkExitIPState {
-        guard service.isOnline else { return .failed }
-        if let state = localNetworkExitIPs[service.id] {
-            return state
-        }
-        return (isRefreshingLocalNetworks || localNetworkExitIPTask != nil) ? .loading : .failed
-    }
-
-    private nonisolated static let exitIPProbeQueue = DispatchQueue(
-        label: "com.safarier.local-network.exit-ip-probe",
-        qos: .utility,
-        attributes: .concurrent
-    )
-
-    private nonisolated static func runExitIPProbeOffCooperativePool(
-        service: NetworkServiceState,
-        prober: @escaping @Sendable (NetworkServiceState, @escaping @Sendable () -> Bool) -> String?
-    ) async -> String? {
-        final class CancellationFlag: @unchecked Sendable {
-            private let lock = NSLock()
-            private var cancelled = false
-
-            func cancel() {
-                lock.lock()
-                cancelled = true
-                lock.unlock()
-            }
-
-            var isCancelled: Bool {
-                lock.lock()
-                defer { lock.unlock() }
-                return cancelled
-            }
-        }
-
-        let flag = CancellationFlag()
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                exitIPProbeQueue.async {
-                    if flag.isCancelled {
-                        continuation.resume(returning: nil)
-                        return
-                    }
-                    let result = prober(service) { flag.isCancelled }
-                    continuation.resume(returning: result)
-                }
-            }
-        } onCancel: {
-            flag.cancel()
-        }
+        probeState.localNetworkExitIPState(for: service)
     }
 
     private static func exitIPFingerprint(for service: NetworkServiceState) -> String {

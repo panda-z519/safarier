@@ -260,23 +260,23 @@ enum StrictSignupPreflightAuditor {
             pinned: values.localNetworkInterface
         )
         let mustDisable = values.outboundKind != .direct
-            || (values.bypassSystemProxy && (resolution.isIsolatedFromPrimary || (input.localNetworkSnapshot.hasActiveTunnel && resolution.onlineService != nil)))
+            || (values.bypassSystemProxy && (resolution.isIsolatedFromPrimary || (input.localNetworkSnapshot.hasActiveProxyOrTunnel && resolution.onlineService != nil)))
 
         if mustDisable && !disabledWebRTC {
             return CheckItem(
                 id: .webRTCLeak,
                 severity: .critical,
                 title: title,
-                detail: L10n.text("当前使用代理、副网卡隔离或本机存在虚拟隧道，未关闭 WebRTC 时 UDP 流量可能绕过目标出口造成 IP 分裂。"),
+                detail: L10n.text("当前使用代理、副网卡隔离或本机存在虚拟隧道 / 系统代理，未关闭 WebRTC 时 UDP 流量可能绕过目标出口造成 IP 分裂。"),
                 canAutoFix: true
             )
         }
-        if values.outboundKind == .direct && !values.bypassSystemProxy && input.localNetworkSnapshot.hasActiveTunnel && !disabledWebRTC {
+        if values.outboundKind == .direct && !values.bypassSystemProxy && input.localNetworkSnapshot.hasActiveProxyOrTunnel && !disabledWebRTC {
             return CheckItem(
                 id: .webRTCLeak,
                 severity: .warning,
                 title: title,
-                detail: L10n.text("检测到本机运行虚拟隧道（如 Clash TUN），建议关闭 WebRTC 防止真实出口与代理出口同时暴露。"),
+                detail: L10n.text("检测到本机运行虚拟隧道（如 Clash TUN）或系统代理，建议关闭 WebRTC 防止真实出口与代理出口同时暴露。"),
                 canAutoFix: true
             )
         }
@@ -286,7 +286,7 @@ enum StrictSignupPreflightAuditor {
             title: title,
             detail: disabledWebRTC
                 ? L10n.text("已关闭 WebRTC，避免 UDP 直连泄露真实出口或局域网地址。")
-                : L10n.text("当前为普通直连且未检测到活跃虚拟隧道，WebRTC 出口与网页出口一致。"),
+                : L10n.text("当前为普通直连且未检测到活跃虚拟隧道或系统代理，WebRTC 出口与网页出口一致。"),
             canAutoFix: false
         )
     }
@@ -376,12 +376,12 @@ enum StrictSignupPreflightAuditor {
             )
         }
 
-        if values.outboundKind == .direct && !values.bypassSystemProxy && input.localNetworkSnapshot.hasActiveTunnel {
+        if values.outboundKind == .direct && !values.bypassSystemProxy && input.localNetworkSnapshot.hasActiveProxyOrTunnel {
             return CheckItem(
                 id: .regionConsistency,
                 severity: .warning,
                 title: title,
-                detail: L10n.text("当前为普通直连且宿主机存在虚拟隧道，实际出口受外部代理规则影响；建议改用「强制使用本机网络」或显式指定代理/节点并跟随出口匹配地区。"),
+                detail: L10n.text("当前为普通直连且宿主机存在虚拟隧道或系统代理，实际出口受外部代理规则影响；建议改用「强制使用本机网络」或显式指定代理/节点并跟随出口匹配地区。"),
                 canAutoFix: false
             )
         }
@@ -441,7 +441,21 @@ enum StrictSignupPreflightAuditor {
                 canAutoFix: false
             )
         }
-        if !baseline.matchesEngine || baseline.relationship == .unverified {
+        let hasStagedWebKit = !(baseline.safariStagedWebKit?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let mappedVersion = baseline.mappedSafariVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let installedVersion = baseline.installedSafari?.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 无独立 Cryptex 覆盖时，若当前加载的系统 WebKit 映射到的发布系列与本机已装 Safari（含三段补丁号）一致，视为同源一致。
+        let isNativeAlignedWithoutCryptex: Bool = {
+            guard !hasStagedWebKit,
+                  baseline.matchesEngine,
+                  let mapped = mappedVersion, !mapped.isEmpty,
+                  let installed = installedVersion, !installed.isEmpty
+            else {
+                return false
+            }
+            return matchesReleaseFamily(mapped: mapped, installed: installed)
+        }()
+        if !baseline.matchesEngine || (baseline.relationship == .unverified && !isNativeAlignedWithoutCryptex) {
             return CheckItem(
                 id: .engineBaseline,
                 severity: .warning,
@@ -450,13 +464,25 @@ enum StrictSignupPreflightAuditor {
                 canAutoFix: false
             )
         }
+        let displayVersion = [baseline.selectedSafariVersion, installedVersion]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? "—"
         return CheckItem(
             id: .engineBaseline,
             severity: .pass,
             title: title,
-            detail: L10n.text("当前加载的 WebKit 内核与本机 Safari %@ 完全同源一致。", baseline.selectedSafariVersion ?? ""),
+            detail: L10n.text("当前加载的 WebKit 内核与本机 Safari %@ 完全同源一致。", displayVersion),
             canAutoFix: false
         )
+    }
+
+    private static func matchesReleaseFamily(mapped: String, installed: String) -> Bool {
+        if installed == mapped { return true }
+        let prefix = mapped + "."
+        guard installed.hasPrefix(prefix) else { return false }
+        let suffix = installed.dropFirst(prefix.count)
+        let segments = suffix.split(separator: ".", omittingEmptySubsequences: false)
+        return !segments.isEmpty && segments.allSatisfy { !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }
     }
 
     // MARK: - 辅助判定
@@ -600,9 +626,12 @@ struct StrictSignupAuditSheet: View {
         VStack(spacing: 0) {
             headerSection(report: currentReport)
             Divider()
+            geoProbeCard
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    geoProbeCard
                     if let fixNotice {
                         HStack(alignment: .center, spacing: 8) {
                             Image(systemName: "checkmark.circle.fill")
@@ -626,7 +655,7 @@ struct StrictSignupAuditSheet: View {
             Divider()
             footerSection(report: currentReport)
         }
-        .frame(width: 560, height: 560)
+        .frame(width: 560, height: 590)
         .onDisappear {
             probeTask?.cancel()
             probeTask = nil
@@ -802,9 +831,15 @@ struct StrictSignupAuditSheet: View {
                 timeZoneIdentifier: values.timeZoneSource == .custom ? values.timeZone : nil
             )
             probeTask = Task {
-                let result = await Task.detached(priority: .userInitiated) {
-                    LocalNetworkExitIPProber.probeGeo(for: service, preferOverseasFallback: preferOverseas)
-                }.value
+                let result = await CooperativePoolOffloader.run(
+                    on: CooperativePoolOffloader.userInitiatedQueue
+                ) { isCancelled in
+                    LocalNetworkExitIPProber.probeGeo(
+                        for: service,
+                        preferOverseasFallback: preferOverseas,
+                        isCancelled: isCancelled
+                    )
+                }
                 guard !Task.isCancelled else { return }
                 isProbingGeo = false
                 if let result {
@@ -825,9 +860,18 @@ struct StrictSignupAuditSheet: View {
         if values.outboundKind == .proxy, let proxy = values.proxyID.flatMap(model.proxy), proxy.upstream == nil {
             let password = (try? model.credentials.password(forKey: proxy.credentialKey)) ?? nil
             probeTask = Task {
-                let result = await Task.detached(priority: .userInitiated) {
-                    ProxyGeoResolver.resolve(proxy: proxy, password: password, nodeHint: nil, timeout: 5)
-                }.value
+                let result = await CooperativePoolOffloader.run(
+                    on: CooperativePoolOffloader.userInitiatedQueue
+                ) { isCancelled -> ProxyGeoResult? in
+                    guard !isCancelled() else { return nil }
+                    return ProxyGeoResolver.resolve(
+                        proxy: proxy,
+                        password: password,
+                        nodeHint: nil,
+                        timeout: 5,
+                        isCancelled: isCancelled
+                    )
+                }
                 guard !Task.isCancelled else { return }
                 isProbingGeo = false
                 // 仅采信真实经代理联网查到的 .lookup 结果，绝不把离线代理回退的 .nameHint 名称猜测当成实测通过。

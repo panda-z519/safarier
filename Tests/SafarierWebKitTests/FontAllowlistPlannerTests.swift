@@ -312,4 +312,316 @@ final class FontAllowlistPlannerTests: XCTestCase {
 
         XCTAssertFalse(Set(hostPlan(["th-TH"]).names).contains("PingFang SC"))
     }
+
+    // MARK: - S9 跨进程磁盘缓存、权限、自愈与测试目录隔离
+
+    private func posixPermissions(of url: URL) throws -> Int {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        return try XCTUnwrap((attributes[.posixPermissions] as? NSNumber)?.intValue)
+    }
+
+    private func withTemporarySafarierHome(_ body: (URL) throws -> Void) throws {
+        let tempHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SafarierHome-FontCache-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempHome, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempHome) }
+
+        let previous = ProcessInfo.processInfo.environment["SAFARIER_HOME"]
+        setenv("SAFARIER_HOME", tempHome.path, 1)
+        defer {
+            if let previous {
+                setenv("SAFARIER_HOME", previous, 1)
+            } else {
+                unsetenv("SAFARIER_HOME")
+            }
+        }
+        try body(tempHome)
+    }
+
+    func testS9_DefaultCacheWrites0700DirAnd0600FileAndSkipsFullScanOnHit() throws {
+        try withTemporarySafarierHome { tempHome in
+            FontAllowlistPlannerMetrics.reset()
+            let cacheFile = tempHome.appendingPathComponent("cache/font-allowlist-v1.json")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: cacheFile.path))
+
+            let first = FontAllowlistPlanner.plan(languages: ["en-US"])
+            XCTAssertEqual(FontAllowlistPlannerMetrics.fullScanCount, 1)
+            XCTAssertEqual(FontAllowlistPlannerMetrics.diskCacheHitCount, 0)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: cacheFile.path))
+            XCTAssertEqual(try posixPermissions(of: cacheFile.deletingLastPathComponent()), 0o700)
+            XCTAssertEqual(try posixPermissions(of: cacheFile), 0o600)
+
+            let second = FontAllowlistPlanner.plan(languages: ["en-US"])
+            XCTAssertEqual(second, first)
+            XCTAssertEqual(FontAllowlistPlannerMetrics.fullScanCount, 1, "二次命中缓存必须跳过全盘字体扫描")
+            XCTAssertEqual(FontAllowlistPlannerMetrics.diskCacheHitCount, 1)
+        }
+    }
+
+    func testS9_NormalizedLanguageOrderReusesCacheAndDifferentLanguagesCoexist() throws {
+        let fixture = try makeFixture()
+        let cacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FontCache-Order-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: cacheDir) }
+        let cacheURL = cacheDir.appendingPathComponent("cache/font-allowlist-v1.json")
+
+        FontAllowlistPlannerMetrics.reset()
+        let first = FontAllowlistPlanner.plan(
+            languages: ["zh-CN", "en-US"],
+            roots: [fixture.systemDir, fixture.assetRoot],
+            assetRoots: [fixture.assetRoot],
+            cacheURL: cacheURL
+        )
+        XCTAssertEqual(FontAllowlistPlannerMetrics.fullScanCount, 1)
+        XCTAssertEqual(FontAllowlistPlannerMetrics.diskCacheHitCount, 0)
+        XCTAssertEqual(try posixPermissions(of: cacheURL.deletingLastPathComponent()), 0o700)
+        XCTAssertEqual(try posixPermissions(of: cacheURL), 0o600)
+
+        // 语言标签顺序不同但规范化语言键集合相同，应直接命中缓存跳过扫描
+        let reordered = FontAllowlistPlanner.plan(
+            languages: ["en-US", "zh-CN"],
+            roots: [fixture.systemDir, fixture.assetRoot],
+            assetRoots: [fixture.assetRoot],
+            cacheURL: cacheURL
+        )
+        XCTAssertEqual(reordered, first)
+        XCTAssertEqual(FontAllowlistPlannerMetrics.fullScanCount, 1)
+        XCTAssertEqual(FontAllowlistPlannerMetrics.diskCacheHitCount, 1)
+
+        // 新增另一组语言，写回时合并共存而不覆盖前一组
+        let thai = FontAllowlistPlanner.plan(
+            languages: ["th-TH"],
+            roots: [fixture.systemDir, fixture.assetRoot],
+            assetRoots: [fixture.assetRoot],
+            cacheURL: cacheURL
+        )
+        XCTAssertEqual(FontAllowlistPlannerMetrics.fullScanCount, 2)
+
+        let cachedFirstAgain = FontAllowlistPlanner.plan(
+            languages: ["zh-CN", "en-US"],
+            roots: [fixture.systemDir, fixture.assetRoot],
+            assetRoots: [fixture.assetRoot],
+            cacheURL: cacheURL
+        )
+        let cachedThaiAgain = FontAllowlistPlanner.plan(
+            languages: ["th-TH"],
+            roots: [fixture.systemDir, fixture.assetRoot],
+            assetRoots: [fixture.assetRoot],
+            cacheURL: cacheURL
+        )
+        XCTAssertEqual(cachedFirstAgain, first)
+        XCTAssertEqual(cachedThaiAgain, thai)
+        XCTAssertEqual(FontAllowlistPlannerMetrics.fullScanCount, 2)
+        XCTAssertEqual(FontAllowlistPlannerMetrics.diskCacheHitCount, 3)
+    }
+
+    func testS9_ConcurrentReadsAndWritesMergeEntriesSafely() throws {
+        let fixture = try makeFixture()
+        let cacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FontCache-Concurrent-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: cacheDir) }
+        let cacheURL = cacheDir.appendingPathComponent("cache/font-allowlist-v1.json")
+
+        let languageSets: [[String]] = [
+            ["en-US"], ["zh-CN"], ["zh-TW"], ["ja-JP"], ["ko-KR"], ["th-TH"],
+        ]
+
+        FontAllowlistPlannerMetrics.reset()
+        DispatchQueue.concurrentPerform(iterations: languageSets.count) { index in
+            let result = FontAllowlistPlanner.plan(
+                languages: languageSets[index],
+                roots: [fixture.systemDir, fixture.assetRoot],
+                assetRoots: [fixture.assetRoot],
+                cacheURL: cacheURL
+            )
+            XCTAssertFalse(result.names.isEmpty)
+        }
+
+        XCTAssertEqual(try posixPermissions(of: cacheURL), 0o600)
+        let scanCountAfterConcurrent = FontAllowlistPlannerMetrics.fullScanCount
+        let hitCountBeforeVerify = FontAllowlistPlannerMetrics.diskCacheHitCount
+
+        // 全部 6 个不同语言键均已合并持久化，再读全部直接命中缓存
+        for languages in languageSets {
+            _ = FontAllowlistPlanner.plan(
+                languages: languages,
+                roots: [fixture.systemDir, fixture.assetRoot],
+                assetRoots: [fixture.assetRoot],
+                cacheURL: cacheURL
+            )
+        }
+        XCTAssertEqual(FontAllowlistPlannerMetrics.fullScanCount, scanCountAfterConcurrent)
+        XCTAssertEqual(FontAllowlistPlannerMetrics.diskCacheHitCount, hitCountBeforeVerify + languageSets.count)
+    }
+
+    func testS9_EvictsOldestEntriesBeyond32LanguageSets() throws {
+        let fixture = try makeFixture()
+        let cacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FontCache-Capacity-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: cacheDir) }
+        let cacheURL = cacheDir.appendingPathComponent("cache/font-allowlist-v1.json")
+
+        let tags = [
+            "en", "zh-CN", "zh-TW", "ja", "ko", "th", "fr", "de", "es", "it",
+            "pt", "ru", "ar", "hi", "vi", "id", "ms", "tr", "pl", "nl",
+            "sv", "da", "fi", "nb", "cs", "hu", "ro", "el", "uk", "he",
+            "bg", "hr", "sk", "sl", "lt",
+        ]
+        XCTAssertGreaterThan(tags.count, 32)
+
+        for tag in tags {
+            _ = FontAllowlistPlanner.plan(
+                languages: [tag],
+                roots: [fixture.systemDir, fixture.assetRoot],
+                assetRoots: [fixture.assetRoot],
+                cacheURL: cacheURL
+            )
+        }
+
+        let rawJSON = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(contentsOf: cacheURL)) as? [String: Any]
+        )
+        let entries = try XCTUnwrap(rawJSON["entries"] as? [String: Any])
+        XCTAssertEqual(entries.count, 32)
+
+        FontAllowlistPlannerMetrics.reset()
+        // 最近写入的条目应命中缓存；最先写入被淘汰的条目应触发重建
+        _ = FontAllowlistPlanner.plan(
+            languages: [tags.last!],
+            roots: [fixture.systemDir, fixture.assetRoot],
+            assetRoots: [fixture.assetRoot],
+            cacheURL: cacheURL
+        )
+        XCTAssertEqual(FontAllowlistPlannerMetrics.diskCacheHitCount, 1)
+        XCTAssertEqual(FontAllowlistPlannerMetrics.fullScanCount, 0)
+
+        _ = FontAllowlistPlanner.plan(
+            languages: [tags[0]],
+            roots: [fixture.systemDir, fixture.assetRoot],
+            assetRoots: [fixture.assetRoot],
+            cacheURL: cacheURL
+        )
+        XCTAssertEqual(FontAllowlistPlannerMetrics.fullScanCount, 1)
+    }
+
+    func testS9_DirectoryContentOrMtimeChangeInvalidatesAndRebuildsCache() throws {
+        let fixture = try makeFixture()
+        let cacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FontCache-Invalidate-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: cacheDir) }
+        let cacheURL = cacheDir.appendingPathComponent("cache/font-allowlist-v1.json")
+
+        FontAllowlistPlannerMetrics.reset()
+        let before = FontAllowlistPlanner.plan(
+            languages: ["en-US"],
+            roots: [fixture.systemDir, fixture.assetRoot],
+            assetRoots: [fixture.assetRoot],
+            cacheURL: cacheURL
+        )
+        XCTAssertTrue(Set(before.names).isDisjoint(with: fixture.krungthep.all))
+        XCTAssertEqual(FontAllowlistPlannerMetrics.fullScanCount, 1)
+
+        // 1. 仅修改字体根目录修改时间也必须触发重新扫描
+        Thread.sleep(forTimeInterval: 0.002)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(10)],
+            ofItemAtPath: fixture.systemDir
+        )
+        _ = FontAllowlistPlanner.plan(
+            languages: ["en-US"],
+            roots: [fixture.systemDir, fixture.assetRoot],
+            assetRoots: [fixture.assetRoot],
+            cacheURL: cacheURL
+        )
+        XCTAssertEqual(FontAllowlistPlannerMetrics.fullScanCount, 2)
+
+        // 2. 更新资产 Info.plist 将前提改为包含 en，缓存必须立即感知内容变化并重建白名单
+        Thread.sleep(forTimeInterval: 0.002)
+        let infoPlistURL = URL(fileURLWithPath: fixture.assetRoot).appendingPathComponent("cjk.asset/Info.plist")
+        let updatedPlist = try PropertyListSerialization.data(
+            fromPropertyList: ["MobileAssetProperties": ["Prerequisite": ["en"]]],
+            format: .xml,
+            options: 0
+        )
+        try updatedPlist.write(to: infoPlistURL)
+
+        let after = FontAllowlistPlanner.plan(
+            languages: ["en-US"],
+            roots: [fixture.systemDir, fixture.assetRoot],
+            assetRoots: [fixture.assetRoot],
+            cacheURL: cacheURL
+        )
+        XCTAssertEqual(FontAllowlistPlannerMetrics.fullScanCount, 3)
+        XCTAssertTrue(Set(after.names).isSuperset(of: fixture.krungthep.all))
+    }
+
+    func testS9_CorruptedCacheFileHealsAutomaticallyAndReadOnlyPathDegradesSafely() throws {
+        let fixture = try makeFixture()
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FontCache-Heal-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: base) }
+        let cacheURL = base.appendingPathComponent("cache/font-allowlist-v1.json")
+
+        try FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("{corrupted-json!!!".utf8).write(to: cacheURL)
+
+        FontAllowlistPlannerMetrics.reset()
+        let healed = FontAllowlistPlanner.plan(
+            languages: ["en-US"],
+            roots: [fixture.systemDir, fixture.assetRoot],
+            assetRoots: [fixture.assetRoot],
+            cacheURL: cacheURL
+        )
+        XCTAssertEqual(FontAllowlistPlannerMetrics.fullScanCount, 1)
+        XCTAssertFalse(healed.isNoOp)
+        XCTAssertEqual(try posixPermissions(of: cacheURL), 0o600)
+
+        // 自愈写入后第二次应命中缓存
+        let hit = FontAllowlistPlanner.plan(
+            languages: ["en-US"],
+            roots: [fixture.systemDir, fixture.assetRoot],
+            assetRoots: [fixture.assetRoot],
+            cacheURL: cacheURL
+        )
+        XCTAssertEqual(hit, healed)
+        XCTAssertEqual(FontAllowlistPlannerMetrics.fullScanCount, 1)
+        XCTAssertEqual(FontAllowlistPlannerMetrics.diskCacheHitCount, 1)
+
+        // 不可写缓存路径（路径中间遇到普通文件而非目录）绝不抛异常也不阻断返回结果
+        let blockingFile = base.appendingPathComponent("not-a-directory")
+        try Data("lock".utf8).write(to: blockingFile)
+        let unwriteableCache = blockingFile.appendingPathComponent("cache/font-allowlist-v1.json")
+        let fallback = FontAllowlistPlanner.plan(
+            languages: ["en-US"],
+            roots: [fixture.systemDir, fixture.assetRoot],
+            assetRoots: [fixture.assetRoot],
+            cacheURL: unwriteableCache
+        )
+        XCTAssertEqual(fallback, healed)
+    }
+
+    func testS9_CustomRootsAndAssetRootsBypassDefaultDiskCache() throws {
+        let fixture = try makeFixture()
+        try withTemporarySafarierHome { tempHome in
+            let defaultCacheFile = tempHome.appendingPathComponent("cache/font-allowlist-v1.json")
+            FontAllowlistPlannerMetrics.reset()
+
+            let plan1 = FontAllowlistPlanner.plan(
+                languages: ["en-US"],
+                roots: [fixture.systemDir, fixture.assetRoot],
+                assetRoots: [fixture.assetRoot]
+            )
+            let plan2 = FontAllowlistPlanner.plan(
+                languages: ["en-US"],
+                roots: [fixture.systemDir, fixture.assetRoot],
+                assetRoots: [fixture.assetRoot]
+            )
+
+            XCTAssertEqual(plan1, plan2)
+            XCTAssertEqual(FontAllowlistPlannerMetrics.fullScanCount, 2, "自定义目录不应读写默认磁盘缓存")
+            XCTAssertEqual(FontAllowlistPlannerMetrics.diskCacheHitCount, 0)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: defaultCacheFile.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: defaultCacheFile.deletingLastPathComponent().path))
+        }
+    }
 }

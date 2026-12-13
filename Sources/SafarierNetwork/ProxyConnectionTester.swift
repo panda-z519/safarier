@@ -56,21 +56,30 @@ public enum ProxyConnectionTester {
     /// 测试可注入本地 HTTPS 服务和专用 CA；产品入口始终使用系统证书校验和固定测试目标。
     static func check(proxy: ProxySettings, password: String?, target: URL, certificate: URL?, timeout: TimeInterval) async throws -> ProxyConnectionResult {
         guard proxy.upstream == nil else { throw ProxyChainError.unresolvedChain }
-        let worker = Task.detached {
-            try run(proxy: proxy, password: password, target: target, certificate: certificate, timeout: timeout)
-        }
-        return try await withTaskCancellationHandler {
-            try await worker.value
-        } onCancel: {
-            worker.cancel()
+        return try await CooperativePoolOffloader.run { isCancelled in
+            try run(
+                proxy: proxy,
+                password: password,
+                target: target,
+                certificate: certificate,
+                timeout: timeout,
+                isCancelled: isCancelled
+            )
         }
     }
 
-    private static func run(proxy: ProxySettings, password: String?, target: URL, certificate: URL?, timeout: TimeInterval) throws -> ProxyConnectionResult {
+    private static func run(
+        proxy: ProxySettings,
+        password: String?,
+        target: URL,
+        certificate: URL?,
+        timeout: TimeInterval,
+        isCancelled: () -> Bool
+    ) throws -> ProxyConnectionResult {
         try proxy.validate()
         if proxy.username?.isEmpty == false, password == nil { throw ProxyConnectionError.missingPassword }
         guard target.scheme == "https" else { throw ProxyConnectionError.invalidResponse }
-        try Task.checkCancellation()
+        if isCancelled() { throw CancellationError() }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("safarier-proxy-test-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -80,9 +89,12 @@ public enum ProxyConnectionTester {
             throw CocoaError(.fileWriteUnknown)
         }
         let output = try FileHandle(forWritingTo: metricsURL)
-        defer { try? output.close() }
+        var outputClosed = false
         let input = Pipe()
-        defer { try? input.fileHandleForReading.close() }
+        let inputReadHandle = input.fileHandleForReading
+        let inputWriteHandle = input.fileHandleForWriting
+        var inputReadClosed = false
+        var inputWriteClosed = false
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
         var arguments = [
@@ -97,22 +109,43 @@ public enum ProxyConnectionTester {
         process.standardOutput = output
         // 不显示 curl 原始错误，避免服务端响应或代理地址泄露认证信息。
         process.standardError = FileHandle.nullDevice
-        try process.run()
+        var processStarted = false
         defer {
-            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-            process.waitUntilExit()
+            if processStarted {
+                if process.isRunning, process.processIdentifier > 0 {
+                    kill(process.processIdentifier, SIGKILL)
+                }
+                process.waitUntilExit()
+            }
+            if !inputWriteClosed { try? inputWriteHandle.close() }
+            if !inputReadClosed { try? inputReadHandle.close() }
+            if !outputClosed { try? output.close() }
         }
-        guard ProxyGeoResolver.writeConfig(Data(ProxyGeoResolver.curlConfig(url: target.absoluteString, proxy: proxy, password: password).utf8), to: input.fileHandleForWriting) else {
+        try process.run()
+        processStarted = true
+        inputReadClosed = true
+        try? inputReadHandle.close()
+        outputClosed = true
+        try? output.close()
+
+        let wroteConfig = ProxyGeoResolver.writeConfig(
+            Data(ProxyGeoResolver.curlConfig(url: target.absoluteString, proxy: proxy, password: password).utf8),
+            to: inputWriteHandle
+        )
+        inputWriteClosed = true
+        guard wroteConfig else {
             throw ProxyConnectionError.connection
         }
-        let deadline = Date().addingTimeInterval(timeout + 2)
+        let deadline = BoundedPipeSubprocessRunner.makeDeadline(timeout: timeout + 2)
         while process.isRunning {
-            try Task.checkCancellation()
-            guard Date() < deadline else { throw ProxyConnectionError.timeout }
-            Thread.sleep(forTimeInterval: 0.05)
+            if isCancelled() { throw CancellationError() }
+            guard BoundedPipeSubprocessRunner.remainingMilliseconds(until: deadline) != nil else {
+                throw ProxyConnectionError.timeout
+            }
+            usleep(25_000)
         }
         process.waitUntilExit()
-        try Task.checkCancellation()
+        if isCancelled() { throw CancellationError() }
         return try readResult(exitCode: process.terminationStatus, metricsURL: metricsURL, bodyURL: bodyURL)
     }
 

@@ -200,7 +200,7 @@ extension ManagerCLI {
         guard case .direct(true, let pinned) = profile.outbound else { return false }
         let snap = snapshot ?? localNetworkSnapshotProvider()
         let resolution = LocalNetworkInterfaceResolver.evaluate(from: snap, pinned: pinned)
-        return resolution.isIsolatedFromPrimary || (snap.hasActiveTunnel && resolution.onlineService != nil)
+        return resolution.isIsolatedFromPrimary || (snap.hasActiveProxyOrTunnel && resolution.onlineService != nil)
     }
 
     static func createProfile(_ workspace: SafarierWorkspace, _ args: ParsedArguments) throws -> Int32 {

@@ -106,19 +106,28 @@ public enum LocalNetworkExitIPProber {
         public let path: String
         public let port: UInt16
         public let format: GeoResponseFormat
+        public let useTLS: Bool
 
-        public init(host: String, path: String, port: UInt16 = 80, format: GeoResponseFormat) {
+        public init(
+            host: String,
+            path: String,
+            port: UInt16 = 80,
+            format: GeoResponseFormat,
+            useTLS: Bool = false
+        ) {
             self.host = host
             self.path = path
             self.port = port
             self.format = format
+            self.useTLS = useTLS
         }
     }
 
-    /// 绑定物理网卡探测出口国家/时区的默认端点：优先返回准确时区的 `api.ip.sb/geoip`，回退到稳定支持 HTTP 80 的 Cloudflare trace。
+    /// 绑定物理网卡探测出口国家/时区的默认端点：优先走 HTTPS 443 获取精确城市级时区，失败再顺延回退 Cloudflare HTTPS 与 HTTP 80。
     public static let defaultGeoEndpoints: [GeoEndpoint] = [
-        GeoEndpoint(host: "api.ip.sb", path: "/geoip", format: .ipsbGeoJSON),
-        GeoEndpoint(host: "www.cloudflare.com", path: "/cdn-cgi/trace", format: .cloudflareTrace),
+        GeoEndpoint(host: "api.ip.sb", path: "/geoip", port: 443, format: .ipsbGeoJSON, useTLS: true),
+        GeoEndpoint(host: "www.cloudflare.com", path: "/cdn-cgi/trace", port: 443, format: .cloudflareTrace, useTLS: true),
+        GeoEndpoint(host: "www.cloudflare.com", path: "/cdn-cgi/trace", port: 80, format: .cloudflareTrace, useTLS: false),
     ]
 
     public static let defaultDNSTimeout: TimeInterval = 0.6
@@ -261,17 +270,6 @@ public enum LocalNetworkExitIPProber {
                 isCancelled: isCancelled
             )
         }
-        let resolvedHTTPFetch: BoundHTTPFetch = httpFetch ?? { ip, port, host, path, interfaceName, timeout in
-            LocalNetworkExitIPProber.httpGetBoundIPv4(
-                ipAddress: ip,
-                port: port,
-                host: host,
-                path: path,
-                interfaceName: interfaceName,
-                timeout: timeout,
-                isCancelled: isCancelled
-            )
-        }
         var preferredDNSOrder = dnsCandidates
 
         for endpoint in endpoints {
@@ -291,14 +289,38 @@ public enum LocalNetworkExitIPProber {
             }
             guard let targetIP = resolvedIP else { continue }
             if isCancelled() { return nil }
-            guard let rawResponse = resolvedHTTPFetch(
-                targetIP,
-                endpoint.port,
-                endpoint.host,
-                endpoint.path,
-                interfaceName,
-                safeEndpointTimeout
-            ) else {
+            let rawResponse: String?
+            if let httpFetch {
+                rawResponse = httpFetch(
+                    targetIP,
+                    endpoint.port,
+                    endpoint.host,
+                    endpoint.path,
+                    interfaceName,
+                    safeEndpointTimeout
+                )
+            } else if endpoint.useTLS {
+                rawResponse = httpsGetBoundIPv4ViaCurl(
+                    ipAddress: targetIP,
+                    port: endpoint.port,
+                    host: endpoint.host,
+                    path: endpoint.path,
+                    interfaceName: interfaceName,
+                    timeout: safeEndpointTimeout,
+                    isCancelled: isCancelled
+                )
+            } else {
+                rawResponse = httpGetBoundIPv4(
+                    ipAddress: targetIP,
+                    port: endpoint.port,
+                    host: endpoint.host,
+                    path: endpoint.path,
+                    interfaceName: interfaceName,
+                    timeout: safeEndpointTimeout,
+                    isCancelled: isCancelled
+                )
+            }
+            guard let rawResponse else {
                 continue
             }
             if let result = parseGeoHTTPResponse(rawResponse, format: endpoint.format, sourceHost: endpoint.host) {
@@ -845,6 +867,96 @@ public enum LocalNetworkExitIPProber {
         return String(data: responseData, encoding: .utf8) ?? String(decoding: responseData, as: UTF8.self)
     }
 
+    // MARK: - 绑定物理网卡的 HTTPS GET（借助系统 curl + --resolve 绕过系统代理与 Fake-IP）
+
+    static func buildBoundHTTPSArguments(
+        ipAddress: String,
+        port: UInt16 = 443,
+        host: String,
+        path: String,
+        interfaceName: String,
+        timeout: TimeInterval = defaultEndpointTimeout
+    ) -> [String]? {
+        let trimmedIP = ipAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedInterface = interfaceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard port > 0,
+              isPublicIPv4(trimmedIP),
+              !trimmedInterface.isEmpty,
+              !LocalNetworkInterfaceResolver.isVirtualInterface(trimmedInterface),
+              let firstIF = trimmedInterface.first,
+              firstIF.isASCII && (firstIF.isLetter || firstIF.isNumber),
+              trimmedInterface.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }),
+              !trimmedHost.isEmpty,
+              trimmedHost.count <= 253,
+              let firstHost = trimmedHost.first,
+              firstHost.isASCII && (firstHost.isLetter || firstHost.isNumber),
+              trimmedHost.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") }),
+              !path.isEmpty,
+              path.utf8.allSatisfy({ $0 > 0x20 && $0 < 0x7F && $0 != UInt8(ascii: "#") && $0 != UInt8(ascii: "\\") }) else {
+            return nil
+        }
+        let normalizedPath = path.hasPrefix("/") ? path : "/\(path)"
+        let safeTimeout = clampedTimeout(timeout, fallback: defaultEndpointTimeout)
+        let timeoutText = String(format: "%.2f", max(0.1, safeTimeout))
+        let url = port == 443
+            ? "https://\(trimmedHost)\(normalizedPath)"
+            : "https://\(trimmedHost):\(port)\(normalizedPath)"
+        return [
+            "-q",
+            "--http1.1",
+            "--raw",
+            "--globoff",
+            "--ipv4",
+            "--noproxy", "*",
+            "--interface", trimmedInterface,
+            "--resolve", "\(trimmedHost):\(port):\(trimmedIP)",
+            "--connect-timeout", timeoutText,
+            "--max-time", timeoutText,
+            "--max-filesize", "\(maxHTTPResponseBytes)",
+            "--user-agent", "Safarier/1.0",
+            "-sS", "-i",
+            url,
+        ]
+    }
+
+    /// 经由系统 `/usr/bin/curl` 绑定目标物理网卡并强制 `--resolve` 指向已解析的公网 IPv4 发起 HTTPS GET，
+    /// 兼具完整系统 TLS SNI / 证书校验与绕过 Clash Fake-IP / 系统代理的能力；失败直接返回 `nil` 由外层端点列表顺延回退。
+    public static func httpsGetBoundIPv4ViaCurl(
+        ipAddress: String,
+        port: UInt16 = 443,
+        host: String,
+        path: String,
+        interfaceName: String,
+        timeout: TimeInterval = defaultEndpointTimeout,
+        isCancelled: @Sendable () -> Bool = { Task.isCancelled }
+    ) -> String? {
+        let trimmedInterface = interfaceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard if_nametoindex(trimmedInterface) != 0,
+              let arguments = buildBoundHTTPSArguments(
+                ipAddress: ipAddress,
+                port: port,
+                host: host,
+                path: path,
+                interfaceName: trimmedInterface,
+                timeout: timeout
+              ) else {
+            return nil
+        }
+
+        let timeout = clampedTimeout(timeout, fallback: defaultEndpointTimeout) + 0.3
+        guard let responseData = BoundedPipeSubprocessRunner.run(
+            arguments: arguments,
+            maxBytes: maxHTTPResponseBytes,
+            timeout: timeout,
+            isCancelled: isCancelled
+        ),
+              !responseData.isEmpty else {
+            return nil
+        }
+        return String(data: responseData, encoding: .utf8) ?? String(decoding: responseData, as: UTF8.self)
+    }
+
     private static func waitForSocketReady(
         fd: Int32,
         events: Int16,
@@ -867,16 +979,10 @@ public enum LocalNetworkExitIPProber {
     }
 
     private static func makeDeadline(timeout: TimeInterval) -> UInt64 {
-        let timeoutMs = UInt64((timeout * 1000.0).rounded(.up))
-        let timeoutNs = timeoutMs * 1_000_000
-        let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-        let (deadline, overflow) = now.addingReportingOverflow(timeoutNs)
-        return overflow ? UInt64.max : deadline
+        BoundedPipeSubprocessRunner.makeDeadline(timeout: timeout)
     }
 
     private static func remainingMilliseconds(until deadline: UInt64) -> Int32? {
-        let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-        guard now < deadline else { return nil }
-        return Int32(max(1, min(UInt64(Int32.max), (deadline - now + 999_999) / 1_000_000)))
+        BoundedPipeSubprocessRunner.remainingMilliseconds(until: deadline)
     }
 }

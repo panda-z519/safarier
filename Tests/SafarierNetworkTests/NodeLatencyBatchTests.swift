@@ -166,6 +166,54 @@ final class NodeLatencyBatchTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: fixture.root.appendingPathComponent("target-requests")), before)
     }
 
+    func testParallelMaxArgumentCapsAt512AndPreservesSmallerBatches() {
+        XCTAssertEqual(ProxyConnectionTester.maxParallelCurlRequests, 512)
+        XCTAssertEqual(ProxyConnectionTester.parallelMaxArgument(forNodeCount: 1), 1)
+        XCTAssertEqual(ProxyConnectionTester.parallelMaxArgument(forNodeCount: 226), 226)
+        XCTAssertEqual(ProxyConnectionTester.parallelMaxArgument(forNodeCount: 512), 512)
+        XCTAssertEqual(ProxyConnectionTester.parallelMaxArgument(forNodeCount: 800), 512)
+    }
+
+    func testMieruConcurrencyIsBoundedToMaxEightWorkers() async throws {
+        XCTAssertEqual(ProxyConnectionTester.maxConcurrentMieruTests, 8)
+        let mieruNodes = (0..<20).map { index in
+            SubscriptionNode(
+                name: "Mieru \(index)",
+                type: .mieru,
+                server: "127.0.0.1",
+                serverPort: 20_000 + index,
+                username: "u",
+                password: "p",
+                transport: "TCP"
+            )
+        }
+        let tracker = ConcurrencyTracker()
+        let results = Results()
+        try await ProxyConnectionTester.checkMieruNodes(
+            mieruNodes,
+            maxConcurrent: ProxyConnectionTester.maxConcurrentMieruTests,
+            using: { _ in
+                await tracker.enter()
+                do {
+                    try await Task.sleep(for: .milliseconds(40))
+                    await tracker.exit()
+                    return ProxyConnectionResult(exitIP: "203.0.113.7", duration: 0.04)
+                } catch {
+                    await tracker.exit()
+                    throw error
+                }
+            },
+            update: { id, result in
+                await results.append(id, result)
+            }
+        )
+        let peak = await tracker.peak
+        let values = await results.values
+        XCTAssertGreaterThan(peak, 1)
+        XCTAssertLessThanOrEqual(peak, 8)
+        XCTAssertEqual(values.count, mieruNodes.count)
+    }
+
     private func waitForRequests(_ count: Int, fixture: HTTPSProxyFixture) async throws {
         let deadline = Date().addingTimeInterval(4)
         var actual = 0
@@ -176,6 +224,20 @@ final class NodeLatencyBatchTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertEqual(actual, count, "All requests must start while earlier requests are still waiting")
+    }
+
+    private actor ConcurrencyTracker {
+        private var current = 0
+        private(set) var peak = 0
+
+        func enter() {
+            current += 1
+            if current > peak { peak = current }
+        }
+
+        func exit() {
+            current -= 1
+        }
     }
 
     private actor Results {

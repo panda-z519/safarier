@@ -72,7 +72,7 @@
 "Agent 返回了空响应" = "The agent returned an empty response";
 "Apple Pay 银行卡状态披露" = "Apple Pay card status disclosure";
 "Canvas / WebGL / Audio 动态噪声已启用" = "Canvas / WebGL / Audio noise enabled";
-"Canvas / WebGL / Audio 动态噪声（标准模式）" = "Canvas / WebGL / Audio noise (standard mode)";
+"已关闭防指纹加噪（标准 Safari 一致性）" = "Anti-fingerprinting noise disabled (standard Safari consistency)";
 "Clash 订阅格式错误，或 Hysteria2 节点字段不完整。" = "The Clash subscription is malformed, or a Hysteria2 node is missing fields.";
 "Cookie、登录状态、本地存储、缓存和浏览历史都已删除，环境配置保留。" = "Cookies, sign-in state, local storage, cache, and browsing history were deleted; the profile configuration is kept.";
 "Cookie、登录状态和缓存保存在磁盘，下次启动还在" = "Cookies, sign-in state, and cache are stored on disk and survive the next launch";
@@ -372,6 +372,7 @@
 "已添加「%@」" = "“%@” Added";
 "已清理「%@」" = "“%@” Cleaned";
 "已生效" = "Active";
+"已关闭" = "Off";
 "已经有相同 ID 的记录。" = "A record with the same ID already exists.";
 "已自动保存当前打开的标签页与登录状态，下次可在「历史记录」中一键恢复。" = "Open tabs and sign-in state were saved automatically. You can restore them from History at any time.";
 "已被删除的代理（%@）" = "Deleted proxy (%@)";
@@ -655,6 +656,7 @@
 "缩小文本" = "Zoom Text Out";
 "缩放" = "Zoom";
 "缺少 %@" = "Missing %@";
+"代理或 DNS 解析失败，请检查网络或刷新重试" = "Proxy or DNS resolution failed; check your network or try reloading";
 "网址无效" = "Invalid address";
 "网址无效：需要 http / https 网页地址" = "Invalid address. Enter an http or https page address.";
 "网址，例如 example.com" = "Address, e.g. example.com";
@@ -1528,7 +1530,7 @@
 "当前找不到可用的物理网络接口" = "No available physical network interface found";
 "启动时将严格拦截，绝不会偷偷切回主网或代理软件。请先连接目标网络后点击右侧刷新按钮。" = "Launch will be strictly blocked and will never fall back to the primary network or proxy apps. Connect the target network and click Refresh.";
 "请先连接 Wi-Fi 或有线网卡，再点击右侧刷新按钮重试。" = "Connect Wi-Fi or Ethernet first, then click Refresh to try again.";
-"检测到本机运行虚拟隧道（如 Clash TUN），网页 WebRTC 的 UDP 流量默认不走代理；建议关闭 WebRTC 防止出口分裂。" = "An active virtual tunnel (such as Clash TUN) was detected. WebRTC UDP traffic bypasses browser proxies by default; disable WebRTC to prevent split egress.";
+"检测到本机运行虚拟隧道（如 Clash TUN）或系统代理，网页 WebRTC 的 UDP 流量默认不走代理；建议关闭 WebRTC 防止出口分裂。" = "An active virtual tunnel (such as Clash TUN) or system proxy was detected. WebRTC UDP traffic bypasses browser proxies by default; disable WebRTC to prevent split egress.";
 "一键关闭 WebRTC" = "Disable WebRTC";
 "当前快照：所选网卡离线，点击启动将实时复检" = "Last snapshot: selected interface offline (will re-check on launch)";
 "--local-interface 不能为空，请传入 auto、none、物理接口名（如 en0）、展示名或网络服务 ID" = "--local-interface cannot be empty; pass auto, none, a physical interface name (e.g. en0), display name, or network service ID";
@@ -2094,7 +2096,7 @@
 "--ignore-global-extensions 和 --inherit-global-extensions 不能同时使用" = "--ignore-global-extensions and --inherit-global-extensions cannot be used together";
 "强风控注册 / 支付兼容选项（profile create/update）：--disable-itp / --enable-itp（开关智能防跟踪 ITP）、--allow-popups / --no-allow-popups（允许异步自动弹窗）、--ignore-global-extensions / --inherit-global-extensions（忽略全局扩展）、--strict-signup-preset（一键套用强风控注册配置）。" = "Strict signup / payment compatibility flags (profile create/update): --disable-itp / --enable-itp (toggle Intelligent Tracking Prevention), --allow-popups / --no-allow-popups (allow async automatic popups), --ignore-global-extensions / --inherit-global-extensions (ignore global extensions), --strict-signup-preset (apply the strict signup compatibility preset).";
 "已锁定副网卡与主网「%@」隔离，网页 WebRTC 的 UDP 流量仍会走系统默认路由并暴露主网 IP；建议关闭 WebRTC 防止出口分裂。" = "Pinned to a secondary NIC isolated from primary “%@”. WebRTC UDP traffic still uses the system default route and can expose the primary IP; disable WebRTC to prevent split egress.";
-"已锁定副网卡与主网「%@」隔离且检测到虚拟隧道，网页 WebRTC 的 UDP 流量默认不走代理；建议关闭 WebRTC 防止出口分裂。" = "Pinned to a secondary NIC isolated from primary “%@” while a virtual tunnel is active. WebRTC UDP traffic bypasses the proxy by default; disable WebRTC to prevent split egress.";
+"已锁定副网卡与主网「%@」隔离且检测到虚拟隧道或系统代理，网页 WebRTC 的 UDP 流量默认不走代理；建议关闭 WebRTC 防止出口分裂。" = "Pinned to a secondary NIC isolated from primary “%@” while a virtual tunnel or system proxy is active. WebRTC UDP traffic bypasses the proxy by default; disable WebRTC to prevent split egress.";
 "已适配" = "Applied";
 "一键套用" = "Apply Preset";
 "强风控注册 / 支付兼容" = "Strict Signup / Payment Compatibility";
@@ -2157,10 +2159,10 @@
 "未关闭智能防跟踪（ITP），第三方支付与 3DS 验证 iframe 容易丢失 Cookie" = "Intelligent Tracking Prevention (ITP) is still on, which can drop cookies in third-party payment and 3DS iframes";
 "已关闭高级隐私保护与智能防跟踪（ITP），第三方验证帧与风控采样保持原生一致。" = "Advanced Privacy Protection and ITP are disabled so third-party verification frames and risk telemetry stay consistent.";
 "WebRTC 与出口链路一致性" = "WebRTC & Egress Alignment";
-"当前使用代理、副网卡隔离或本机存在虚拟隧道，未关闭 WebRTC 时 UDP 流量可能绕过目标出口造成 IP 分裂。" = "With a proxy, isolated secondary NIC, or active virtual tunnel, leaving WebRTC enabled can leak UDP traffic outside the target egress and split IPs.";
-"检测到本机运行虚拟隧道（如 Clash TUN），建议关闭 WebRTC 防止真实出口与代理出口同时暴露。" = "An active virtual tunnel (such as Clash TUN) was detected. Disable WebRTC to prevent exposing both real and proxied exits.";
+"当前使用代理、副网卡隔离或本机存在虚拟隧道 / 系统代理，未关闭 WebRTC 时 UDP 流量可能绕过目标出口造成 IP 分裂。" = "With a proxy, isolated secondary NIC, or active virtual tunnel / system proxy, leaving WebRTC enabled can leak UDP traffic outside the target egress and split IPs.";
+"检测到本机运行虚拟隧道（如 Clash TUN）或系统代理，建议关闭 WebRTC 防止真实出口与代理出口同时暴露。" = "An active virtual tunnel (such as Clash TUN) or system proxy was detected. Disable WebRTC to prevent exposing both real and proxied exits.";
 "已关闭 WebRTC，避免 UDP 直连泄露真实出口或局域网地址。" = "WebRTC is disabled to prevent direct UDP traffic from leaking real egress or LAN addresses.";
-"当前为普通直连且未检测到活跃虚拟隧道，WebRTC 出口与网页出口一致。" = "Plain direct mode with no active virtual tunnel detected; WebRTC and web traffic share the same egress.";
+"当前为普通直连且未检测到活跃虚拟隧道或系统代理，WebRTC 出口与网页出口一致。" = "Plain direct mode with no active virtual tunnel or system proxy detected; WebRTC and web traffic share the same egress.";
 "自动弹窗与全局扩展干扰" = "Automatic Popups & Global Extensions";
 "本环境将继承全局高风险扩展（%@），极易拦截风控脚本或支付校验，建议开启「忽略全局启用的扩展」。" = "This profile will inherit high-risk global extensions (%@) that can break risk scripts or payment checks. Enable “Ignore Globally Enabled Extensions”.";
 "尚未允许网页自动弹窗，可能拦截银行 3DS 验证窗口" = "Automatic popups are disabled and may block bank 3DS verification windows";
@@ -2170,7 +2172,7 @@
 "实测出口国家为 %@（推荐时区 %@），与当前配置的语言或时区跨国不一致，极易触发地区风控。可一键对齐。" = "Probed exit country is %@ (recommended time zone %@), which conflicts with the current language or time zone and can trigger regional risk checks. Auto-fix aligns them.";
 "出口地区已一致，但未开启「引擎层时区同步」，网页 JavaScript 可能仍读到系统时区。" = "Exit country matches, but Engine-Level Time Zone Sync is off, so JavaScript may still read the system time zone.";
 "已通过出口实测（%@ / %@），语言、时区与出口地理保持一致。" = "Verified against live exit probe (%@ / %@): language, time zone, and exit geography are aligned.";
-"当前为普通直连且宿主机存在虚拟隧道，实际出口受外部代理规则影响；建议改用「强制使用本机网络」或显式指定代理/节点并跟随出口匹配地区。" = "Plain direct mode with an active host tunnel means egress depends on external routing rules. Prefer “Force Local Network” or an explicit proxy/node with Follow Exit enabled.";
+"当前为普通直连且宿主机存在虚拟隧道或系统代理，实际出口受外部代理规则影响；建议改用「强制使用本机网络」或显式指定代理/节点并跟随出口匹配地区。" = "Plain direct mode with an active host tunnel or system proxy means egress depends on external routing rules. Prefer “Force Local Network” or an explicit proxy/node with Follow Exit enabled.";
 "已设置自定义时区，但未开启「引擎层时区同步」，建议开启以确保网页与 Worker 时区一致。" = "Custom time zone is set without Engine-Level Time Zone Sync. Enable it so pages and Workers see the same time zone.";
 "自定义语言地区（%@）与自定义时区所属国家（%@）不一致，建议统一到出口所在国家。" = "Custom language region (%@) does not match custom time zone country (%@). Align both with the exit country.";
 "当前出站支持按出口 IP 自动对齐地区，建议将语言与时区设为「跟随出口」，启动时自动同步国家与时区。" = "This outbound supports automatic exit-IP region alignment. Set language and time zone to “Follow Exit” to sync automatically on launch.";

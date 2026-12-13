@@ -43,13 +43,20 @@ enum RunnerMain {
             case .direct(let bypassSystemProxy, let pinnedInterface):
                 if bypassSystemProxy {
                     let relaunchedGeo = ProxyGeoResult(relaunchedFrom: ProcessInfo.processInfo.environment)
-                    let effectiveTimeZoneForDNS = profile.followProxyTimeZone
-                        ? (relaunchedGeo?.timeZoneIdentifier ?? profile.timeZoneIdentifier)
-                        : profile.timeZoneIdentifier
                     let effectiveLanguagesForDNS = profile.resolvedLanguages(
                         proxyLanguages: relaunchedGeo?.languages,
                         proxyTimeZone: relaunchedGeo?.timeZoneIdentifier
                     )
+                    let effectiveTimeZoneForDNS: String? = {
+                        if profile.followProxyTimeZone {
+                            if let tz = relaunchedGeo?.timeZoneIdentifier ?? profile.timeZoneIdentifier {
+                                return tz
+                            }
+                            // 仅当既未拿到出口/自定义时区，也未显式指定语言时，才参考宿主机时区避免覆盖用户语言设置。
+                            return effectiveLanguagesForDNS.isEmpty ? TimeZone.current.identifier : nil
+                        }
+                        return profile.timeZoneIdentifier
+                    }()
                     let preferOverseasDNS = LocalNetworkInterfaceResolver.shouldPreferOverseasFallbackDNS(
                         languages: effectiveLanguagesForDNS,
                         timeZoneIdentifier: effectiveTimeZoneForDNS
@@ -159,6 +166,9 @@ enum RunnerMain {
                     ]
                     if profile.followProxyTimeZone {
                         effectiveProfile.timeZoneIdentifier = resolved.timeZoneIdentifier
+                        setenv("TZ", resolved.timeZoneIdentifier, 1)
+                        tzset()
+                        NSTimeZone.resetSystemTimeZone()
                         spiFeatures.insert(.engineTimeZone)
                     }
                 } else {
