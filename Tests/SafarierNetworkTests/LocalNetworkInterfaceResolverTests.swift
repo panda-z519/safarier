@@ -589,4 +589,55 @@ final class LocalNetworkInterfaceResolverTests: XCTestCase {
         let offline = NetworkServiceState(id: "svc-off", interfaceName: "en0", displayName: "Wi-Fi", kind: .wifi, ipv4Addresses: [])
         XCTAssertNil(LocalNetworkExitIPProber.probeGeo(for: offline, dnsLookup: { _, _, _, _ in XCTFail("离线不应探测"); return [] }))
     }
+
+    func testDefaultProbeTimeoutAndSystemProxyDetection() {
+        XCTAssertEqual(LocalNetworkDNSProber.defaultProbeTimeout, 0.45, accuracy: 0.001)
+
+        XCTAssertFalse(LocalNetworkInterfaceResolver.hasActiveSystemProxy(in: nil))
+        XCTAssertFalse(LocalNetworkInterfaceResolver.hasActiveSystemProxy(in: ["HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0]))
+        XCTAssertTrue(LocalNetworkInterfaceResolver.hasActiveSystemProxy(in: ["HTTPEnable": 1]))
+        XCTAssertTrue(LocalNetworkInterfaceResolver.hasActiveSystemProxy(in: ["HTTPSEnable": true]))
+        XCTAssertTrue(LocalNetworkInterfaceResolver.hasActiveSystemProxy(in: ["SOCKSEnable": "1"]))
+        XCTAssertTrue(LocalNetworkInterfaceResolver.hasActiveSystemProxy(in: ["ProxyAutoConfigEnable": 1]))
+
+        let proxyOnly = NetworkStateSnapshot(hasActiveTunnel: false, hasActiveSystemProxy: true)
+        XCTAssertTrue(proxyOnly.hasActiveProxyOrTunnel)
+        let tunnelOnly = NetworkStateSnapshot(hasActiveTunnel: true, hasActiveSystemProxy: false)
+        XCTAssertTrue(tunnelOnly.hasActiveProxyOrTunnel)
+        let neither = NetworkStateSnapshot(hasActiveTunnel: false, hasActiveSystemProxy: false)
+        XCTAssertFalse(neither.hasActiveProxyOrTunnel)
+    }
+
+    func testDefaultGeoEndpointsPreferHTTPS443WithHTTP80FallbackAndValidateCurlArgs() {
+        let endpoints = LocalNetworkExitIPProber.defaultGeoEndpoints
+        XCTAssertEqual(endpoints.count, 3)
+        XCTAssertEqual(endpoints[0], .init(host: "api.ip.sb", path: "/geoip", port: 443, format: .ipsbGeoJSON, useTLS: true))
+        XCTAssertEqual(endpoints[1], .init(host: "www.cloudflare.com", path: "/cdn-cgi/trace", port: 443, format: .cloudflareTrace, useTLS: true))
+        XCTAssertEqual(endpoints[2], .init(host: "www.cloudflare.com", path: "/cdn-cgi/trace", port: 80, format: .cloudflareTrace, useTLS: false))
+
+        let args = LocalNetworkExitIPProber.buildBoundHTTPSArguments(
+            ipAddress: "104.26.13.31",
+            port: 443,
+            host: "api.ip.sb",
+            path: "/geoip",
+            interfaceName: "en0",
+            timeout: 2.0
+        )
+        XCTAssertNotNil(args)
+        XCTAssertEqual(args?.first, "-q")
+        XCTAssertTrue(args?.contains("--http1.1") == true)
+        XCTAssertTrue(args?.contains("--raw") == true)
+        XCTAssertTrue(args?.contains("--globoff") == true)
+        XCTAssertTrue(args?.contains("--ipv4") == true)
+        XCTAssertTrue(args?.contains("--noproxy") == true)
+        XCTAssertTrue(args?.contains("api.ip.sb:443:104.26.13.31") == true)
+        XCTAssertEqual(args?.last, "https://api.ip.sb/geoip")
+
+        // 非公网 IP、Fake-IP、虚拟网卡或非法参数字符必须被拒绝
+        XCTAssertNil(LocalNetworkExitIPProber.buildBoundHTTPSArguments(ipAddress: "198.18.0.1", host: "api.ip.sb", path: "/geoip", interfaceName: "en0"))
+        XCTAssertNil(LocalNetworkExitIPProber.buildBoundHTTPSArguments(ipAddress: "104.26.13.31", host: "api.ip.sb", path: "/geoip", interfaceName: "utun4"))
+        XCTAssertNil(LocalNetworkExitIPProber.buildBoundHTTPSArguments(ipAddress: "104.26.13.31", host: "api.ip.sb", path: "/geoip", interfaceName: "--bad"))
+        XCTAssertNil(LocalNetworkExitIPProber.buildBoundHTTPSArguments(ipAddress: "104.26.13.31", host: "bad host", path: "/geoip", interfaceName: "en0"))
+        XCTAssertNil(LocalNetworkExitIPProber.buildBoundHTTPSArguments(ipAddress: "104.26.13.31", host: "api.ip.sb", path: "/geoip\n", interfaceName: "en0"))
+    }
 }

@@ -260,23 +260,23 @@ enum StrictSignupPreflightAuditor {
             pinned: values.localNetworkInterface
         )
         let mustDisable = values.outboundKind != .direct
-            || (values.bypassSystemProxy && (resolution.isIsolatedFromPrimary || (input.localNetworkSnapshot.hasActiveTunnel && resolution.onlineService != nil)))
+            || (values.bypassSystemProxy && (resolution.isIsolatedFromPrimary || (input.localNetworkSnapshot.hasActiveProxyOrTunnel && resolution.onlineService != nil)))
 
         if mustDisable && !disabledWebRTC {
             return CheckItem(
                 id: .webRTCLeak,
                 severity: .critical,
                 title: title,
-                detail: L10n.text("当前使用代理、副网卡隔离或本机存在虚拟隧道，未关闭 WebRTC 时 UDP 流量可能绕过目标出口造成 IP 分裂。"),
+                detail: L10n.text("当前使用代理、副网卡隔离或本机存在虚拟隧道 / 系统代理，未关闭 WebRTC 时 UDP 流量可能绕过目标出口造成 IP 分裂。"),
                 canAutoFix: true
             )
         }
-        if values.outboundKind == .direct && !values.bypassSystemProxy && input.localNetworkSnapshot.hasActiveTunnel && !disabledWebRTC {
+        if values.outboundKind == .direct && !values.bypassSystemProxy && input.localNetworkSnapshot.hasActiveProxyOrTunnel && !disabledWebRTC {
             return CheckItem(
                 id: .webRTCLeak,
                 severity: .warning,
                 title: title,
-                detail: L10n.text("检测到本机运行虚拟隧道（如 Clash TUN），建议关闭 WebRTC 防止真实出口与代理出口同时暴露。"),
+                detail: L10n.text("检测到本机运行虚拟隧道（如 Clash TUN）或系统代理，建议关闭 WebRTC 防止真实出口与代理出口同时暴露。"),
                 canAutoFix: true
             )
         }
@@ -286,7 +286,7 @@ enum StrictSignupPreflightAuditor {
             title: title,
             detail: disabledWebRTC
                 ? L10n.text("已关闭 WebRTC，避免 UDP 直连泄露真实出口或局域网地址。")
-                : L10n.text("当前为普通直连且未检测到活跃虚拟隧道，WebRTC 出口与网页出口一致。"),
+                : L10n.text("当前为普通直连且未检测到活跃虚拟隧道或系统代理，WebRTC 出口与网页出口一致。"),
             canAutoFix: false
         )
     }
@@ -376,12 +376,12 @@ enum StrictSignupPreflightAuditor {
             )
         }
 
-        if values.outboundKind == .direct && !values.bypassSystemProxy && input.localNetworkSnapshot.hasActiveTunnel {
+        if values.outboundKind == .direct && !values.bypassSystemProxy && input.localNetworkSnapshot.hasActiveProxyOrTunnel {
             return CheckItem(
                 id: .regionConsistency,
                 severity: .warning,
                 title: title,
-                detail: L10n.text("当前为普通直连且宿主机存在虚拟隧道，实际出口受外部代理规则影响；建议改用「强制使用本机网络」或显式指定代理/节点并跟随出口匹配地区。"),
+                detail: L10n.text("当前为普通直连且宿主机存在虚拟隧道或系统代理，实际出口受外部代理规则影响；建议改用「强制使用本机网络」或显式指定代理/节点并跟随出口匹配地区。"),
                 canAutoFix: false
             )
         }

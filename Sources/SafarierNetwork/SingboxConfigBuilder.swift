@@ -171,7 +171,10 @@ public struct SingboxConfigBuilder: Sendable {
             "type": .string("direct"),
             "tag": .string(directTag),
             "bind_interface": .string(trimmedInterface),
-            "domain_resolver": .string(localDirectDNSTag),
+            "domain_resolver": .object([
+                "server": .string(localDirectDNSTag),
+                "strategy": .string("prefer_ipv4"),
+            ]),
         ]
         let loopbackOutbound: [String: SingboxJSONValue] = [
             "type": .string("direct"),

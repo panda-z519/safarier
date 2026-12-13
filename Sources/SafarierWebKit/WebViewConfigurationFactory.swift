@@ -226,12 +226,17 @@ public struct WebViewConfigurationFactory {
         report.set(extensionMount.state, for: .webExtensions)
 
         let privacy = privacy
+        let safariApplicationName = safariApplicationName
         return Output(
             configuration: configuration,
             extensionRuntime: extensionMount.runtime,
             report: report,
             preparePopup: { popup in
+                popup.preferences.isElementFullscreenEnabled = true
                 popup.preferences.javaScriptCanOpenWindowsAutomatically = profile.allowAutomaticPopups
+                if let safariApplicationName, popup.applicationNameForUserAgent?.isEmpty != false {
+                    popup.applicationNameForUserAgent = safariApplicationName
+                }
                 var popupReport = PrivacyCapabilityReport()
                 privacy.applyToPopup(popup, for: profile, report: &popupReport)
                 return popupReport

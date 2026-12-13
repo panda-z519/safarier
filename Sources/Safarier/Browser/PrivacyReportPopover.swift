@@ -51,8 +51,10 @@ enum PrivacyReportPopover {
         return [
             ProtectionItem(
                 title: L10n.text("Safari 原生防指纹保护"),
-                detail: afpActive ? L10n.text("Canvas / WebGL / Audio 动态噪声已启用") : L10n.text("Canvas / WebGL / Audio 动态噪声（标准模式）"),
-                isActive: true
+                detail: afpActive
+                    ? L10n.text("Canvas / WebGL / Audio 动态噪声已启用")
+                    : L10n.text("已关闭防指纹加噪（标准 Safari 一致性）"),
+                isActive: afpActive
             ),
             ProtectionItem(
                 title: L10n.text("独立网站数据沙盒"),
@@ -132,12 +134,13 @@ enum PrivacyReportPopover {
         profileHeader.textColor = .secondaryLabelColor
         cardStack.addArrangedSubview(profileHeader)
 
+        let innerWidth = popoverWidth - 28
+        let rowMaxWidth = innerWidth - 20
         for item in protectionItems(profile: profile, report: report, outboundDescription: outboundDescription) {
-            cardStack.addArrangedSubview(makeProtectionRow(item))
+            cardStack.addArrangedSubview(makeProtectionRow(item, maxWidth: rowMaxWidth))
         }
 
         card.addSubview(cardStack)
-        let innerWidth = popoverWidth - 28
         NSLayoutConstraint.activate([
             card.widthAnchor.constraint(equalToConstant: innerWidth),
             cardStack.leadingAnchor.constraint(equalTo: card.leadingAnchor),
@@ -167,30 +170,42 @@ enum PrivacyReportPopover {
         return controller
     }
 
-    private static func makeProtectionRow(_ item: ProtectionItem) -> NSView {
-        let checkIcon = NSImageView()
-        checkIcon.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: L10n.text("已生效"))
-        checkIcon.symbolConfiguration = .init(pointSize: 13, weight: .medium)
-        checkIcon.contentTintColor = .systemGreen
-        checkIcon.setContentHuggingPriority(.required, for: .horizontal)
+    private static func makeProtectionRow(_ item: ProtectionItem, maxWidth: CGFloat) -> NSView {
+        let statusIcon = NSImageView()
+        if item.isActive {
+            statusIcon.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: L10n.text("已生效"))
+            statusIcon.contentTintColor = .systemGreen
+        } else {
+            statusIcon.image = NSImage(systemSymbolName: "info.circle.fill", accessibilityDescription: L10n.text("已关闭"))
+            statusIcon.contentTintColor = .systemBlue
+        }
+        statusIcon.symbolConfiguration = .init(pointSize: 13, weight: .medium)
+        statusIcon.setContentHuggingPriority(.required, for: .horizontal)
+        statusIcon.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let titleField = NSTextField(labelWithString: item.title)
+        let textMaxWidth = max(120, maxWidth - 24)
+        let titleField = NSTextField(wrappingLabelWithString: item.title)
         titleField.font = .systemFont(ofSize: 12, weight: .medium)
         titleField.textColor = .labelColor
+        titleField.preferredMaxLayoutWidth = textMaxWidth
+        titleField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let detailField = NSTextField(wrappingLabelWithString: item.detail)
         detailField.font = .systemFont(ofSize: 11)
         detailField.textColor = .secondaryLabelColor
+        detailField.preferredMaxLayoutWidth = textMaxWidth
+        detailField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let textStack = NSStackView(views: [titleField, detailField])
         textStack.orientation = .vertical
         textStack.alignment = .leading
         textStack.spacing = 1
 
-        let row = NSStackView(views: [checkIcon, textStack])
+        let row = NSStackView(views: [statusIcon, textStack])
         row.orientation = .horizontal
         row.alignment = .top
         row.spacing = 8
+        row.widthAnchor.constraint(equalToConstant: maxWidth).isActive = true
         return row
     }
 }

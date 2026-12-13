@@ -351,7 +351,10 @@ final class SingboxConfigBuilderTests: XCTestCase {
         XCTAssertEqual(config.outbounds[0]["type"], .string("direct"))
         XCTAssertEqual(config.outbounds[0]["tag"], .string(SingboxConfigBuilder.directTag))
         XCTAssertEqual(config.outbounds[0]["bind_interface"], .string("en0"))
-        XCTAssertEqual(config.outbounds[0]["domain_resolver"], .string(SingboxConfigBuilder.localDirectDNSTag))
+        XCTAssertEqual(config.outbounds[0]["domain_resolver"], .object([
+            "server": .string(SingboxConfigBuilder.localDirectDNSTag),
+            "strategy": .string("prefer_ipv4"),
+        ]))
 
         // 回环放行出站绝不绑定物理网卡，且使用静态 loopback-hosts 解析 localhost
         XCTAssertEqual(config.outbounds[1]["type"], .string("direct"))

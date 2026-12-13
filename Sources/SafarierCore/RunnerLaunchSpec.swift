@@ -60,6 +60,9 @@ public struct RunnerLaunchSpec: Equatable, Sendable {
         }
         if !languages.isEmpty {
             args += ["-AppleLanguages", Self.plistArrayString(languages)]
+            if let locale = Self.appleLocaleIdentifier(for: languages) {
+                args += ["-AppleLocale", locale]
+            }
         }
         return args
     }
@@ -141,19 +144,53 @@ public struct RunnerLaunchSpec: Equatable, Sendable {
         )
     }
 
-    /// 去掉已有的 `-AppleLanguages <值>`，换成新的语言。语言跟随代理时 Runner 用它重新启动自己。
+    /// 去掉已有的 `-AppleLanguages <值>` 与 `-AppleLocale <值>`，换成新的语言与区域。语言跟随代理时 Runner 用它重新启动自己。
     public static func replacingAppleLanguages(_ languages: [String], in arguments: [String]) -> [String] {
         var out: [String] = []
         var index = 0
         while index < arguments.count {
-            if arguments[index] == "-AppleLanguages" {
+            if arguments[index] == "-AppleLanguages" || arguments[index] == "-AppleLocale" {
                 index += 2
                 continue
             }
             out.append(arguments[index])
             index += 1
         }
-        return out + ["-AppleLanguages", plistArrayString(languages)]
+        out += ["-AppleLanguages", plistArrayString(languages)]
+        if let locale = appleLocaleIdentifier(for: languages) {
+            out += ["-AppleLocale", locale]
+        }
+        return out
+    }
+
+    /// 从 BCP-47 首选主语言标签推导 macOS `-AppleLocale` 标识（如 `en-US` → `en_US`、`zh-Hans-CN` → `zh_CN`、`es-419` → `es_419`），
+    /// 避免宿主机地区在网页 `Intl` 区域格式中泄露；主语言无有效地区码时返回 `nil` 不强行覆盖，且绝不越过主语言误取备选语言地区码。
+    public static func appleLocaleIdentifier(for languages: [String]) -> String? {
+        guard let first = languages
+            .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+            .first(where: { !$0.isEmpty }) else {
+            return nil
+        }
+        let parts = first.replacingOccurrences(of: "_", with: "-").split(separator: "-")
+        guard let langPart = parts.first,
+              (2...3).contains(langPart.count),
+              langPart.allSatisfy({ $0.isASCII && $0.isLetter }) else {
+            return nil
+        }
+        let regionIndex: Int
+        if parts.count >= 3,
+           parts[1].count == 4,
+           parts[1].allSatisfy({ $0.isASCII && $0.isLetter }) {
+            regionIndex = 2
+        } else {
+            regionIndex = 1
+        }
+        guard parts.count > regionIndex else { return nil }
+        let regionPart = parts[regionIndex]
+        let isAlphaRegion = regionPart.count == 2 && regionPart.allSatisfy({ $0.isASCII && $0.isLetter })
+        let isNumericRegion = regionPart.count == 3 && regionPart.allSatisfy({ $0.isASCII && $0.isNumber })
+        guard isAlphaRegion || isNumericRegion else { return nil }
+        return "\(langPart.lowercased())_\(regionPart.uppercased())"
     }
 
     /// NSUserDefaults 参数域接受旧式 plist 数组：`("en-US", "en")`。

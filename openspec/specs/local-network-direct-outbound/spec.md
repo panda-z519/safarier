@@ -133,15 +133,15 @@
 ---
 
 ### Requirement: 启动前绑定目标网卡执行候选 DNS 探活兜底
-Runner 在启动本机网络直连的 `sing-box` 前，MUST 按优先级对目标物理网卡的候选 DNS 列表逐个绑定目标网卡（`IP_BOUND_IF` / `IPV6_BOUND_IF`）发起单次不超过 250ms 的 UDP DNS 探活，优先选取首个真实返回有效 DNS 响应的服务器写入配置。
+Runner 在启动本机网络直连的 `sing-box` 前，MUST 按优先级对目标物理网卡的候选 DNS 列表逐个绑定目标网卡（`IP_BOUND_IF` / `IPV6_BOUND_IF`）发起单次不超过 450ms 的 UDP DNS 探活，优先选取首个真实返回有效 DNS 响应的服务器写入配置。
 
 #### Scenario: 候选 DNS 探活依次跳过超时或异常响应并选用首个真实响应者
-- **GIVEN** 目标物理网卡 `en0` 的去重候选 DNS 列表为 `[172.20.10.1, 223.5.5.5, 1.1.1.1]`，其中首个候选在 250ms 内超时或返回 `SERVFAIL`/`REFUSED`，第二个候选 `223.5.5.5` 在 250ms 内通过绑定 `en0` 的 UDP 套接字返回合法 DNS 响应（匹配事务 ID 且为 `NOERROR`/`NXDOMAIN`）
+- **GIVEN** 目标物理网卡 `en0` 的去重候选 DNS 列表为 `[172.20.10.1, 223.5.5.5, 1.1.1.1]`，其中首个候选在 450ms 内超时或返回 `SERVFAIL`/`REFUSED`，第二个候选 `223.5.5.5` 在 450ms 内通过绑定 `en0` 的 UDP 套接字返回合法 DNS 响应（匹配事务 ID 且为 `NOERROR`/`NXDOMAIN`）
 - **WHEN** Runner 在启动 `sing-box` 前执行候选 DNS 探活
 - **THEN** 系统 SHALL 跳过无效的首个候选，选中 `223.5.5.5` 作为唯一生效 DNS 写入 `sing-box` 配置并立即停止后续探测，不再向 `1.1.1.1` 发包
 
-#### Scenario: 全部候选 DNS 均在 250ms 内超时时的安全兜底不破坏 Fail-Closed
-- **GIVEN** 目标物理网卡在线且候选 DNS 列表非空，但所有候选 DNS 在 250ms 探测窗口内均未及时返回响应（例如蜂窝热点冷唤醒产生瞬时高延迟）
+#### Scenario: 全部候选 DNS 均在 450ms 内超时时的安全兜底不破坏 Fail-Closed
+- **GIVEN** 目标物理网卡在线且候选 DNS 列表非空，但所有候选 DNS 在 450ms 探测窗口内均未及时返回响应（例如蜂窝热点冷唤醒产生瞬时高延迟）
 - **WHEN** Runner 完成全部候选 DNS 探活
 - **THEN** 系统 SHALL 向 stderr 记录探活超时告警日志，并在严格保持 `bind_interface` 绑定目标物理网卡（绝不切回系统 DNS、主网卡或 Clash）的前提下，选用候选列表的首个合法直连 DNS 启动 `sing-box`；若候选列表为空则直接抛出 `noUsableDNSServer` 中止启动
 

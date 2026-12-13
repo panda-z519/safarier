@@ -106,19 +106,28 @@ public enum LocalNetworkExitIPProber {
         public let path: String
         public let port: UInt16
         public let format: GeoResponseFormat
+        public let useTLS: Bool
 
-        public init(host: String, path: String, port: UInt16 = 80, format: GeoResponseFormat) {
+        public init(
+            host: String,
+            path: String,
+            port: UInt16 = 80,
+            format: GeoResponseFormat,
+            useTLS: Bool = false
+        ) {
             self.host = host
             self.path = path
             self.port = port
             self.format = format
+            self.useTLS = useTLS
         }
     }
 
-    /// 绑定物理网卡探测出口国家/时区的默认端点：优先返回准确时区的 `api.ip.sb/geoip`，回退到稳定支持 HTTP 80 的 Cloudflare trace。
+    /// 绑定物理网卡探测出口国家/时区的默认端点：优先走 HTTPS 443 获取精确城市级时区，失败再顺延回退 Cloudflare HTTPS 与 HTTP 80。
     public static let defaultGeoEndpoints: [GeoEndpoint] = [
-        GeoEndpoint(host: "api.ip.sb", path: "/geoip", format: .ipsbGeoJSON),
-        GeoEndpoint(host: "www.cloudflare.com", path: "/cdn-cgi/trace", format: .cloudflareTrace),
+        GeoEndpoint(host: "api.ip.sb", path: "/geoip", port: 443, format: .ipsbGeoJSON, useTLS: true),
+        GeoEndpoint(host: "www.cloudflare.com", path: "/cdn-cgi/trace", port: 443, format: .cloudflareTrace, useTLS: true),
+        GeoEndpoint(host: "www.cloudflare.com", path: "/cdn-cgi/trace", port: 80, format: .cloudflareTrace, useTLS: false),
     ]
 
     public static let defaultDNSTimeout: TimeInterval = 0.6
@@ -261,17 +270,6 @@ public enum LocalNetworkExitIPProber {
                 isCancelled: isCancelled
             )
         }
-        let resolvedHTTPFetch: BoundHTTPFetch = httpFetch ?? { ip, port, host, path, interfaceName, timeout in
-            LocalNetworkExitIPProber.httpGetBoundIPv4(
-                ipAddress: ip,
-                port: port,
-                host: host,
-                path: path,
-                interfaceName: interfaceName,
-                timeout: timeout,
-                isCancelled: isCancelled
-            )
-        }
         var preferredDNSOrder = dnsCandidates
 
         for endpoint in endpoints {
@@ -291,14 +289,38 @@ public enum LocalNetworkExitIPProber {
             }
             guard let targetIP = resolvedIP else { continue }
             if isCancelled() { return nil }
-            guard let rawResponse = resolvedHTTPFetch(
-                targetIP,
-                endpoint.port,
-                endpoint.host,
-                endpoint.path,
-                interfaceName,
-                safeEndpointTimeout
-            ) else {
+            let rawResponse: String?
+            if let httpFetch {
+                rawResponse = httpFetch(
+                    targetIP,
+                    endpoint.port,
+                    endpoint.host,
+                    endpoint.path,
+                    interfaceName,
+                    safeEndpointTimeout
+                )
+            } else if endpoint.useTLS {
+                rawResponse = httpsGetBoundIPv4ViaCurl(
+                    ipAddress: targetIP,
+                    port: endpoint.port,
+                    host: endpoint.host,
+                    path: endpoint.path,
+                    interfaceName: interfaceName,
+                    timeout: safeEndpointTimeout,
+                    isCancelled: isCancelled
+                )
+            } else {
+                rawResponse = httpGetBoundIPv4(
+                    ipAddress: targetIP,
+                    port: endpoint.port,
+                    host: endpoint.host,
+                    path: endpoint.path,
+                    interfaceName: interfaceName,
+                    timeout: safeEndpointTimeout,
+                    isCancelled: isCancelled
+                )
+            }
+            guard let rawResponse else {
                 continue
             }
             if let result = parseGeoHTTPResponse(rawResponse, format: endpoint.format, sourceHost: endpoint.host) {
@@ -842,6 +864,211 @@ public enum LocalNetworkExitIPProber {
 
         // 仅接受对端正常关闭（EOF）的完整响应，超时/取消/超长半包一律丢弃，避免截断的 IP 被误解析并缓存。
         guard reachedEOF, !responseData.isEmpty else { return nil }
+        return String(data: responseData, encoding: .utf8) ?? String(decoding: responseData, as: UTF8.self)
+    }
+
+    // MARK: - 绑定物理网卡的 HTTPS GET（借助系统 curl + --resolve 绕过系统代理与 Fake-IP）
+
+    static func buildBoundHTTPSArguments(
+        ipAddress: String,
+        port: UInt16 = 443,
+        host: String,
+        path: String,
+        interfaceName: String,
+        timeout: TimeInterval = defaultEndpointTimeout
+    ) -> [String]? {
+        let trimmedIP = ipAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedInterface = interfaceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard port > 0,
+              isPublicIPv4(trimmedIP),
+              !trimmedInterface.isEmpty,
+              !LocalNetworkInterfaceResolver.isVirtualInterface(trimmedInterface),
+              let firstIF = trimmedInterface.first,
+              firstIF.isASCII && (firstIF.isLetter || firstIF.isNumber),
+              trimmedInterface.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }),
+              !trimmedHost.isEmpty,
+              trimmedHost.count <= 253,
+              let firstHost = trimmedHost.first,
+              firstHost.isASCII && (firstHost.isLetter || firstHost.isNumber),
+              trimmedHost.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") }),
+              !path.isEmpty,
+              path.utf8.allSatisfy({ $0 > 0x20 && $0 < 0x7F && $0 != UInt8(ascii: "#") && $0 != UInt8(ascii: "\\") }) else {
+            return nil
+        }
+        let normalizedPath = path.hasPrefix("/") ? path : "/\(path)"
+        let safeTimeout = clampedTimeout(timeout, fallback: defaultEndpointTimeout)
+        let timeoutText = String(format: "%.2f", max(0.1, safeTimeout))
+        let url = port == 443
+            ? "https://\(trimmedHost)\(normalizedPath)"
+            : "https://\(trimmedHost):\(port)\(normalizedPath)"
+        return [
+            "-q",
+            "--http1.1",
+            "--raw",
+            "--globoff",
+            "--ipv4",
+            "--noproxy", "*",
+            "--interface", trimmedInterface,
+            "--resolve", "\(trimmedHost):\(port):\(trimmedIP)",
+            "--connect-timeout", timeoutText,
+            "--max-time", timeoutText,
+            "--max-filesize", "\(maxHTTPResponseBytes)",
+            "--user-agent", "Safarier/1.0",
+            "-sS", "-i",
+            url,
+        ]
+    }
+
+    /// 经由系统 `/usr/bin/curl` 绑定目标物理网卡并强制 `--resolve` 指向已解析的公网 IPv4 发起 HTTPS GET，
+    /// 兼具完整系统 TLS SNI / 证书校验与绕过 Clash Fake-IP / 系统代理的能力；失败直接返回 `nil` 由外层端点列表顺延回退。
+    public static func httpsGetBoundIPv4ViaCurl(
+        ipAddress: String,
+        port: UInt16 = 443,
+        host: String,
+        path: String,
+        interfaceName: String,
+        timeout: TimeInterval = defaultEndpointTimeout,
+        isCancelled: @Sendable () -> Bool = { Task.isCancelled }
+    ) -> String? {
+        let trimmedInterface = interfaceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard if_nametoindex(trimmedInterface) != 0,
+              let arguments = buildBoundHTTPSArguments(
+                ipAddress: ipAddress,
+                port: port,
+                host: host,
+                path: path,
+                interfaceName: trimmedInterface,
+                timeout: timeout
+              ) else {
+            return nil
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+        process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        let stdoutPipe = Pipe()
+        process.standardOutput = stdoutPipe
+
+        let readHandle = stdoutPipe.fileHandleForReading
+        let writeHandle = stdoutPipe.fileHandleForWriting
+        defer {
+            try? readHandle.close()
+            try? writeHandle.close()
+        }
+
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+        // 关闭父进程持有的写端，确保子进程退出后读端立即看到确定性 EOF。
+        try? writeHandle.close()
+
+        let readFD = readHandle.fileDescriptor
+        let fdFlags = fcntl(readFD, F_GETFL, 0)
+        if fdFlags >= 0 {
+            _ = fcntl(readFD, F_SETFL, fdFlags | O_NONBLOCK)
+        }
+
+        let deadline = makeDeadline(timeout: clampedTimeout(timeout, fallback: defaultEndpointTimeout) + 0.3)
+        var responseData = Data()
+        var chunk = [UInt8](repeating: 0, count: 2048)
+        var terminatedByControl = false
+        var exceededLimit = false
+        var reachedEOF = false
+
+        while true {
+            if isCancelled() || remainingMilliseconds(until: deadline) == nil {
+                terminatedByControl = true
+                break
+            }
+            guard let remainingMs = remainingMilliseconds(until: deadline) else {
+                terminatedByControl = true
+                break
+            }
+            var pfd = pollfd(fd: readFD, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&pfd, 1, min(remainingMs, 20))
+            if ready < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if ready == 0 {
+                if !process.isRunning {
+                    // 子进程已退出时尝试排空剩余字节并确认 EOF，避免丢失最后一批数据。
+                    let drained = chunk.withUnsafeMutableBytes { ptr in
+                        read(readFD, ptr.baseAddress, ptr.count)
+                    }
+                    if drained > 0 {
+                        if responseData.count + drained > maxHTTPResponseBytes {
+                            exceededLimit = true
+                            break
+                        }
+                        responseData.append(contentsOf: chunk.prefix(drained))
+                        continue
+                    }
+                    if drained == 0 {
+                        reachedEOF = true
+                        break
+                    }
+                    if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
+                        continue
+                    }
+                    break
+                }
+                continue
+            }
+            if (pfd.revents & Int16(POLLNVAL)) != 0 {
+                break
+            }
+            if (pfd.revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+                let received = chunk.withUnsafeMutableBytes { ptr in
+                    read(readFD, ptr.baseAddress, ptr.count)
+                }
+                if received > 0 {
+                    if responseData.count + received > maxHTTPResponseBytes {
+                        exceededLimit = true
+                        break
+                    }
+                    responseData.append(contentsOf: chunk.prefix(received))
+                    continue
+                }
+                if received == 0 {
+                    reachedEOF = true
+                    break
+                }
+                if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
+                    continue
+                }
+                break
+            }
+        }
+
+        if terminatedByControl || exceededLimit || !reachedEOF {
+            if process.isRunning {
+                process.terminate()
+            }
+        }
+        if process.isRunning {
+            for _ in 0..<15 where process.isRunning {
+                usleep(10_000)
+            }
+            if process.isRunning, process.processIdentifier > 0 {
+                kill(process.processIdentifier, SIGKILL)
+            }
+        }
+        process.waitUntilExit()
+
+        guard !terminatedByControl,
+              !exceededLimit,
+              reachedEOF,
+              process.terminationReason == .exit,
+              process.terminationStatus == 0,
+              !responseData.isEmpty else {
+            return nil
+        }
         return String(data: responseData, encoding: .utf8) ?? String(decoding: responseData, as: UTF8.self)
     }
 

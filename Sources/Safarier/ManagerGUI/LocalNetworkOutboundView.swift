@@ -53,7 +53,7 @@ struct LocalNetworkOutboundView: View {
         Self.webRTCLeakWarning(
             outboundKind: editor.values.outboundKind,
             bypassSystemProxy: editor.values.bypassSystemProxy,
-            hasActiveTunnel: model.localNetworkSnapshot.hasActiveTunnel,
+            hasActiveTunnel: model.localNetworkSnapshot.hasActiveProxyOrTunnel,
             resolution: resolution,
             spi: editor.values.spi
         )
@@ -360,11 +360,11 @@ struct LocalNetworkOutboundView: View {
     private func webRTCLeakWarningMessage(for kind: WebRTCLeakWarningKind) -> String {
         switch kind {
         case .clashTUN:
-            return L10n.text("检测到本机运行虚拟隧道（如 Clash TUN），网页 WebRTC 的 UDP 流量默认不走代理；建议关闭 WebRTC 防止出口分裂。")
+            return L10n.text("检测到本机运行虚拟隧道（如 Clash TUN）或系统代理，网页 WebRTC 的 UDP 流量默认不走代理；建议关闭 WebRTC 防止出口分裂。")
         case .isolatedSecondaryInterface(let primaryName):
             return L10n.text("已锁定副网卡与主网「%@」隔离，网页 WebRTC 的 UDP 流量仍会走系统默认路由并暴露主网 IP；建议关闭 WebRTC 防止出口分裂。", primaryName)
         case .clashTUNAndIsolatedSecondaryInterface(let primaryName):
-            return L10n.text("已锁定副网卡与主网「%@」隔离且检测到虚拟隧道，网页 WebRTC 的 UDP 流量默认不走代理；建议关闭 WebRTC 防止出口分裂。", primaryName)
+            return L10n.text("已锁定副网卡与主网「%@」隔离且检测到虚拟隧道或系统代理，网页 WebRTC 的 UDP 流量默认不走代理；建议关闭 WebRTC 防止出口分裂。", primaryName)
         }
     }
 

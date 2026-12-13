@@ -161,19 +161,27 @@ public struct NetworkStateSnapshot: Equatable, Sendable {
     public let serviceOrder: [String]
     public let services: [NetworkServiceState]
     public let hasActiveTunnel: Bool
+    public let hasActiveSystemProxy: Bool
+
+    /// 是否存在活跃虚拟隧道（如 Clash TUN / VPN）或已启用的系统代理（HTTP/HTTPS/SOCKS/PAC）。
+    public var hasActiveProxyOrTunnel: Bool {
+        hasActiveTunnel || hasActiveSystemProxy
+    }
 
     public init(
         primaryInterface: String? = nil,
         primaryServiceID: String? = nil,
         serviceOrder: [String] = [],
         services: [NetworkServiceState] = [],
-        hasActiveTunnel: Bool = false
+        hasActiveTunnel: Bool = false,
+        hasActiveSystemProxy: Bool = false
     ) {
         self.primaryInterface = primaryInterface
         self.primaryServiceID = primaryServiceID
         self.serviceOrder = serviceOrder
         self.services = services
         self.hasActiveTunnel = hasActiveTunnel
+        self.hasActiveSystemProxy = hasActiveSystemProxy
     }
 
     /// 按系统服务顺序排列的可选物理网卡列表（剔除虚拟网卡、停用服务及无 IPv4 的内部隐藏适配器）。

@@ -79,6 +79,47 @@ final class PrivacyReportPopoverTests: XCTestCase {
         XCTAssertEqual(proxyItem?.detail, "本机网络 · Wi-Fi (en0) · DNS 172.20.10.1 · Fail-Closed 零泄漏保护已启用")
     }
 
+    func testDisabledAFPShowsHonestInactiveStatusAndDetail() {
+        var profile = Profile(name: "标准兼容", mode: .persistent)
+        profile.spi.remove(.fingerprintingProtections)
+
+        let items = PrivacyReportPopover.protectionItems(
+            profile: profile,
+            report: PrivacyCapabilityReport(),
+            outboundDescription: "直连"
+        )
+        let afpItem = items.first { $0.title == "Safari 原生防指纹保护" }
+        XCTAssertNotNil(afpItem)
+        XCTAssertEqual(afpItem?.isActive, false)
+        XCTAssertEqual(afpItem?.detail, "已关闭防指纹加噪（标准 Safari 一致性）")
+
+        let controller = PrivacyReportPopover.makeViewController(
+            profile: profile,
+            currentURL: URL(string: "https://example.com"),
+            report: PrivacyCapabilityReport(),
+            outboundDescription: "直连"
+        )
+        let labels = collectTexts(in: controller.view)
+        XCTAssertTrue(labels.contains("已关闭防指纹加噪（标准 Safari 一致性）"))
+
+        // 校验每条保护项标题均允许自动折行且不撑宽 340pt 弹窗
+        let titleFields = collectTextFields(in: controller.view).filter { $0.stringValue == "系统字体白名单隔离 & 区域时区引擎同步" }
+        XCTAssertEqual(titleFields.count, 1)
+        XCTAssertEqual(titleFields.first?.lineBreakMode, .byWordWrapping)
+        XCTAssertEqual(controller.preferredContentSize.width, PrivacyReportPopover.popoverWidth)
+    }
+
+    private func collectTextFields(in view: NSView) -> [NSTextField] {
+        var result: [NSTextField] = []
+        if let field = view as? NSTextField {
+            result.append(field)
+        }
+        for subview in view.subviews {
+            result.append(contentsOf: collectTextFields(in: subview))
+        }
+        return result
+    }
+
     private func collectTexts(in view: NSView) -> [String] {
         var result: [String] = []
         if let field = view as? NSTextField {

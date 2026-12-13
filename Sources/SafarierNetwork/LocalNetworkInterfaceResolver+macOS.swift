@@ -109,6 +109,8 @@ extension LocalNetworkInterfaceResolver {
         if !tunnelDetected {
             tunnelDetected = detectActiveTunnelViaGetifaddrs()
         }
+        let globalProxies = SCDynamicStoreCopyValue(store, "State:/Network/Global/Proxies" as CFString) as? [String: Any]
+        let systemProxyDetected = hasActiveSystemProxy(in: globalProxies)
 
         let sortedServices = servicesByID.values.sorted { lhs, rhs in
             if lhs.id != rhs.id { return lhs.id < rhs.id }
@@ -120,8 +122,21 @@ extension LocalNetworkInterfaceResolver {
             primaryServiceID: primaryServiceID,
             serviceOrder: serviceOrder,
             services: sortedServices,
-            hasActiveTunnel: tunnelDetected
+            hasActiveTunnel: tunnelDetected,
+            hasActiveSystemProxy: systemProxyDetected
         )
+    }
+
+    /// 检测 `State:/Network/Global/Proxies` 中是否启用了 HTTP / HTTPS / SOCKS / PAC 任一系统代理。
+    static func hasActiveSystemProxy(in proxiesDict: [String: Any]?) -> Bool {
+        guard let proxiesDict else { return false }
+        let keys = [
+            kSCPropNetProxiesHTTPEnable as String,
+            kSCPropNetProxiesHTTPSEnable as String,
+            kSCPropNetProxiesSOCKSEnable as String,
+            kSCPropNetProxiesProxyAutoConfigEnable as String,
+        ]
+        return keys.contains { boolFlag(proxiesDict[$0]) }
     }
 
     private static func boolFlag(_ value: Any?) -> Bool {

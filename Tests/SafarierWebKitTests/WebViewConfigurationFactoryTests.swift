@@ -86,4 +86,20 @@ final class WebViewConfigurationFactoryTests: XCTestCase {
         XCTAssertEqual(SafarierWebKitInfo.safariApplicationNameForUserAgent(safariVersion: "27.0"), "Version/27.0 Safari/605.1.15")
         XCTAssertNil(SafarierWebKitInfo.safariApplicationNameForUserAgent(safariVersion: ""))
     }
+
+    @MainActor
+    func testPreparePopupEnablesFullscreenAndFillsSafariUserAgent() throws {
+        let factory = makeFactory(safariName: "Version/27.0 Safari/605.1.15")
+        let profile = Profile(name: "popup", mode: .ephemeral)
+        let output = try factory.make(profile: profile, proxy: nil, processLanguages: [])
+
+        let popupConfig = WKWebViewConfiguration()
+        popupConfig.preferences.isElementFullscreenEnabled = false
+        popupConfig.applicationNameForUserAgent = nil
+
+        _ = output.preparePopup(popupConfig)
+
+        XCTAssertTrue(popupConfig.preferences.isElementFullscreenEnabled)
+        XCTAssertEqual(popupConfig.applicationNameForUserAgent, "Version/27.0 Safari/605.1.15")
+    }
 }

@@ -420,7 +420,7 @@ struct ProfileEditorView: View {
         if editor.values.outboundKind != .direct { return true }
         guard editor.values.bypassSystemProxy else { return false }
         return localDirectResolution.isIsolatedFromPrimary
-            || (model.localNetworkSnapshot.hasActiveTunnel && localDirectResolution.onlineService != nil)
+            || (model.localNetworkSnapshot.hasActiveProxyOrTunnel && localDirectResolution.onlineService != nil)
     }
 
     private var shouldAutoDisableWebRTC: Bool {
