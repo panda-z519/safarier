@@ -1573,7 +1573,17 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         isLoadingErrorPage = true
         let pageTitle = Self.escape(L10n.text("无法打开页面"))
         let heading = Self.escape(L10n.text("无法打开该页面"))
-        let message = Self.escape(L10n.text("无法打开“%@”，因为：%@", url.host ?? url.absoluteString, Self.errorReason(nsError)))
+        let proxyActive: Bool
+        if case .active = session.report[.proxy] {
+            proxyActive = true
+        } else {
+            proxyActive = false
+        }
+        let message = Self.escape(L10n.text(
+            "无法打开“%@”，因为：%@",
+            url.host ?? url.absoluteString,
+            Self.errorReason(nsError, failingURL: url, proxyActive: proxyActive)
+        ))
         let html = """
         <!doctype html><html><head><meta charset="utf-8"><title>\(pageTitle)</title><style>
         :root { color-scheme: light dark; }
@@ -1599,10 +1609,22 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     }
 
     /// 常见网络错误用中文说明，后面附上系统原文（便于对照日志）。
-    static func errorReason(_ error: NSError) -> String {
+    /// WebKit 在代理或本机直连 `sing-box` 通道遭遇上游 DNS/SOCKS5 解析失败时，常返回误导性的 `-1000 bad URL`；
+    /// 当目标网址本身是合法 `http`/`https` 网址且代理通道已生效时，给出更贴近实际的排障说明。
+    static func errorReason(_ error: NSError, failingURL: URL? = nil, proxyActive: Bool = false) -> String {
         let reason: String?
         switch (error.domain, error.code) {
-        case (NSURLErrorDomain, NSURLErrorBadURL), (NSURLErrorDomain, NSURLErrorUnsupportedURL), ("WebKitErrorDomain", 101):
+        case (NSURLErrorDomain, NSURLErrorBadURL):
+            if proxyActive,
+               let failingURL,
+               let scheme = failingURL.scheme?.lowercased(),
+               (scheme == "http" || scheme == "https"),
+               !(failingURL.host?.isEmpty ?? true) {
+                reason = L10n.text("代理或 DNS 解析失败，请检查网络或刷新重试")
+            } else {
+                reason = L10n.text("网址无效")
+            }
+        case (NSURLErrorDomain, NSURLErrorUnsupportedURL), ("WebKitErrorDomain", 101):
             reason = L10n.text("网址无效")
         case (NSURLErrorDomain, NSURLErrorCannotFindHost), (NSURLErrorDomain, NSURLErrorDNSLookupFailed):
             reason = L10n.text("找不到服务器")

@@ -261,9 +261,19 @@ final class BrowserFixesTests: XCTestCase {
         XCTAssertEqual(C.errorPageURL(for: bare, provisional: false, pending: nil, current: current), current, "已提交的导航失败：就是当前页面")
     }
 
-    func testErrorReasonIsReadable() {
+    func testErrorReasonIsReadable() throws {
         typealias C = BrowserWindowController
-        XCTAssertTrue(C.errorReason(NSError(domain: NSURLErrorDomain, code: NSURLErrorBadURL)).hasPrefix("网址无效（"))
+        let badURL = NSError(domain: NSURLErrorDomain, code: NSURLErrorBadURL)
+        let validHTTPS = try XCTUnwrap(URL(string: "https://example.invalid/signup"))
+        let invalidScheme = try XCTUnwrap(URL(string: "ftp://example.invalid/file"))
+
+        XCTAssertTrue(C.errorReason(badURL).hasPrefix("网址无效（"))
+        XCTAssertTrue(C.errorReason(badURL, failingURL: validHTTPS, proxyActive: false).hasPrefix("网址无效（"))
+        XCTAssertTrue(C.errorReason(badURL, failingURL: invalidScheme, proxyActive: true).hasPrefix("网址无效（"))
+        XCTAssertTrue(
+            C.errorReason(badURL, failingURL: validHTTPS, proxyActive: true).hasPrefix("代理或 DNS 解析失败，请检查网络或刷新重试（"),
+            "代理/本机直连激活时合法 HTTPS 网址收到 -1000 bad URL 应提示代理或 DNS 解析失败"
+        )
         XCTAssertTrue(C.errorReason(NSError(domain: "WebKitErrorDomain", code: 101)).hasPrefix("网址无效"))
         XCTAssertTrue(C.errorReason(NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotFindHost)).hasPrefix("找不到服务器"))
         XCTAssertTrue(C.errorReason(NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotConnectToHost)).hasPrefix("无法连接服务器"))

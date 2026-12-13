@@ -431,16 +431,49 @@ public enum LocalNetworkInterfaceResolver {
         return result
     }
 
-    /// 构造目标物理网卡的完整候选 DNS 列表：`[有效 DHCP DNS（IPv4 优先）, 有效网卡网关, 兜底公共 DNS...]`，保序去重。
+    /// 判断合法单播地址是否属于局域网私网 / CGNAT / IPv6 ULA 网段（macOS 本地网络隐私会拦截子进程访问此类地址）。
+    public static func isPrivateLocalNetworkAddress(_ raw: String) -> Bool {
+        guard let candidate = normalizedDirectDNSAddress(raw) else { return false }
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, candidate, &addr4) == 1 {
+            let value = UInt32(bigEndian: addr4.s_addr)
+            let b1 = (value >> 24) & 0xFF
+            let b2 = (value >> 16) & 0xFF
+            if b1 == 10 { return true }                                 // 10.0.0.0/8 (RFC 1918)
+            if b1 == 172 && (16...31).contains(b2) { return true }      // 172.16.0.0/12 (RFC 1918 / 手机热点)
+            if b1 == 192 && b2 == 168 { return true }                   // 192.168.0.0/16 (RFC 1918 / 家用路由)
+            if b1 == 100 && (64...127).contains(b2) { return true }     // 100.64.0.0/10 (RFC 6598 CGNAT)
+            return false
+        }
+        var addr6 = in6_addr()
+        if inet_pton(AF_INET6, candidate, &addr6) == 1 {
+            let firstByte = withUnsafeBytes(of: addr6) { $0[0] }
+            return (firstByte & 0xFE) == 0xFC                           // fc00::/7 (IPv6 ULA)
+        }
+        return false
+    }
+
+    /// 构造目标物理网卡的完整候选 DNS 列表：公网 DNS 优先（DHCP 公网 DNS → 公网网关 → 公共兜底 DNS），
+    /// 局域网私网 DHCP/网关 DNS 置于末尾兜底，避免 macOS 本地网络隐私在首包拦截 `sing-box` 访问私网网关导致 `EPIPE`；
+    /// 若处于封锁外网 53 端口的企业内网，前面公网 DNS 探活超时后仍会自动回退到末尾内网 DNS。
     public static func candidateDNSServers(
         for service: NetworkServiceState,
         preferOverseasFallback: Bool = false
     ) -> [String] {
-        var combined = sanitizedDirectDNSServers(service.dnsServers)
-        if let router = service.validRouter {
+        let sanitizedDHCP = sanitizedDirectDNSServers(service.dnsServers)
+        let publicDHCP = sanitizedDHCP.filter { !isPrivateLocalNetworkAddress($0) }
+        let privateDHCP = sanitizedDHCP.filter { isPrivateLocalNetworkAddress($0) }
+
+        var combined: [String] = []
+        combined.append(contentsOf: publicDHCP)
+        if let router = service.validRouter, !isPrivateLocalNetworkAddress(router) {
             combined.append(router)
         }
         combined.append(contentsOf: fallbackDirectDNSServers(preferOverseas: preferOverseasFallback))
+        combined.append(contentsOf: privateDHCP)
+        if let router = service.validRouter, isPrivateLocalNetworkAddress(router) {
+            combined.append(router)
+        }
         return deduplicatedDirectDNSServers(combined)
     }
 
@@ -537,11 +570,13 @@ public enum LocalNetworkInterfaceResolver {
         preferOverseasFallback: Bool = false
     ) -> LocalDirectNetworkTarget {
         let sanitizedDHCP = sanitizedDirectDNSServers(service.dnsServers)
+        let publicDHCP = sanitizedDHCP.filter { !isPrivateLocalNetworkAddress($0) }
         let fallbacks = fallbackDirectDNSServers(preferOverseas: preferOverseasFallback)
+        let candidates = candidateDNSServers(for: service, preferOverseasFallback: preferOverseasFallback)
         let resolvedDNS: [String]
-        if !sanitizedDHCP.isEmpty {
-            resolvedDNS = sanitizedDHCP
-        } else if let router = service.validRouter {
+        if !publicDHCP.isEmpty {
+            resolvedDNS = publicDHCP
+        } else if let router = service.validRouter, !isPrivateLocalNetworkAddress(router) {
             resolvedDNS = [router]
         } else {
             resolvedDNS = fallbacks
@@ -552,7 +587,7 @@ public enum LocalNetworkInterfaceResolver {
             serviceID: service.id,
             displayName: service.resolvedDisplayName,
             kind: service.kind,
-            candidateDNSServers: candidateDNSServers(for: service, preferOverseasFallback: preferOverseasFallback)
+            candidateDNSServers: candidates
         )
     }
 

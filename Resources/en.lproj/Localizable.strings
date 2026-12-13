@@ -656,6 +656,7 @@
 "缩小文本" = "Zoom Text Out";
 "缩放" = "Zoom";
 "缺少 %@" = "Missing %@";
+"代理或 DNS 解析失败，请检查网络或刷新重试" = "Proxy or DNS resolution failed; check your network or try reloading";
 "网址无效" = "Invalid address";
 "网址无效：需要 http / https 网页地址" = "Invalid address. Enter an http or https page address.";
 "网址，例如 example.com" = "Address, e.g. example.com";

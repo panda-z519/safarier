@@ -441,7 +441,21 @@ enum StrictSignupPreflightAuditor {
                 canAutoFix: false
             )
         }
-        if !baseline.matchesEngine || baseline.relationship == .unverified {
+        let hasStagedWebKit = !(baseline.safariStagedWebKit?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let mappedVersion = baseline.mappedSafariVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let installedVersion = baseline.installedSafari?.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 无独立 Cryptex 覆盖时，若当前加载的系统 WebKit 映射到的发布系列与本机已装 Safari（含三段补丁号）一致，视为同源一致。
+        let isNativeAlignedWithoutCryptex: Bool = {
+            guard !hasStagedWebKit,
+                  baseline.matchesEngine,
+                  let mapped = mappedVersion, !mapped.isEmpty,
+                  let installed = installedVersion, !installed.isEmpty
+            else {
+                return false
+            }
+            return matchesReleaseFamily(mapped: mapped, installed: installed)
+        }()
+        if !baseline.matchesEngine || (baseline.relationship == .unverified && !isNativeAlignedWithoutCryptex) {
             return CheckItem(
                 id: .engineBaseline,
                 severity: .warning,
@@ -450,13 +464,25 @@ enum StrictSignupPreflightAuditor {
                 canAutoFix: false
             )
         }
+        let displayVersion = [baseline.selectedSafariVersion, installedVersion]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? "—"
         return CheckItem(
             id: .engineBaseline,
             severity: .pass,
             title: title,
-            detail: L10n.text("当前加载的 WebKit 内核与本机 Safari %@ 完全同源一致。", baseline.selectedSafariVersion ?? ""),
+            detail: L10n.text("当前加载的 WebKit 内核与本机 Safari %@ 完全同源一致。", displayVersion),
             canAutoFix: false
         )
+    }
+
+    private static func matchesReleaseFamily(mapped: String, installed: String) -> Bool {
+        if installed == mapped { return true }
+        let prefix = mapped + "."
+        guard installed.hasPrefix(prefix) else { return false }
+        let suffix = installed.dropFirst(prefix.count)
+        let segments = suffix.split(separator: ".", omittingEmptySubsequences: false)
+        return !segments.isEmpty && segments.allSatisfy { !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }
     }
 
     // MARK: - 辅助判定
@@ -600,9 +626,12 @@ struct StrictSignupAuditSheet: View {
         VStack(spacing: 0) {
             headerSection(report: currentReport)
             Divider()
+            geoProbeCard
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    geoProbeCard
                     if let fixNotice {
                         HStack(alignment: .center, spacing: 8) {
                             Image(systemName: "checkmark.circle.fill")
@@ -626,7 +655,7 @@ struct StrictSignupAuditSheet: View {
             Divider()
             footerSection(report: currentReport)
         }
-        .frame(width: 560, height: 560)
+        .frame(width: 560, height: 590)
         .onDisappear {
             probeTask?.cancel()
             probeTask = nil
