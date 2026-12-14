@@ -152,10 +152,34 @@ public final class DataStoreManager {
         }
     }
 
-    /// 删除该 profile 的持久数据。
-    public func removePersistentData(for profileID: UUID) async throws {
+    /// 判断是否为 WebKit 网络进程短暂占用数据存储目录导致的瞬态错误。
+    public static func isDataStoreInUseError(_ error: Error) -> Bool {
+        let description = (error as NSError).localizedDescription
+        return description.localizedCaseInsensitiveContains("data store is in use")
+    }
+
+    /// 删除该 profile 的持久数据；遇到 WebKit 网络进程短暂占用时自动短退避重试。
+    public func removePersistentData(
+        for profileID: UUID,
+        maxAttempts: Int = 6,
+        retryDelayMilliseconds: Int = 120
+    ) async throws {
         Self.ensureWebKitInitialized()
-        try await WKWebsiteDataStore.remove(forIdentifier: profileID)
+        let attempts = max(1, maxAttempts)
+        let delayMs = max(0, retryDelayMilliseconds)
+        for attempt in 0..<attempts {
+            do {
+                try await WKWebsiteDataStore.remove(forIdentifier: profileID)
+                return
+            } catch {
+                guard Self.isDataStoreInUseError(error), attempt + 1 < attempts else {
+                    throw error
+                }
+                if delayMs > 0 {
+                    try? await Task.sleep(for: .milliseconds(delayMs))
+                }
+            }
+        }
     }
 
     /// 将解析好的 Cookie 写入持久 profile 的 `WKHTTPCookieStore`，并用 `allCookies()` 作为同步屏障，

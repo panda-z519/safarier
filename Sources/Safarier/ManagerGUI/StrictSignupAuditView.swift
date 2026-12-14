@@ -144,7 +144,6 @@ enum StrictSignupPreflightAuditor {
                 values.allowAutomaticPopups = true
                 values.ignoreGlobalExtensions = true
             case .regionConsistency:
-                let supportsFollowExit = values.outboundKind != .direct || values.bypassSystemProxy
                 // 若只是自定义时区漏开引擎层同步（且无跨国冲突或 .system 待切换），仅补开 .engineTimeZone，不抹掉用户自定义地区。
                 let needsOnlyEngineTZSync: Bool = {
                     if let liveGeo = input.liveGeo {
@@ -164,26 +163,13 @@ enum StrictSignupPreflightAuditor {
 
                 if needsOnlyEngineTZSync {
                     values.spi.insert(.engineTimeZone)
-                } else if let liveGeo = input.liveGeo {
-                    if supportsFollowExit {
-                        values.languageSource = .proxy
-                        values.timeZoneSource = .proxy
-                    } else {
-                        values.languageSource = .custom
-                        values.languages = liveGeo.languages.joined(separator: ", ")
-                        values.timeZoneSource = .custom
-                        values.timeZone = liveGeo.timeZoneIdentifier
-                    }
-                    values.spi.insert(.engineTimeZone)
-                } else if supportsFollowExit {
+                } else {
                     if values.languageSource != .proxy {
                         values.languageSource = .proxy
                     }
                     if values.timeZoneSource != .proxy {
                         values.timeZoneSource = .proxy
                     }
-                    values.spi.insert(.engineTimeZone)
-                } else if values.timeZoneSource == .custom {
                     values.spi.insert(.engineTimeZone)
                 }
             case .engineBaseline:
@@ -341,7 +327,6 @@ enum StrictSignupPreflightAuditor {
     private static func auditRegionConsistency(_ input: AuditInput) -> CheckItem {
         let title = L10n.text("出口地理与语言 / 时区一致性")
         let values = input.values
-        let supportsFollowExit = values.outboundKind != .direct || values.bypassSystemProxy
 
         if let liveGeo = input.liveGeo {
             let effectiveTZCountry = effectiveTimeZoneCountry(values: values, systemTimeZoneIdentifier: input.systemTimeZoneIdentifier, liveGeo: liveGeo)
@@ -376,15 +361,6 @@ enum StrictSignupPreflightAuditor {
             )
         }
 
-        if values.outboundKind == .direct && !values.bypassSystemProxy && input.localNetworkSnapshot.hasActiveProxyOrTunnel {
-            return CheckItem(
-                id: .regionConsistency,
-                severity: .warning,
-                title: title,
-                detail: L10n.text("当前为普通直连且宿主机存在虚拟隧道或系统代理，实际出口受外部代理规则影响；建议改用「强制使用本机网络」或显式指定代理/节点并跟随出口匹配地区。"),
-                canAutoFix: false
-            )
-        }
         if values.timeZoneSource == .custom && !values.spi.contains(.engineTimeZone) {
             return CheckItem(
                 id: .regionConsistency,
@@ -403,11 +379,12 @@ enum StrictSignupPreflightAuditor {
                     severity: .warning,
                     title: title,
                     detail: L10n.text("自定义语言地区（%@）与自定义时区所属国家（%@）不一致，建议统一到出口所在国家。", langCountry, tzCountry),
-                    canAutoFix: supportsFollowExit
+                    canAutoFix: true
                 )
             }
         }
-        if supportsFollowExit && (values.languageSource != .proxy || values.timeZoneSource != .proxy) {
+        let recommendsFollowExitWithoutProbe = values.outboundKind != .direct || values.bypassSystemProxy
+        if recommendsFollowExitWithoutProbe && (values.languageSource != .proxy || values.timeZoneSource != .proxy) {
             if values.languageSource == .system || values.timeZoneSource == .system {
                 return CheckItem(
                     id: .regionConsistency,
@@ -422,7 +399,7 @@ enum StrictSignupPreflightAuditor {
             id: .regionConsistency,
             severity: .pass,
             title: title,
-            detail: supportsFollowExit && values.languageSource == .proxy && values.timeZoneSource == .proxy
+            detail: values.languageSource == .proxy && values.timeZoneSource == .proxy
                 ? L10n.text("已设为启动时按出口 IP 自动匹配语言与时区；可点击上方「实测出口地理」提前核验当前出口国家。")
                 : L10n.text("当前区域与时区配置未发现明显冲突；建议在注册前点击「实测出口地理」确认与实际 IP 一致。"),
             canAutoFix: false
@@ -501,7 +478,7 @@ enum StrictSignupPreflightAuditor {
     ) -> String? {
         switch values.timeZoneSource {
         case .proxy:
-            return (values.outboundKind != .direct || values.bypassSystemProxy) ? liveGeo.countryCode : countryCode(forTimeZone: systemTimeZoneIdentifier)
+            return liveGeo.countryCode
         case .system:
             return countryCode(forTimeZone: systemTimeZoneIdentifier)
         case .custom:
@@ -517,7 +494,7 @@ enum StrictSignupPreflightAuditor {
     ) -> String? {
         switch values.languageSource {
         case .proxy:
-            return (values.outboundKind != .direct || values.bypassSystemProxy) ? liveGeo.countryCode : systemRegionCode?.uppercased()
+            return liveGeo.countryCode
         case .system:
             // 自动语言在配置了时区时会跟随时区，否则跟随系统地区。
             return effectiveTZCountry ?? systemRegionCode?.uppercased()
@@ -582,7 +559,7 @@ struct StrictSignupAuditSheet: View {
     private var canProbeLiveGeo: Bool {
         switch editor.values.outboundKind {
         case .direct:
-            guard editor.values.bypassSystemProxy else { return false }
+            guard editor.values.bypassSystemProxy else { return true }
             return LocalNetworkInterfaceResolver.evaluate(
                 from: model.localNetworkSnapshot,
                 pinned: editor.values.localNetworkInterface
@@ -598,9 +575,7 @@ struct StrictSignupAuditSheet: View {
     private var probeCapabilityHint: String? {
         switch editor.values.outboundKind {
         case .direct:
-            if !editor.values.bypassSystemProxy {
-                return L10n.text("普通直连受宿主机系统代理或 VPN 规则影响；开启「强制使用本机网络」后可绑定物理网卡实测真实出口地理。")
-            }
+            guard editor.values.bypassSystemProxy else { return nil }
             if LocalNetworkInterfaceResolver.evaluate(
                 from: model.localNetworkSnapshot,
                 pinned: editor.values.localNetworkInterface
@@ -852,6 +827,31 @@ struct StrictSignupAuditSheet: View {
                     )
                 } else {
                     probeMessage = L10n.text("经网卡 %@ 探测出口地理失败，请确认网络畅通后重试。", service.interfaceName)
+                }
+            }
+            return
+        }
+
+        if values.outboundKind == .direct && !values.bypassSystemProxy {
+            probeTask = Task {
+                let result = await CooperativePoolOffloader.run(
+                    on: CooperativePoolOffloader.userInitiatedQueue
+                ) { isCancelled -> ProxyGeoResult? in
+                    guard !isCancelled() else { return nil }
+                    return ProxyGeoResolver.resolveSystemDirect(timeout: 5, isCancelled: isCancelled)
+                }
+                guard !Task.isCancelled else { return }
+                isProbingGeo = false
+                if let result {
+                    liveGeo = LiveExitGeoSnapshot(
+                        exitIP: nil,
+                        countryCode: result.countryCode,
+                        languages: result.languages,
+                        timeZoneIdentifier: result.timeZoneIdentifier,
+                        sourceLabel: L10n.text("直连")
+                    )
+                } else {
+                    probeMessage = L10n.text("经网卡 %@ 探测出口地理失败，请确认网络畅通后重试。", L10n.text("直连"))
                 }
             }
             return

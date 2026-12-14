@@ -91,16 +91,19 @@ final class ManagerCLITests: XCTestCase {
         XCTAssertNil(updated.proxyID)
         XCTAssertTrue(updated.bypassSystemProxy)
 
-        // 本机网络直连支持按出口 IP 自动匹配语言/时区；仅普通直连不允许
+        // 本机网络直连与普通直连（走系统网络/TUN）均支持按出口 IP 自动匹配语言/时区
         XCTAssertEqual(ManagerCLI.run(["profile", "create", "--name", "LocalFollow", "--bypass-system-proxy", "--lang", "proxy", "--tz", "proxy"]), 0, "本机网络直连应允许跟随出口语言与时区")
         let localFollow = try XCTUnwrap(workspace.profiles.all().first { $0.name == "LocalFollow" })
         XCTAssertTrue(localFollow.followProxyLanguages)
         XCTAssertTrue(localFollow.followProxyTimeZone)
 
         XCTAssertEqual(ManagerCLI.run(["profile", "update", created.id.uuidString, "--tz", "proxy"]), 0, "本机网络直连环境应允许更新为跟随出口时区")
-        XCTAssertNotEqual(ManagerCLI.run(["profile", "create", "--name", "PlainDirectInvalidFollow", "--lang", "proxy"]), 0, "普通直连不允许跟随出口语言")
+        XCTAssertEqual(ManagerCLI.run(["profile", "create", "--name", "PlainDirectFollow", "--lang", "proxy", "--tz", "proxy"]), 0, "普通直连应允许跟随出口语言与时区")
+        let plainFollow = try XCTUnwrap(workspace.profiles.all().first { $0.name == "PlainDirectFollow" })
+        XCTAssertTrue(plainFollow.followProxyLanguages)
+        XCTAssertTrue(plainFollow.followProxyTimeZone)
         XCTAssertEqual(ManagerCLI.run(["profile", "update", created.id.uuidString, "--no-bypass-system-proxy", "--lang", "system", "--tz", "system"]), 0)
-        XCTAssertNotEqual(ManagerCLI.run(["profile", "update", created.id.uuidString, "--tz", "proxy"]), 0, "普通直连环境不允许更新为跟随出口时区")
+        XCTAssertEqual(ManagerCLI.run(["profile", "update", created.id.uuidString, "--tz", "proxy"]), 0, "普通直连环境应允许更新为跟随出口时区")
     }
 
     func testCLIProfileLocalInterfaceSelectionAndValidation() throws {
@@ -279,5 +282,9 @@ final class ManagerCLITests: XCTestCase {
         XCTAssertEqual(try workspace.profiles.record(id: trial.id)?.cleanDisposable, false)
         XCTAssertNotEqual(ManagerCLI.run(["profile", "create", "--name", "BadTrial1", "--clean-disposable", "--keep-persistent"]), 0)
         XCTAssertNotEqual(ManagerCLI.run(["profile", "create", "--name", "BadTrial2", "--mode", "ephemeral", "--clean-disposable"]), 0)
+
+        // 8. 内部延迟清理命令对非法 --after-pid 返回错误码
+        XCTAssertNotEqual(ManagerCLI.run(["_purge-datastore", UUID().uuidString, "--after-pid", "0"]), 0)
+        XCTAssertNotEqual(ManagerCLI.run(["_purge-datastore", UUID().uuidString, "--after-pid", "abc"]), 0)
     }
 }

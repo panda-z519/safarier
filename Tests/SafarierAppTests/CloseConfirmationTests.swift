@@ -291,4 +291,71 @@ final class CloseConfirmationTests: XCTestCase {
         XCTAssertTrue(promotedController.windowShouldClose(promotedController.window))
         XCTAssertNil(promotedController.closeConfirmation)
     }
+
+    func testCleanDisposableDestroyRetriesOnInUseAndDefersWhenNetworkProcessHoldsStore() async throws {
+        let inUseError = NSError(
+            domain: "WKErrorDomain",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "Data store is in use (by network process)"]
+        )
+
+        // 1. 前两次报占用、第三次成功：应同进程内完成删除，不触发退出后延迟清理
+        let retryProfile = Profile(name: "洁净重试成功", mode: .persistent, cleanDisposable: true)
+        try environment.workspace.profiles.insert(retryProfile)
+        let retrySession = try environment.makeSession(profile: retryProfile)
+        retrySession.disposableRemovalRetryDelayMilliseconds = 1
+        var attempts = 0
+        var deferredIDs: [UUID] = []
+        retrySession.removePersistentWebsiteData = { _ in
+            attempts += 1
+            if attempts < 3 { throw inUseError }
+        }
+        retrySession.scheduleDeferredDataStoreRemoval = { id in
+            deferredIDs.append(id)
+        }
+        _ = retrySession.openWindow(url: nil)
+        try await retrySession.destroyDisposableProfileAndData()
+        XCTAssertEqual(attempts, 3)
+        XCTAssertTrue(deferredIDs.isEmpty, "同进程重试成功时不应再拉起延迟清理子进程")
+        XCTAssertNil(try environment.workspace.profiles.record(id: retryProfile.id))
+
+        // 2. 全部重试仍被 WebKit 网络进程占用：不抛错弹窗，改由延迟清理接管并删除环境记录
+        let deferredProfile = Profile(name: "洁净延迟交接", mode: .persistent, cleanDisposable: true)
+        try environment.workspace.profiles.insert(deferredProfile)
+        let deferredSession = try environment.makeSession(profile: deferredProfile)
+        deferredSession.disposableRemovalRetryDelayMilliseconds = 1
+        deferredSession.removePersistentWebsiteData = { _ in throw inUseError }
+        deferredSession.scheduleDeferredDataStoreRemoval = { id in
+            deferredIDs.append(id)
+        }
+        _ = deferredSession.openWindow(url: nil)
+        try await deferredSession.destroyDisposableProfileAndData()
+        XCTAssertEqual(deferredIDs, [deferredProfile.id], "持续被网络进程占用时应交接给退出后子进程清理")
+        XCTAssertNil(try environment.workspace.profiles.record(id: deferredProfile.id))
+        XCTAssertTrue(deferredSession.openControllers.isEmpty)
+
+        // 3. 非占用类真实错误（如权限失败）：不重试空转、不触发延迟清理，原样抛出并保留记录以便排查重试
+        let failedProfile = Profile(name: "洁净真实错误", mode: .persistent, cleanDisposable: true)
+        try environment.workspace.profiles.insert(failedProfile)
+        let failedSession = try environment.makeSession(profile: failedProfile)
+        failedSession.disposableRemovalRetryDelayMilliseconds = 1
+        var failedAttempts = 0
+        failedSession.removePersistentWebsiteData = { _ in
+            failedAttempts += 1
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        var failedDeferred: [UUID] = []
+        failedSession.scheduleDeferredDataStoreRemoval = { id in
+            failedDeferred.append(id)
+        }
+        _ = failedSession.openWindow(url: nil)
+        do {
+            try await failedSession.destroyDisposableProfileAndData()
+            XCTFail("非占用类错误必须继续抛出，不能静默吞掉")
+        } catch {
+            XCTAssertEqual(failedAttempts, 1, "非占用类真实错误应立即抛出，不得空转重试")
+            XCTAssertTrue(failedDeferred.isEmpty)
+            XCTAssertNotNil(try environment.workspace.profiles.record(id: failedProfile.id))
+        }
+    }
 }

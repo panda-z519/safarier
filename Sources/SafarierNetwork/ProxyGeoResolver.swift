@@ -70,6 +70,15 @@ public enum ProxyGeoResolver {
         ("https://www.cloudflare.com/cdn-cgi/trace", .cloudflareTrace),
     ]
 
+    /// 直连系统网络（含本机 TUN / 系统代理）取一个 URL 的正文；失败返回 nil。测试里可替换成假的。
+    public typealias DirectFetch = @Sendable (_ url: String, _ timeout: TimeInterval) -> String?
+    /// 支持协作式取消的直连系统网络取正文回调；供 GUI 等需要提前中断请求的调用方使用。
+    public typealias CancellableDirectFetch = @Sendable (
+        _ url: String,
+        _ timeout: TimeInterval,
+        _ isCancelled: @escaping @Sendable () -> Bool
+    ) -> String?
+
     /// 经代理取一个 URL 的正文；失败返回 nil。测试里替换成假的。
     public typealias Fetch = @Sendable (_ url: String, _ proxy: ProxySettings, _ password: String?, _ timeout: TimeInterval) -> String?
     /// 支持协作式取消的经代理取正文回调；供 GUI 等需要提前中断子进程的调用方使用。
@@ -80,6 +89,48 @@ public enum ProxyGeoResolver {
         _ timeout: TimeInterval,
         _ isCancelled: @escaping @Sendable () -> Bool
     ) -> String?
+
+    /// 仅用于普通直连（未配置代理且未开启「强制使用本机网络」）：按当前系统网络 / TUN 出口探测国家并映射语言与时区。
+    /// 配置了代理或开启本机物理网卡隔离时严禁调用本方法，须走 `resolve(proxy:...)` 保持 Fail-Closed。
+    public static func resolveSystemDirect(
+        timeout: TimeInterval = 2.5,
+        fetch: DirectFetch = systemDirectFetch
+    ) -> ProxyGeoResult? {
+        resolveSystemDirectImpl(
+            timeout: timeout,
+            isCancelled: { Task.isCancelled },
+            fetch: { url, timeout, _ in fetch(url, timeout) }
+        )
+    }
+
+    /// 可取消版本：`isCancelled` 不设默认值以避免与 `resolveSystemDirect(timeout:fetch:)` 产生重载二义性。
+    public static func resolveSystemDirect(
+        timeout: TimeInterval = 2.5,
+        isCancelled: @escaping @Sendable () -> Bool,
+        fetch: CancellableDirectFetch = cancellableSystemDirectFetch
+    ) -> ProxyGeoResult? {
+        resolveSystemDirectImpl(
+            timeout: timeout,
+            isCancelled: isCancelled,
+            fetch: fetch
+        )
+    }
+
+    private static func resolveSystemDirectImpl(
+        timeout: TimeInterval,
+        isCancelled: @escaping @Sendable () -> Bool,
+        fetch: CancellableDirectFetch
+    ) -> ProxyGeoResult? {
+        for endpoint in endpoints {
+            if isCancelled() { return nil }
+            guard let body = fetch(endpoint.url, timeout, isCancelled),
+                  let parsed = parse(body, kind: endpoint.kind),
+                  let result = result(country: parsed.country, timeZone: parsed.timeZone, source: .lookup(endpoint.url))
+            else { continue }
+            return result
+        }
+        return nil
+    }
 
     public static func resolve(
         proxy: ProxySettings?,
@@ -287,6 +338,127 @@ public enum ProxyGeoResolver {
     // MARK: - 经代理请求
 
     static let maxResponseBytes = 65_536
+
+    /// 经系统网络（原生继承 macOS 系统代理与 TUN 路由，与普通直连 WKWebView 一致）获取 GeoIP 正文。
+    public static let systemDirectFetch: DirectFetch = { urlString, timeout in
+        performSystemDirectFetch(urlString: urlString, timeout: timeout, isCancelled: { Task.isCancelled })
+    }
+
+    public static let cancellableSystemDirectFetch: CancellableDirectFetch = { urlString, timeout, isCancelled in
+        performSystemDirectFetch(urlString: urlString, timeout: timeout, isCancelled: isCancelled)
+    }
+
+    private final class BoundedDirectFetchDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        let maxBytes: Int
+        let semaphore = DispatchSemaphore(value: 0)
+        private let lock = NSLock()
+        private var buffer = Data()
+        private var rejected = false
+        private var finished = false
+
+        init(maxBytes: Int) {
+            self.maxBytes = maxBytes
+        }
+
+        func resultData() -> Data? {
+            lock.lock()
+            defer { lock.unlock() }
+            return rejected ? nil : buffer
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            guard let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  response.expectedContentLength <= Int64(maxBytes) else {
+                markRejected()
+                completionHandler(.cancel)
+                return
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            lock.lock()
+            let overflow = rejected || buffer.count + data.count > maxBytes
+            if overflow {
+                rejected = true
+                buffer.removeAll(keepingCapacity: false)
+            } else {
+                buffer.append(data)
+            }
+            lock.unlock()
+            if overflow {
+                dataTask.cancel()
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            if error != nil {
+                markRejected()
+            }
+            lock.lock()
+            let shouldSignal = !finished
+            finished = true
+            lock.unlock()
+            if shouldSignal {
+                semaphore.signal()
+            }
+        }
+
+        private func markRejected() {
+            lock.lock()
+            rejected = true
+            buffer.removeAll(keepingCapacity: false)
+            lock.unlock()
+        }
+    }
+
+    private static func performSystemDirectFetch(
+        urlString: String,
+        timeout: TimeInterval,
+        isCancelled: () -> Bool
+    ) -> String? {
+        if isCancelled() { return nil }
+        guard let url = URL(string: urlString) else { return nil }
+        let safeTimeout = clampedTimeout(timeout)
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = safeTimeout
+        config.timeoutIntervalForResource = safeTimeout
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+
+        let delegate = BoundedDirectFetchDelegate(maxBytes: maxResponseBytes)
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: safeTimeout)
+        request.httpMethod = "GET"
+        let task = session.dataTask(with: request)
+        task.resume()
+
+        let deadline = DispatchTime.now() + safeTimeout + 0.5
+        while true {
+            if isCancelled() {
+                task.cancel()
+                return nil
+            }
+            let now = DispatchTime.now()
+            if now >= deadline {
+                task.cancel()
+                return nil
+            }
+            let step = min(deadline, now + .milliseconds(50))
+            if delegate.semaphore.wait(timeout: step) == .success {
+                break
+            }
+        }
+        if isCancelled() { return nil }
+        return delegate.resultData().flatMap { String(data: $0, encoding: .utf8) }
+    }
 
     /// 用系统自带的 /usr/bin/curl 经代理请求：socks5h（DNS 也走代理）或 HTTP CONNECT。
     /// 代理地址和账号经标准输入的配置传给 curl（`-K -`），不出现在进程参数里。

@@ -123,6 +123,103 @@ final class ProxyGeoResolverTests: XCTestCase {
         XCTAssertTrue(fake.urls.isEmpty)
     }
 
+    func testResolveSystemDirectMapsJapanExitToJapaneseAndTokyo() throws {
+        let result = try XCTUnwrap(ProxyGeoResolver.resolveSystemDirect { url, _ in
+            if url == Self.ipwhois {
+                return #"{"success":true,"country_code":"JP","timezone":{"id":"Asia/Tokyo"}}"#
+            }
+            return nil
+        })
+        XCTAssertEqual(result.countryCode, "JP")
+        XCTAssertEqual(result.languages, ["ja-JP", "ja"])
+        XCTAssertEqual(result.timeZoneIdentifier, "Asia/Tokyo")
+        XCTAssertEqual(result.source, .lookup(Self.ipwhois))
+    }
+
+    func testResolveSystemDirectAbortsPromptlyOnCancellation() {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var count = 0
+            func bump() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                count += 1
+                return count
+            }
+        }
+        let counter = Counter()
+        let result = ProxyGeoResolver.resolveSystemDirect(
+            timeout: 5,
+            isCancelled: { counter.count >= 1 },
+            fetch: { _, _, _ in
+                _ = counter.bump()
+                return nil
+            }
+        )
+        XCTAssertNil(result)
+        XCTAssertEqual(counter.count, 1, "取消后不得继续请求后续端点")
+    }
+
+    func testSystemDirectFetchCancelsOversizedStream() throws {
+        let serverFD = socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(serverFD, 0)
+        defer { close(serverFD) }
+
+        var yes: Int32 = 1
+        setsockopt(serverFD, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bindResult = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(serverFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(bindResult, 0)
+        XCTAssertEqual(listen(serverFD, 4), 0)
+
+        var boundAddr = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &boundAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(serverFD, $0, &len)
+            }
+        }
+        let port = UInt16(bigEndian: boundAddr.sin_port)
+
+        let served = expectation(description: "served oversized stream")
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { served.fulfill() }
+            let clientFD = accept(serverFD, nil, nil)
+            guard clientFD >= 0 else { return }
+            defer { close(clientFD) }
+            var reqBuf = [UInt8](repeating: 0, count: 1024)
+            _ = read(clientFD, &reqBuf, reqBuf.count)
+            // 不带 Content-Length，分块连续写入超过 64 KiB 以验证流式截断
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n"
+            _ = header.withCString { write(clientFD, $0, strlen($0)) }
+            let chunk = [UInt8](repeating: UInt8(ascii: "A"), count: 16_384)
+            for _ in 0..<8 {
+                let written = chunk.withUnsafeBytes { write(clientFD, $0.baseAddress, $0.count) }
+                if written <= 0 { break }
+            }
+        }
+
+        let started = DispatchTime.now()
+        let body = ProxyGeoResolver.cancellableSystemDirectFetch(
+            "http://127.0.0.1:\(port)/oversized",
+            5,
+            { false }
+        )
+        let elapsedSeconds = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000_000
+        wait(for: [served], timeout: 3)
+        XCTAssertNil(body, "超过 64 KiB 上限的流式响应必须被截断丢弃")
+        XCTAssertLessThan(elapsedSeconds, 2.0, "超限流应立刻取消而非等到超时")
+    }
+
     /// 真的跑一次 curl：代理端口没人监听，应当很快返回 nil，不挂住。
     func testCurlFetchToClosedProxyReturnsNil() {
         let closed = ProxySettings(name: "closed", kind: .socks5, host: "127.0.0.1", port: 9)
