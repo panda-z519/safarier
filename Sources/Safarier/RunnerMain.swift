@@ -156,7 +156,8 @@ enum RunnerMain {
             var resolvedGeo: ProxyGeoResult?
             if profile.followProxyLanguages || profile.followProxyTimeZone {
                 // 重新启动过的 Runner 直接使用上一次的解析结果，用完清掉环境变量，不再传给子进程。
-                let resolved = resolveFollowProxy(proxy: proxy, nodeHint: nodeHint)
+                let allowSystemDirect = !profile.hasOutboundProxy && !profile.bypassSystemProxy
+                let resolved = resolveFollowProxy(proxy: proxy, nodeHint: nodeHint, allowSystemDirect: allowSystemDirect)
                 resolvedGeo = resolved
                 for key in ProcessInfo.processInfo.environment.keys where key.hasPrefix("SAFARIER_GEO_") { unsetenv(key) }
                 if let resolved {
@@ -235,15 +236,23 @@ enum RunnerMain {
         }
     }
 
-    /// 跟随代理：重新启动过的 Runner 直接用带过来的结果；否则经代理探测出口国家（失败时按节点名推断）。
-    private static func resolveFollowProxy(proxy: ProxySettings?, nodeHint: String?) -> ProxyGeoResult? {
+    /// 跟随出口：重新启动过的 Runner 直接用带过来的结果；配置了代理或本机物理网卡隔离时严格经代理探测（失败按节点名推断），
+    /// 普通直连走系统网络/TUN 时按系统网络出口探测。
+    private static func resolveFollowProxy(proxy: ProxySettings?, nodeHint: String?, allowSystemDirect: Bool) -> ProxyGeoResult? {
         let environment = ProcessInfo.processInfo.environment
         if let carried = ProxyGeoResult(relaunchedFrom: environment) { return carried }
-        let password = proxy.flatMap { proxy -> String? in
-            guard proxy.username?.isEmpty == false else { return nil }
-            return try? KeychainCredentialStore().password(forKey: proxy.credentialKey)
+        let resolved: ProxyGeoResult?
+        if let proxy {
+            let password: String? = {
+                guard proxy.username?.isEmpty == false else { return nil }
+                return try? KeychainCredentialStore().password(forKey: proxy.credentialKey)
+            }()
+            resolved = ProxyGeoResolver.resolve(proxy: proxy, password: password, nodeHint: nodeHint)
+        } else if allowSystemDirect {
+            resolved = ProxyGeoResolver.resolveSystemDirect()
+        } else {
+            resolved = nil
         }
-        let resolved = ProxyGeoResolver.resolve(proxy: proxy, password: password, nodeHint: nodeHint)
         if let resolved {
             FileHandle.standardError.write(Data("[geo] 出口 \(resolved.countryCode)：语言 \(resolved.languages)，时区 \(resolved.timeZoneIdentifier)（\(resolved.source)）\n".utf8))
         }

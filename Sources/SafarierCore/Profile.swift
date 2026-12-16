@@ -161,9 +161,9 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         proxyID != nil || subscriptionID != nil || !(customOutboundJSON?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
     }
 
-    /// 是否支持按出口 IP 自动匹配语言/时区（远程代理/节点/自定义出站，或经本地 sing-box 绑定物理网卡的本机直连）。
+    /// 是否支持按出口 IP 自动匹配语言/时区（远程代理/节点/自定义出站、本机物理网卡直连，以及直连走本机系统网络/TUN 均支持）。
     public var supportsFollowExitRegion: Bool {
-        hasOutboundProxy || bypassSystemProxy
+        true
     }
 
     /// 当前是否处于「洁净一次性持久环境」状态（真持久存储 + 关闭时询问保留或销毁）。

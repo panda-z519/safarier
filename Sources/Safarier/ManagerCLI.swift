@@ -116,6 +116,7 @@ enum ManagerCLI {
             case ("ext", "remove"): return try removeExtension(workspace, try ParsedArguments(arguments.dropFirst(2)))
             case ("ext", "userscripts"): return try runUserscriptsCLI(workspace, arguments: Array(arguments.dropFirst(2)))
             case ("agent", let sub): return try runAgent(workspace, subcommand: sub, arguments: Array(arguments.dropFirst(2)))
+            case ("_purge-datastore", _): return try purgeDataStoreAfterExit(try ParsedArguments(arguments.dropFirst()))
             case ("launch", _): return try launch(workspace, try ParsedArguments(arguments.dropFirst(), flags: ["--background"]), probe: false)
             case ("probe", _): return try launch(workspace, try ParsedArguments(arguments.dropFirst()), probe: true)
             case ("help", _), ("--help", _), ("-h", _), (nil, _):
@@ -470,6 +471,25 @@ enum ManagerCLI {
                 .joined(separator: "  ")
                 .trimmingCharacters(in: .whitespaces))
         }
+    }
+
+    /// 内部延迟清理入口：由洁净环境 Runner 在退出前拉起，等 Runner 进程彻底结束释放 WebKit 网络进程后删除持久数据存储。
+    static func purgeDataStoreAfterExit(_ args: ParsedArguments) throws -> Int32 {
+        let id = try args.positionalUUID(0, name: "PROFILE_ID")
+        if let rawPID = args.value("--after-pid") {
+            guard let pid = pid_t(rawPID), pid > 0 else {
+                throw CLIError("--after-pid must be a positive integer")
+            }
+            let deadline = DispatchTime.now() + .seconds(10)
+            while kill(pid, 0) == 0 || errno == EPERM {
+                if DispatchTime.now() >= deadline { break }
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+        }
+        try waitForMainActorTask {
+            try await DataStoreManager().removePersistentData(for: id)
+        }
+        return 0
     }
 
     static func printError(_ message: String) {

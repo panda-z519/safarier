@@ -184,13 +184,7 @@ struct ProfileEditorView: View {
             editor.values.bypassSystemProxy = false
             editor.values.localNetworkInterface = nil
         }
-        let supportsFollow = editor.values.outboundKind != .direct || editor.values.bypassSystemProxy
         syncAutomaticWebRTCState()
-        if !supportsFollow {
-            if editor.values.languageSource == .proxy { editor.values.languageSource = .system }
-            if editor.values.timeZoneSource == .proxy { editor.values.timeZoneSource = .system }
-            return
-        }
         // 新环境：选了代理或节点就默认跟随代理出口（自定义的不动）。
         guard original == nil, editor.values.outboundKind != .direct else { return }
         if editor.values.languageSource == .system { editor.values.languageSource = .proxy }
@@ -201,10 +195,6 @@ struct ProfileEditorView: View {
         editor.errorText = nil
         if !editor.values.bypassSystemProxy {
             editor.values.localNetworkInterface = nil
-            if editor.values.outboundKind == .direct {
-                if editor.values.languageSource == .proxy { editor.values.languageSource = .system }
-                if editor.values.timeZoneSource == .proxy { editor.values.timeZoneSource = .system }
-            }
         }
         syncAutomaticWebRTCState()
     }
@@ -624,7 +614,7 @@ struct ProfileEditorView: View {
     }
 
     private func regionSourcePicker(_ title: String, selection: Binding<RegionSource>, isLanguage: Bool = false) -> some View {
-        let followLabel = (editor.values.outboundKind == .direct && editor.values.bypassSystemProxy)
+        let followLabel = editor.values.outboundKind == .direct
             ? L10n.text("跟随出口（按出口 IP 自动匹配）")
             : DisplayText.followProxy
         return Picker(title, selection: selection) {

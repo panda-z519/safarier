@@ -89,10 +89,16 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     var replyToTermination: (Bool) -> Void = { NSApp.reply(toApplicationShouldTerminate: $0) }
     var onProfilesDidChange: (String) -> Void = { ProfilesSyncNotification.post(scope: $0) }
     var onExtensionsDidChange: (String) -> Void = { ExtensionsSyncNotification.post(scope: $0) }
-    /// 可注入的持久网站数据清理钩子（默认走 `DataStoreManager().removePersistentData`，单测可替换避免触碰真实 WebKit 目录）。
+    /// 可注入的持久网站数据清理钩子（默认走单次 `DataStoreManager().removePersistentData`，重试由本类统一控制避免嵌套叠加）。
     var removePersistentWebsiteData: @MainActor (UUID) async throws -> Void = { profileID in
-        try await DataStoreManager().removePersistentData(for: profileID)
+        try await DataStoreManager().removePersistentData(for: profileID, maxAttempts: 1)
     }
+    /// 当同进程内 WebKit 网络进程尚未释放目录句柄时，交由独立短命子进程在当前 Runner 退出后移除空存储目录。
+    var scheduleDeferredDataStoreRemoval: @MainActor (UUID) -> Void = { profileID in
+        BrowserSession.spawnDeferredDataStoreRemovalProcess(for: profileID)
+    }
+    /// 同进程内删除持久数据存储的重试间隔（毫秒），默认 150ms，单测可缩短。
+    var disposableRemovalRetryDelayMilliseconds: Int = 150
     /// 用户在洁净试用环境关闭确认中选择了「销毁环境与数据」后置真，阻止退出阶段再次写入历史或会话文件。
     private(set) var destroyedDisposableProfile = false
     /// 正在异步释放 WebView 并销毁洁净试用环境数据时的防重入与防提前退出守卫。
@@ -696,54 +702,98 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         onProfilesDidChange(ProfilesSyncNotification.workspaceScope(for: workspace.root))
     }
 
-    /// 彻底销毁当前洁净试用环境：先清空并释放所有持有该数据存储的 WebView/扩展引用，
-    /// 再以短退避重试删除底层持久化网站数据，最后删环境记录与运行产物，绝不留下孤儿数据。
+    /// 彻底销毁当前洁净试用环境：先在独立作用域内清空并释放所有持有该数据存储的 WebView/扩展/进程池引用，
+    /// 再以短退避重试删除底层持久化网站数据；若 WebKit 网络进程仍占用空目录句柄，交由退出后子进程清理，
+    /// 最后删环境记录与运行产物，避免无窗口僵尸进程或孤儿数据。
     func destroyDisposableProfileAndData() async throws {
         guard !isDestroyingDisposableProfile else { return }
         isDestroyingDisposableProfile = true
         defer { isDestroyingDisposableProfile = false }
 
-        // 1. 先主动清空当前存储中的全部 Cookie / Storage / Cache，并置位防退出写回历史。
-        let activeStore = configuration.websiteDataStore
-        await activeStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
+        // 1. 在独立作用域内主动清空全部 Cookie / Storage / Cache，返回后立即释放局部存储引用。
+        await clearActiveWebsiteData()
         destroyedDisposableProfile = true
 
-        // 2. 释放全部强持有当前 WKWebsiteDataStore 的窗口 WebView、扩展桥接与配置引用，
-        // 避免 WKWebsiteDataStore.remove(forIdentifier:) 因活跃占用而失败。
-        if #available(macOS 15.4, *) {
-            extensionBridge?.shutdown()
-            extensionBridgeStorage = nil
-        }
-        let openSnapshot = controllers
-        for controller in openSnapshot {
-            controller.window.close()
-        }
-        configuration.websiteDataStore = .nonPersistent()
+        // 2. 在独立作用域内释放全部强持有当前 WKWebsiteDataStore 的窗口 WebView、扩展桥接与进程池引用。
+        closeAllWindowsAndDetachDataStore()
+        await Task.yield()
 
-        // 3. 短退避重试删除底层持久化数据存储，给 WebKit 网络进程释放文件句柄留出窗口。
+        // 3. 短退避重试删除底层持久化数据存储（仅针对网络进程占用错误重试，非占用错误立即上抛）。
         var lastError: Error?
         var removed = false
-        for attempt in 0..<6 {
+        let maxAttempts = 6
+        let delayMs = max(0, disposableRemovalRetryDelayMilliseconds)
+        for attempt in 0..<maxAttempts {
             do {
                 try await removePersistentWebsiteData(profile.id)
                 removed = true
                 break
             } catch {
                 lastError = error
-                if attempt < 5 {
-                    try? await Task.sleep(for: .milliseconds(120))
+                guard DataStoreManager.isDataStoreInUseError(error) else {
+                    break
+                }
+                if attempt + 1 < maxAttempts, delayMs > 0 {
+                    try? await Task.sleep(for: .milliseconds(delayMs))
                 }
             }
         }
-        guard removed else {
-            destroyedDisposableProfile = false
-            throw lastError ?? CocoaError(.fileWriteUnknown)
+        var needsDeferredRemoval = false
+        if !removed {
+            if let lastError, DataStoreManager.isDataStoreInUseError(lastError) {
+                // 网站数据已在第 1 步清空；删完环境记录后再交由独立子进程在当前 Runner 退出后移除底层空目录。
+                needsDeferredRemoval = true
+            } else {
+                destroyedDisposableProfile = false
+                throw lastError ?? CocoaError(.fileWriteUnknown)
+            }
         }
 
         try workspace.profiles.delete(id: profile.id)
         workspace.removeRunnerArtifacts(for: profile.id)
         profile.cleanDisposable = false
+        if needsDeferredRemoval {
+            scheduleDeferredDataStoreRemoval(profile.id)
+        }
         onProfilesDidChange(ProfilesSyncNotification.workspaceScope(for: workspace.root))
+    }
+
+    private func clearActiveWebsiteData() async {
+        await configuration.websiteDataStore.removeData(
+            ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+            modifiedSince: .distantPast
+        )
+    }
+
+    private func closeAllWindowsAndDetachDataStore() {
+        if #available(macOS 15.4, *) {
+            extensionBridge?.shutdown()
+            extensionBridgeStorage = nil
+        }
+        let openSnapshot = controllers
+        for controller in openSnapshot {
+            controller.webView.stopLoading()
+            controller.webView.removeFromSuperview()
+            controller.window.close()
+        }
+        configuration.websiteDataStore = .nonPersistent()
+    }
+
+    /// 拉起独立短命后台子进程，待当前 Runner 退出释放 WebKit 网络进程后移除指定 UUID 的持久数据存储。
+    private static func spawnDeferredDataStoreRemovalProcess(for profileID: UUID) {
+        guard let executableURL = Bundle.main.executableURL else { return }
+        let process = Process()
+        process.executableURL = executableURL
+        process.arguments = [
+            "_purge-datastore",
+            profileID.uuidString,
+            "--after-pid",
+            String(ProcessInfo.processInfo.processIdentifier),
+        ]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try? process.run()
     }
 
     /// 确认框的结果：选了「关闭」返回 true；同时勾了「不再询问」就关掉开关。

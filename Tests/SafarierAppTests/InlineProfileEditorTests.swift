@@ -993,6 +993,29 @@ final class InlineProfileEditorTests: XCTestCase {
         XCTAssertTrue(StrictSignupPreflightAuditor.applyAutoFixes(to: &customMatched, input: customInput))
         XCTAssertEqual(customMatched.languageSource, .custom, "同国自定义语言不应被一键修复覆写")
         XCTAssertEqual(customMatched.timeZoneSource, .custom, "同国自定义时区不应被一键修复覆写")
+
+        // 2c. 普通直连（未开启强制本机网络）默认保持跟随系统，未实测出口前不得催促或一键改成跟随出口
+        var plainDirect = values
+        plainDirect.outboundKind = .direct
+        plainDirect.bypassSystemProxy = false
+        plainDirect.languageSource = .system
+        plainDirect.timeZoneSource = .system
+        let plainDirectInput = StrictSignupPreflightAuditor.AuditInput(
+            values: plainDirect,
+            isNew: true,
+            localNetworkSnapshot: snapshot,
+            installedExtensions: [],
+            engineBaseline: matchingBaseline,
+            liveGeo: nil,
+            systemRegionCode: "CN",
+            systemTimeZoneIdentifier: "Asia/Shanghai"
+        )
+        let plainDirectReport = StrictSignupPreflightAuditor.audit(plainDirectInput)
+        let regionItem = try XCTUnwrap(plainDirectReport.items.first { $0.id == .regionConsistency })
+        XCTAssertEqual(regionItem.severity, .pass, "普通直连默认跟随系统且未实测出口时不应报提醒")
+        XCTAssertFalse(StrictSignupPreflightAuditor.applyAutoFixes(to: &plainDirect, input: plainDirectInput))
+        XCTAssertEqual(plainDirect.languageSource, .system)
+        XCTAssertEqual(plainDirect.timeZoneSource, .system)
         XCTAssertEqual(customMatched.timeZone, "America/New_York")
         XCTAssertTrue(customMatched.spi.contains(.engineTimeZone), "应仅补开引擎层时区同步")
 

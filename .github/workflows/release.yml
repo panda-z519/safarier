@@ -63,6 +63,26 @@ jobs:
             exit 1
           fi
           [ "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" ]
+          if [[ "$stage_label" == "Beta" ]]; then
+            # 主分支可能也是测试分支的祖先，仅检查分支包含关系会放过误打的标签。
+            if [[ "$(git rev-parse HEAD)" != "$(git rev-parse --verify refs/remotes/origin/beta/extension-marketplace)" ]]; then
+              echo "测试版必须从 beta/extension-marketplace 最新提交打标签"
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor refs/remotes/origin/main HEAD; then
+              echo "测试版发布前请先合并最新 main"
+              exit 1
+            fi
+            grep -Fq 'BetaExtensionMarketplaceView(model:' Sources/Safarier/ManagerGUI/ExtensionsWorkspaceView.swift || {
+              echo "扩展中心缺少外接市场入口"
+              exit 1
+            }
+          elif [[ "$is_prerelease" == "false" ]]; then
+            git merge-base --is-ancestor HEAD refs/remotes/origin/main || {
+              echo "正式版必须从 main 打标签"
+              exit 1
+            }
+          fi
           echo "SAFARIER_VERSION=${RELEASE_TAG#v}" >> "$GITHUB_ENV"
           echo "IS_PRERELEASE=$is_prerelease" >> "$GITHUB_ENV"
           echo "STAGE_LABEL=$stage_label" >> "$GITHUB_ENV"
@@ -70,6 +90,23 @@ jobs:
       - uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: latest-stable
+
+      - name: 验证测试版外接市场、在线源和版本入口
+        if: env.STAGE_LABEL == 'Beta'
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/beta-marketplace-tests.log"
+          swift test --filter 'BetaMarketplaceManagerTests|BuildChannelAndBetaMarketplaceTests|ManagerExtensionWorkspaceTests' 2>&1 | tee "$log"
+          # 筛选器零匹配也可能成功退出，确认关键用例实际执行通过。
+          for test in testBetaMarketplaceLifecycleLoadRollbackAndUnplugPreservation \
+                      testMultiSourceAllAggregationPartialFaultToleranceAndStyleInstalledRecognition \
+                      testLocalizedCompactCountsChannelGateAndSettingsStoreCorruptionProtection; do
+            grep -E "Test Case .*${test}[^[:alnum:]_]+passed" "$log" || {
+              echo "缺少通过记录 $test"
+              exit 1
+            }
+          done
 
       - uses: actions/setup-go@v5
         with:
@@ -100,6 +137,16 @@ jobs:
           set -euo pipefail
           for arch in arm64 x86_64 universal; do
             SAFARIER_ARCH="$arch" scripts/build-app.sh
+            if [[ "$STAGE_LABEL" == "Beta" ]]; then
+              app=dist/Safarier.app/Contents
+              [ "$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")" = "$SAFARIER_VERSION" ]
+              for feature in BetaExtensionMarketplaceView BetaUserscriptMarketItem; do
+                LC_ALL=C grep -aFq "$feature" "$app/MacOS/Safarier" || {
+                  echo "$arch 安装包缺少外接市场组件 $feature"
+                  exit 1
+                }
+              done
+            fi
             archive="Safarier-${RELEASE_TAG}-macOS-${arch}.zip"
             ditto -c -k --sequesterRsrc --keepParent dist/Safarier.app "dist/$archive"
             (cd dist && shasum -a 256 "$archive" > "$archive.sha256")

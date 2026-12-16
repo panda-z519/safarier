@@ -332,7 +332,7 @@ final class ProfileTests: XCTestCase {
         let normal = Profile(name: "Normal", mode: .persistent)
         XCTAssertFalse(normal.cleanDisposable)
         XCTAssertFalse(normal.isCleanDisposablePersistent)
-        XCTAssertFalse(normal.supportsFollowExitRegion)
+        XCTAssertTrue(normal.supportsFollowExitRegion, "普通直连走本机网络/TUN 也支持按出口 IP 自动匹配语言与时区")
 
         let ephemeral = Profile(name: "Eph", mode: .ephemeral, cleanDisposable: true)
         XCTAssertFalse(ephemeral.cleanDisposable, "临时模式不启用洁净持久试用标记")

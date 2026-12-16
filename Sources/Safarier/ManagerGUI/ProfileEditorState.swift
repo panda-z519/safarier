@@ -80,9 +80,6 @@ struct ProfileEditorValues: Equatable {
     func profile(original: Profile?) throws -> Profile {
         let tabs = try startupTabs.enumerated().map { try $0.element.validatedTab(at: $0.offset) }
 
-        if outboundKind == .direct && !bypassSystemProxy, languageSource == .proxy || timeZoneSource == .proxy {
-            throw ProfileEditorError.invalid(L10n.text("「跟随出口」需要选择代理、订阅节点或开启「强制使用本机网络」。"))
-        }
         if let message = ProfileEditorView.customRegionError(languageSource: languageSource, languages: languages, timeZoneSource: timeZoneSource, timeZone: timeZone) {
             throw ProfileEditorError.invalid(message)
         }
