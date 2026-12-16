@@ -130,6 +130,15 @@ final class ExtensionPopupWebViewDelegate: NSObject, WKUIDelegate, WKNavigationD
             return
         }
         let isTopLevel = navigationAction.targetFrame?.isMainFrame != false
+        if let url = navigationAction.request.url, BrowserWindowController.isExternalAppURL(url) {
+            decisionHandler(.cancel)
+            let isSubframe = navigationAction.targetFrame?.isMainFrame == false
+            let host = resolvedHost()
+            Task { @MainActor in
+                host?.handleExternalAppURL(url, sourceHost: nil, isSubframe: isSubframe)
+            }
+            return
+        }
         if isTopLevel,
            let url = navigationAction.request.url,
            let scheme = url.scheme?.lowercased(),
@@ -178,6 +187,12 @@ final class ExtensionPopupWebViewDelegate: NSObject, WKUIDelegate, WKNavigationD
         if let targetURL = navigationAction.request.url,
            !targetURL.absoluteString.isEmpty,
            targetURL.absoluteString != "about:blank" {
+            if BrowserWindowController.isExternalAppURL(targetURL) {
+                Task { @MainActor in
+                    host?.handleExternalAppURL(targetURL, sourceHost: nil, isSubframe: false)
+                }
+                return nil
+            }
             if let extContext = bridge.runtime?.controller.extensionContext(for: targetURL) {
                 if wantsWindow {
                     let source: BrowserSession.WebViewContentSource = extContext.webViewConfiguration.map {
