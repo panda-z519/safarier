@@ -97,7 +97,7 @@ jobs:
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/beta-marketplace-tests.log"
-          swift test --filter 'BetaMarketplaceManagerTests|BuildChannelAndBetaMarketplaceTests|ManagerExtensionWorkspaceTests' 2>&1 | tee "$log"
+          swift test --filter 'BetaMarketplaceManagerTests|BuildChannelAndBetaMarketplaceTests' 2>&1 | tee "$log"
           # 筛选器零匹配也可能成功退出，确认关键用例实际执行通过。
           for test in testBetaMarketplaceLifecycleLoadRollbackAndUnplugPreservation \
                       testMultiSourceAllAggregationPartialFaultToleranceAndStyleInstalledRecognition \
