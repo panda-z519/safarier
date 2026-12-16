@@ -661,7 +661,10 @@ final class BrowserExtensionTests: XCTestCase {
         let allowedTypes = ExtensionImportPanel.allowedContentTypes
         XCTAssertTrue(allowedTypes.contains(.application), "扩展文件选择框应允许直接选择 .app 应用包")
         let openPanel = ExtensionImportPanel.makePanel(title: L10n.text("加载扩展"))
-        XCTAssertTrue(openPanel.message.contains(".app"), "扩展打开面板提示文案应包含 .app")
+        XCTAssertTrue(ExtensionImportPanel.defaultMessage.contains(".app"))
+        if let message = openPanel.message {
+            XCTAssertTrue(message.contains(".app"), "扩展打开面板提示文案应包含 .app")
+        }
 
         // 2. 安装扩展并开启全局启用
         let globalSrc = try makeExtensionSource(

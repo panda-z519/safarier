@@ -5,6 +5,10 @@ import SafarierCore
 /// 全局共享的扩展导入与目录选择面板：供 ManagerGUI 与 Browser 窗口共用唯一 `UTType` 与配置。
 @MainActor
 enum ExtensionImportPanel {
+    nonisolated static let defaultTitle = L10n.text("导入 Safari 扩展")
+    nonisolated static let defaultMessage = L10n.text("选择包含 manifest.json 的 Safari 扩展目录，或 .app、.appex、.zip 扩展包")
+    nonisolated static let defaultPrompt = L10n.text("导入")
+
     static var allowedContentTypes: [UTType] {
         var types: [UTType] = [.application, .folder, .zip]
         if let appexType = UTType(filenameExtension: "appex", conformingTo: .package) {
@@ -14,9 +18,9 @@ enum ExtensionImportPanel {
     }
 
     static func makePanel(
-        title: String = L10n.text("导入 Safari 扩展"),
-        message: String = L10n.text("选择包含 manifest.json 的 Safari 扩展目录，或 .app、.appex、.zip 扩展包"),
-        prompt: String = L10n.text("导入")
+        title: String = defaultTitle,
+        message: String = defaultMessage,
+        prompt: String = defaultPrompt
     ) -> NSOpenPanel {
         let panel = NSOpenPanel()
         panel.title = title
@@ -32,9 +36,9 @@ enum ExtensionImportPanel {
 
     static func present(
         attachedTo window: NSWindow? = nil,
-        title: String = L10n.text("导入 Safari 扩展"),
-        message: String = L10n.text("选择包含 manifest.json 的 Safari 扩展目录，或 .app、.appex、.zip 扩展包"),
-        prompt: String = L10n.text("导入"),
+        title: String = defaultTitle,
+        message: String = defaultMessage,
+        prompt: String = defaultPrompt,
         onSelect: @escaping (URL) -> Void
     ) {
         let panel = makePanel(title: title, message: message, prompt: prompt)
