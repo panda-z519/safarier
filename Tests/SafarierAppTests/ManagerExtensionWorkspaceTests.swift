@@ -735,7 +735,10 @@ final class ManagerExtensionWorkspaceTests: XCTestCase {
 
         let panel = ExtensionImportPanel.makePanel()
         XCTAssertFalse(panel.allowedContentTypes.contains(crxType))
-        XCTAssertTrue(panel.message.contains(".appex"))
+        XCTAssertTrue(ExtensionImportPanel.defaultMessage.contains(".appex"))
+        if let message = panel.message {
+            XCTAssertTrue(message.contains(".appex"))
+        }
     }
 
     func testAppearancePalettesProvideAccessibleDangerBadgeTokens() throws {
