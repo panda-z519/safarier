@@ -269,7 +269,7 @@ final class ManagerAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         // 终端里直接运行裸二进制（没有 Info.plist）时，默认不进 Dock，窗口也不会到前台。
-        NSApp.setActivationPolicy(.regular)
+        TestWindowPresentation.setActivationPolicy(.regular)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -280,7 +280,7 @@ final class ManagerAppDelegate: NSObject, NSApplicationDelegate {
             LanguageMenuController.shared.install()
             UpdateChannelMenuController.shared.install()
         }
-        NSApp.activate(ignoringOtherApps: true)
+        TestWindowPresentation.activateApp(ignoringOtherApps: true)
         if let workspace = ManagerApp.workspace {
             startObservingWakeup(scope: workspace.managerWakeupScope)
         }
@@ -363,20 +363,22 @@ final class ManagerAppDelegate: NSObject, NSApplicationDelegate {
     /// 统一唤出主管理窗口：已有窗口直接前置/取消最小化，已关闭时经 SwiftUI `openWindow` 重新打开。
     func showMainWindow() {
         NSApp.unhide(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        TestWindowPresentation.activateApp(ignoringOtherApps: true)
         if let window = trackedMainWindow, window.isVisible || window.isMiniaturized {
             if window.isMiniaturized { window.deminiaturize(nil) }
-            window.makeKeyAndOrderFront(nil)
+            TestWindowPresentation.present(window)
             return
         }
         if let openMainWindowHandler {
             openMainWindowHandler()
             DispatchQueue.main.async { [weak self] in
-                self?.trackedMainWindow?.makeKeyAndOrderFront(nil)
-                NSApp.activate(ignoringOtherApps: true)
+                if let window = self?.trackedMainWindow {
+                    TestWindowPresentation.present(window)
+                }
+                TestWindowPresentation.activateApp(ignoringOtherApps: true)
             }
         } else if let window = trackedMainWindow {
-            window.makeKeyAndOrderFront(nil)
+            TestWindowPresentation.present(window)
         }
     }
 }

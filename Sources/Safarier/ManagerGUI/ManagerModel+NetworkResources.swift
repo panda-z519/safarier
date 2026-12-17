@@ -3,6 +3,72 @@ import SafarierCore
 import SafarierNetwork
 
 extension ManagerModel {
+    // MARK: - 宿主机 VPN / TUN 工作区策略
+
+    var hostVPNBannerPresentation: HostVPNBannerPresentation {
+        let primary = localNetworkSnapshot.primaryOnlinePhysicalService
+        return HostVPNBannerPresentation.resolve(
+            policy: hostVPNPolicy,
+            hasActiveTunnel: localNetworkSnapshot.hasActiveTunnel,
+            primaryPhysicalDisplayName: primary?.resolvedDisplayName,
+            primaryPhysicalInterfaceName: primary?.interfaceName
+        )
+    }
+
+    func setHostVPNPolicy(_ policy: HostVPNPolicy) {
+        let previousPolicy = hostVPNPolicy
+        let previousDiskPolicy = workspace.hostVPNPolicy
+        do {
+            let saved = try workspace.networkSettings.setHostVPNPolicy(policy)
+            HostNetworkUnderlayResolver.resetCache()
+            invalidatePendingBackgroundReload()
+            if previousPolicy != saved.hostVPNPolicy || previousDiskPolicy != saved.hostVPNPolicy {
+                hostVPNPolicy = saved.hostVPNPolicy
+                invalidateTestsAfterHostVPNPolicyChange()
+            }
+        } catch {
+            report(L10n.text("保存宿主机 VPN 策略失败"), error)
+        }
+    }
+
+    /// 宿主机 VPN 策略变化后，取消旧策略下运行中/排队中的测速并清空过期的延迟结果，避免旧策略结果污染界面或误触发逃生条。
+    func invalidateTestsAfterHostVPNPolicyChange() {
+        for task in proxyTestTasks.values {
+            task.cancel()
+        }
+        proxyTestTasks.removeAll()
+        if !proxyTests.isEmpty {
+            proxyTests = [:]
+        }
+
+        nodeTestQueue.removeAll()
+        nodeTestRuns.removeAll()
+        for task in nodeTestFlushTasks.values {
+            task.cancel()
+        }
+        nodeTestFlushTasks.removeAll()
+        nodeTestPendingBuffers.removeAll()
+        // 保留 `nodeTestTasks` 条目直到旧批次收尾清理完，防止连续取消堆积后台辅助进程。
+        for task in nodeTestTasks.values {
+            task.cancel()
+        }
+        if !probeState.nodeTests.isEmpty {
+            probeState.nodeTests = [:]
+        }
+    }
+
+    /// 绕过本机 VPN 测速全部失败时的一键逃生闭环：切至允许经本机 VPN 中转并立即复测当前订阅全部节点。
+    func switchToHostVPNRelayAndRetest(subscription: Subscription) {
+        setHostVPNPolicy(.allowRelay)
+        guard hostVPNPolicy == .allowRelay else { return }
+        let latest = (try? workspace.subscriptions.record(id: subscription.id)) ?? subscription
+        guard !latest.nodes.isEmpty else { return }
+        if isTestingNodes(subscriptionID: latest.id) {
+            cancelNodeTests(subscriptionID: latest.id)
+        }
+        testNodes(latest.nodes, subscriptionID: latest.id)
+    }
+
     // MARK: - 代理管理与连通性测试
 
     func proxies(using subscription: Subscription) -> [ProxySettings] {
@@ -38,12 +104,25 @@ extension ManagerModel {
                 password = nil
             }
             let tester = proxyTester
+            let currentPolicy = workspace.hostVPNPolicy
+            let snapshotProvider = localNetworkSnapshotProvider
             proxyTests[current.id] = .running
             proxyTestTasks[current.id] = Task { @MainActor [weak self] in
                 let outcome: ProxyTestState?
                 do {
                     if let chain {
-                        outcome = .success(try await ProxyConnectionTester.check(chain: chain, using: tester))
+                        let plan = try await CooperativePoolOffloader.run { _ in
+                            try HostVPNUnderlayPlanner.plan(
+                                forChain: chain,
+                                policy: currentPolicy,
+                                snapshotProvider: snapshotProvider
+                            )
+                        }
+                        outcome = .success(try await ProxyConnectionTester.check(
+                            chain: chain,
+                            underlay: plan.underlay,
+                            using: tester
+                        ))
                     } else {
                         outcome = .success(try await tester(current, password))
                     }
@@ -59,7 +138,8 @@ extension ManagerModel {
                 // 前置直接与生成链路时捕获的快照比较，避免解析过程中刷新订阅后误用新节点作比较依据。
                 // 不重新解析链路或读取钥匙串。
                 let latest = try? self.workspace.proxies.all()
-                guard latest?.first(where: { $0.id == current.id }) == current else {
+                guard self.workspace.hostVPNPolicy == currentPolicy,
+                      latest?.first(where: { $0.id == current.id }) == current else {
                     self.proxyTests[current.id] = nil
                     return
                 }
@@ -168,6 +248,7 @@ extension ManagerModel {
         }
 
         let tester = nodeBatchTester
+        let batchPolicy = workspace.hostVPNPolicy
         for batch in startedBatches {
             let subscriptionID = batch.subscriptionID
             let run = batch.run
@@ -178,7 +259,8 @@ extension ManagerModel {
                 do {
                     try await tester(nodes) { [weak self] id, result in
                         await self?.receiveNodeTest(result, nodeID: id, nodesByID: nodesByID,
-                                                    subscriptionID: subscriptionID, run: run)
+                                                    subscriptionID: subscriptionID, run: run,
+                                                    batchPolicy: batchPolicy)
                     }
                 } catch is CancellationError { }
                 catch { failure = .failure(DisplayText.describe(error)) }
@@ -186,14 +268,15 @@ extension ManagerModel {
                 self.nodeTestTasks[subscriptionID] = nil
                 if self.nodeTestRuns[subscriptionID] == run {
                     self.nodeTestFlushTasks.removeValue(forKey: subscriptionID)?.cancel()
-                    self.flushPendingNodeTests(for: subscriptionID, expectedRun: run)
+                    self.flushPendingNodeTests(for: subscriptionID, expectedRun: run, expectedPolicy: batchPolicy)
                     self.nodeTestRuns[subscriptionID] = nil
                     let currentNodeTests = self.probeState.nodeTests
                     let hasRemainingRunning = nodes.contains {
                         currentNodeTests[NodeTestKey(subscriptionID: subscriptionID, nodeID: $0.id)] == .running
                     }
                     if hasRemainingRunning {
-                        let latest = try? self.workspace.subscriptions.record(id: subscriptionID)
+                        let policyUnchanged = (self.workspace.hostVPNPolicy == batchPolicy)
+                        let latest = policyUnchanged ? (try? self.workspace.subscriptions.record(id: subscriptionID)) : nil
                         let latestByID = latest.map {
                             Dictionary($0.nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                         } ?? [:]
@@ -202,7 +285,7 @@ extension ManagerModel {
                         for node in nodes {
                             let key = NodeTestKey(subscriptionID: subscriptionID, nodeID: node.id)
                             if finalNodeTests[key] == .running {
-                                let nextState: ProxyTestState? = (latestByID[node.id] == node) ? failure : nil
+                                let nextState: ProxyTestState? = (policyUnchanged && latestByID[node.id] == node) ? failure : nil
                                 if finalNodeTests[key] != nextState {
                                     finalNodeTests[key] = nextState
                                     finalChanged = true
@@ -224,7 +307,8 @@ extension ManagerModel {
         nodeID: UUID,
         nodesByID: [UUID: SubscriptionNode],
         subscriptionID: UUID,
-        run: UUID
+        run: UUID,
+        batchPolicy: HostVPNPolicy
     ) {
         guard nodeTestRuns[subscriptionID] == run, nodesByID[nodeID] != nil else { return }
         let key = NodeTestKey(subscriptionID: subscriptionID, nodeID: nodeID)
@@ -232,10 +316,11 @@ extension ManagerModel {
 
         var buffer = nodeTestPendingBuffers[subscriptionID] ?? PendingNodeTestBuffer(
             run: run,
+            policy: batchPolicy,
             nodesByID: nodesByID,
             results: [:]
         )
-        guard buffer.run == run else { return }
+        guard buffer.run == run, buffer.policy == batchPolicy else { return }
         buffer.results[nodeID] = result
         nodeTestPendingBuffers[subscriptionID] = buffer
 
@@ -244,19 +329,21 @@ extension ManagerModel {
                 try? await Task.sleep(for: .milliseconds(80))
                 guard !Task.isCancelled, let self else { return }
                 self.nodeTestFlushTasks[subscriptionID] = nil
-                self.flushPendingNodeTests(for: subscriptionID, expectedRun: run)
+                self.flushPendingNodeTests(for: subscriptionID, expectedRun: run, expectedPolicy: batchPolicy)
             }
         }
     }
 
-    private func flushPendingNodeTests(for subscriptionID: UUID, expectedRun: UUID) {
+    private func flushPendingNodeTests(for subscriptionID: UUID, expectedRun: UUID, expectedPolicy: HostVPNPolicy) {
         guard nodeTestRuns[subscriptionID] == expectedRun,
               let buffer = nodeTestPendingBuffers.removeValue(forKey: subscriptionID),
               buffer.run == expectedRun,
+              buffer.policy == expectedPolicy,
               !buffer.results.isEmpty else {
             return
         }
-        let latest = try? workspace.subscriptions.record(id: subscriptionID)
+        let policyUnchanged = (workspace.hostVPNPolicy == expectedPolicy)
+        let latest = policyUnchanged ? (try? workspace.subscriptions.record(id: subscriptionID)) : nil
         let latestByID = latest.map {
             Dictionary($0.nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         } ?? [:]
@@ -267,9 +354,9 @@ extension ManagerModel {
             guard let node = buffer.nodesByID[nodeID] else { continue }
             let key = NodeTestKey(subscriptionID: subscriptionID, nodeID: nodeID)
             guard updated[key] == .running else { continue }
-            // 刷新、删除或外部 CLI 修改后，旧节点的延迟不能覆盖新节点。
+            // 刷新、删除、外部 CLI 修改节点或切换宿主机 VPN 策略后，旧批次延迟不能覆盖新状态。
             let nextState: ProxyTestState?
-            if latestByID[nodeID] == node {
+            if policyUnchanged && latestByID[nodeID] == node {
                 switch result {
                 case .success(let value): nextState = .success(value)
                 case .failure(let error): nextState = .failure(DisplayText.describe(error))

@@ -69,6 +69,7 @@ final class ManagerModel: ObservableObject {
 
     struct PendingNodeTestBuffer {
         let run: UUID
+        let policy: HostVPNPolicy
         let nodesByID: [UUID: SubscriptionNode]
         var results: [UUID: Result<ProxyConnectionResult, Error>]
     }
@@ -99,6 +100,7 @@ final class ManagerModel: ObservableObject {
     @Published var collapsedGroupKeys: Set<String> = []
     @Published private(set) var proxies: [ProxySettings] = []
     @Published private(set) var subscriptions: [Subscription] = []
+    @Published var hostVPNPolicy: HostVPNPolicy = .bypassWhenTunnelActive
     @Published var localNetworkSnapshot: NetworkStateSnapshot = NetworkStateSnapshot()
     var isRefreshingLocalNetworks: Bool {
         get { probeState.isRefreshingLocalNetworks }
@@ -210,7 +212,7 @@ final class ManagerModel: ObservableObject {
     var extensionBannerDismissTask: Task<Void, Never>?
 
     init(workspace: SafarierWorkspace, credentials: any CredentialStore = KeychainCredentialStore(),
-         proxyTester: @escaping ProxyConnectionTester.Test = { try await ProxyConnectionTester.check(proxy: $0, password: $1) },
+         proxyTester: ProxyConnectionTester.Test? = nil,
          nodeTester: ProxyConnectionTester.NodeTest? = nil,
          nodeBatchTester: ProxyConnectionTester.NodeBatchTest? = nil,
          extensionDiscovery: (@Sendable () -> [DiscoveredLocalExtension])? = nil,
@@ -223,14 +225,22 @@ final class ManagerModel: ObservableObject {
         self.workspace = workspace
         self.userscriptsHost = UserscriptsNativeHost(workspaceRoot: workspace.root)
         self.credentials = credentials
-        self.proxyTester = proxyTester
+        let resolvedSnapshotProvider = localNetworkSnapshotProvider ?? {
+            LocalNetworkInterfaceResolver.captureCurrentSnapshot()
+        }
+        self.localNetworkSnapshotProvider = resolvedSnapshotProvider
+        self.proxyTester = proxyTester ?? { [workspace] proxy, password in
+            try await ProxyConnectionTester.check(
+                proxy: proxy,
+                password: password,
+                hostVPNPolicy: workspace.hostVPNPolicy,
+                snapshotProvider: resolvedSnapshotProvider
+            )
+        }
         self.updateDefaults = updateDefaults
         self.updateChannel = UpdateChannel.load(from: updateDefaults)
         self.updateChecker = updateChecker ?? { current, channel in
             try await UpdateChecker.checkLatest(currentVersion: current, channel: channel)
-        }
-        self.localNetworkSnapshotProvider = localNetworkSnapshotProvider ?? {
-            LocalNetworkInterfaceResolver.captureCurrentSnapshot()
         }
         if let localNetworkExitIPProber {
             self.localNetworkExitIPProber = { service, _ in localNetworkExitIPProber(service) }
@@ -255,7 +265,14 @@ final class ManagerModel: ObservableObject {
                 try await ProxyConnectionTester.checkConcurrently(nodes: nodes, using: nodeTester, update: update)
             }
         } else {
-            self.nodeBatchTester = { try await ProxyConnectionTester.check(nodes: $0, update: $1) }
+            self.nodeBatchTester = { [workspace] nodes, update in
+                try await ProxyConnectionTester.check(
+                    nodes: nodes,
+                    hostVPNPolicy: workspace.hostVPNPolicy,
+                    snapshotProvider: resolvedSnapshotProvider,
+                    update: update
+                )
+            }
         }
         collapsedGroupKeys = Set(UserDefaults.standard.stringArray(forKey: Self.collapsedGroupsDefaultsKey(for: workspace)) ?? [])
         reload()
@@ -293,6 +310,7 @@ final class ManagerModel: ObservableObject {
         let profileGroups: [ProfileGroup]
         let proxies: [ProxySettings]
         let subscriptions: [Subscription]
+        let hostVPNPolicy: HostVPNPolicy
     }
 
     private struct ReloadedWorkspaceSnapshot: Sendable {
@@ -316,7 +334,8 @@ final class ManagerModel: ObservableObject {
                 profiles: try workspace.profiles.all(),
                 profileGroups: try workspace.profileGroups.all(),
                 proxies: try workspace.proxies.all(),
-                subscriptions: try workspace.subscriptions.all()
+                subscriptions: try workspace.subscriptions.all(),
+                hostVPNPolicy: workspace.hostVPNPolicy
             )
         }
         let extensionsResult = Result { try workspace.extensionRecords() }
@@ -332,6 +351,13 @@ final class ManagerModel: ObservableObject {
             extensionsResult: extensionsResult,
             runningProfileIDs: runningIDs
         )
+    }
+
+    /// 写盘类本地状态变更后失效正在飞行的后台重载任务，避免旧快照回写覆盖最新策略或误取消新测速。
+    func invalidatePendingBackgroundReload() {
+        reloadGeneration &+= 1
+        backgroundReloadTask?.cancel()
+        backgroundReloadTask = nil
     }
 
     /// 在独立并发队列读取工作区元数据、扩展记录与环境锁状态，通过代次防覆盖后增量合并回主线程。
@@ -358,7 +384,8 @@ final class ManagerModel: ObservableObject {
                         profiles: try workspace.profiles.all(),
                         profileGroups: try workspace.profileGroups.all(),
                         proxies: try workspace.proxies.all(),
-                        subscriptions: try workspace.subscriptions.all()
+                        subscriptions: try workspace.subscriptions.all(),
+                        hostVPNPolicy: workspace.hostVPNPolicy
                     )
                 }
                 guard !isCancelled() else { return nil }
@@ -442,6 +469,10 @@ final class ManagerModel: ObservableObject {
             }
             if profiles != self.profiles { self.profiles = profiles }
             if profileGroups != self.profileGroups { self.profileGroups = profileGroups }
+            if data.hostVPNPolicy != self.hostVPNPolicy {
+                self.hostVPNPolicy = data.hostVPNPolicy
+                self.invalidateTestsAfterHostVPNPolicyChange()
+            }
             if proxies != self.proxies {
                 let previous = Dictionary(uniqueKeysWithValues: self.proxies.map { ($0.id, $0) })
                 let current = Dictionary(uniqueKeysWithValues: proxies.map { ($0.id, $0) })

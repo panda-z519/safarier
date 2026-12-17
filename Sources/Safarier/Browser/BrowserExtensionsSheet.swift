@@ -371,6 +371,7 @@ final class BrowserExtensionsSheetController: NSObject, NSSearchFieldDelegate {
         alert.informativeText = L10n.text("卸载会从本地删除此扩展，并同时从所有环境中移除。如果只想在当前环境停用，关闭开关即可。")
         alert.addButton(withTitle: L10n.text("卸载扩展"))
         alert.addButton(withTitle: L10n.text("取消")).keyEquivalent = "\u{1b}"
+        TestWindowPresentation.silenceAlertSheetIfTesting(alert)
         alert.beginSheetModal(for: panel) { [weak self] response in
             guard response == .alertFirstButtonReturn else { return }
             Task { @MainActor [weak self] in await self?.uninstallExtension(id: record.id) }

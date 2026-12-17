@@ -10,9 +10,21 @@ public struct ResolvedProxyChain: Equatable, Sendable {
     public let entryName: String
     public let exitName: String
 
-    public func configuration(inboundPort: Int, logLevel: String = "warn") throws -> SingboxConfiguration {
+    public func configuration(
+        inboundPort: Int,
+        inboundAddress: String = SingboxConfigBuilder.defaultInboundAddress,
+        logLevel: String = "warn",
+        underlay: SingboxUnderlay? = nil
+    ) throws -> SingboxConfiguration {
         guard !requiresMieruBridge else { throw SingboxConfigError.mieruRequiresBridge }
-        return try SingboxConfigBuilder.makeConfiguration(inboundPort: inboundPort, outbound: exit, upstream: entry, logLevel: logLevel)
+        return try SingboxConfigBuilder.makeConfiguration(
+            inboundPort: inboundPort,
+            outbound: exit,
+            upstream: entry,
+            inboundAddress: inboundAddress,
+            logLevel: logLevel,
+            underlay: underlay
+        )
     }
 
     var requiresMieruBridge: Bool {
@@ -63,6 +75,29 @@ public enum ProxyChainBuilder {
         )
     }
 
+    /// 为单跳手动代理生成由本地 `sing-box` 托管的 Fail-Closed 配置（带可选物理网卡防套娃底座）。
+    public static func makeSingleHopConfiguration(
+        inboundPort: Int,
+        proxy: ProxySettings,
+        password: String?,
+        inboundAddress: String = SingboxConfigBuilder.defaultInboundAddress,
+        logLevel: String = "warn",
+        underlay: SingboxUnderlay? = nil
+    ) throws -> SingboxConfiguration {
+        try proxy.validate()
+        guard proxy.upstream == nil else { throw ProxyChainError.unresolvedChain }
+        var exit = try outbound(proxy, password: password)
+        exit["tag"] = .string(SingboxConfigBuilder.proxyTag)
+        return try SingboxConfigBuilder.makeConfiguration(
+            inboundPort: inboundPort,
+            outbound: exit,
+            upstream: nil,
+            inboundAddress: inboundAddress,
+            logLevel: logLevel,
+            underlay: underlay
+        )
+    }
+
     static func outbound(_ proxy: ProxySettings, credentials: any CredentialStore) throws -> [String: SingboxJSONValue] {
         let password = proxy.username?.isEmpty == false ? try credentials.password(forKey: proxy.credentialKey) : nil
         return try outbound(proxy, password: password)
@@ -95,10 +130,11 @@ public extension ProxyConnectionTester {
     static func check(
         node: SubscriptionNode,
         executableURL: URL = SingboxProcessManager.defaultExecutableURL,
+        underlay: SingboxUnderlay? = nil,
         using tester: @escaping Test = { try await check(proxy: $0, password: $1) }
     ) async throws -> ProxyConnectionResult {
         try await checkLocal(executableURL: executableURL, using: tester) { manager, id, _ in
-            try manager.start(profileID: id, node: node)
+            try manager.start(profileID: id, node: node, underlay: underlay)
         }
     }
 
@@ -106,10 +142,11 @@ public extension ProxyConnectionTester {
     static func check(
         chain: ResolvedProxyChain,
         executableURL: URL = SingboxProcessManager.defaultExecutableURL,
+        underlay: SingboxUnderlay? = nil,
         using tester: @escaping Test = { try await check(proxy: $0, password: $1) }
     ) async throws -> ProxyConnectionResult {
         try await checkLocal(executableURL: executableURL, using: tester) { manager, id, isCancelled in
-            try manager.start(profileID: id, chain: chain, isCancelled: isCancelled)
+            try manager.start(profileID: id, chain: chain, underlay: underlay, isCancelled: isCancelled)
         }
     }
 

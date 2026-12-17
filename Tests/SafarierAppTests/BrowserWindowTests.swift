@@ -102,7 +102,7 @@ final class BrowserWindowTests: XCTestCase {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = bar
-        window.makeKeyAndOrderFront(nil)
+        TestWindowPresentation.present(window)
         let url = URL(string: "https://www.example.com/path?q=1")!
         bar.update(url: url, isLoading: false, progress: 0, secure: true)
         bar.focus()
@@ -145,5 +145,43 @@ final class BrowserWindowTests: XCTestCase {
 
         let large = BrowserWindowController.resolvedPopupContentSize(requestedWidth: 820, requestedHeight: 680, fallbackSize: fallback)
         XCTAssertEqual(large, NSSize(width: 820, height: 680))
+    }
+
+    func testQuietTestingSilencesBrowserWindowsAndAttachedSheets() {
+        XCTAssertTrue(TestWindowPresentation.isQuietTesting(environment: [:], hasXCTestRuntime: true))
+        XCTAssertFalse(
+            TestWindowPresentation.isQuietTesting(
+                environment: ["XCTestConfigurationFilePath": "/tmp/fake.xctestconfiguration"],
+                hasXCTestRuntime: false
+            ),
+            "正式运行态即使继承了外部测试环境变量，只要未加载 XCTest 也不得启用静默窗口"
+        )
+        XCTAssertFalse(
+            TestWindowPresentation.isQuietTesting(environment: ["SAFARIER_TEST_VISIBLE_WINDOWS": "1"], hasXCTestRuntime: true),
+            "显式声明可见窗口环境变量时应允许恢复可见窗口"
+        )
+
+        let controller = session.openWindow(url: nil)
+        XCTAssertTrue(controller.window.isVisible, "无论是否静默，窗口都应保留 isVisible 状态供层级判断")
+        if TestWindowPresentation.isQuietTesting {
+            XCTAssertEqual(controller.window.alphaValue, TestWindowPresentation.quietAlphaValue, accuracy: 0.0001)
+            XCTAssertFalse(controller.window.hasShadow)
+            XCTAssertTrue(controller.window.ignoresMouseEvents)
+        } else {
+            XCTAssertEqual(controller.window.alphaValue, 1, accuracy: 0.0001)
+        }
+
+        let sheet = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 220, height: 120), styleMask: [.titled], backing: .buffered, defer: false)
+        controller.window.beginSheet(sheet) { _ in }
+        spin(0.05)
+        if TestWindowPresentation.isQuietTesting {
+            XCTAssertEqual(sheet.alphaValue, TestWindowPresentation.quietAlphaValue, accuracy: 0.0001, "挂靠到浏览窗口的 Sheet 也应自动静默，避免桌面闪现弹窗")
+            XCTAssertFalse(sheet.hasShadow)
+            XCTAssertTrue(sheet.ignoresMouseEvents)
+        } else {
+            XCTAssertEqual(sheet.alphaValue, 1, accuracy: 0.0001)
+        }
+        controller.window.endSheet(sheet)
+        spin(0.05)
     }
 }

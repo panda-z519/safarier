@@ -48,18 +48,148 @@ public enum ProxyConnectionTester {
     public static let endpoint = URL(string: "https://www.cloudflare.com/cdn-cgi/trace")!
     public static let timeout: TimeInterval = 15
     public typealias Test = @Sendable (ProxySettings, String?) async throws -> ProxyConnectionResult
+    public typealias UnderlayDecisionProvider = @Sendable (
+        _ policy: HostVPNPolicy,
+        _ targetHosts: [String]
+    ) throws -> HostNetworkUnderlayDecision
 
-    public static func check(proxy: ProxySettings, password: String?) async throws -> ProxyConnectionResult {
-        try await check(proxy: proxy, password: password, target: endpoint, certificate: nil, timeout: timeout)
+    static func defaultUnderlayDecision(
+        policy: HostVPNPolicy,
+        targetHosts: [String]
+    ) throws -> HostNetworkUnderlayDecision {
+        try HostNetworkUnderlayResolver.resolve(policy: policy, targetHosts: targetHosts)
     }
 
-    /// 测试可注入本地 HTTPS 服务和专用 CA；产品入口始终使用系统证书校验和固定测试目标。
-    static func check(proxy: ProxySettings, password: String?, target: URL, certificate: URL?, timeout: TimeInterval) async throws -> ProxyConnectionResult {
+    public static func check(
+        proxy: ProxySettings,
+        password: String?,
+        hostVPNPolicy: HostVPNPolicy = .bypassWhenTunnelActive,
+        snapshotProvider: HostNetworkUnderlayResolver.SnapshotProvider? = nil
+    ) async throws -> ProxyConnectionResult {
+        let decisionProvider: UnderlayDecisionProvider? = snapshotProvider.map { provider in
+            { @Sendable policy, targetHosts in
+                try HostNetworkUnderlayResolver.resolve(
+                    policy: policy,
+                    targetHosts: targetHosts,
+                    snapshotProvider: provider
+                )
+            }
+        }
+        return try await check(
+            proxy: proxy,
+            password: password,
+            target: endpoint,
+            certificate: nil,
+            timeout: timeout,
+            hostVPNPolicy: hostVPNPolicy,
+            underlayDecisionProvider: decisionProvider
+        )
+    }
+
+    /// 测试可注入本地 HTTPS 服务、专用 CA、sing-box 路径与底座决策器；产品入口始终使用系统证书校验和固定测试目标。
+    static func check(
+        proxy: ProxySettings,
+        password: String?,
+        target: URL,
+        certificate: URL?,
+        timeout: TimeInterval,
+        executableURL: URL = SingboxProcessManager.defaultExecutableURL,
+        hostVPNPolicy: HostVPNPolicy = .bypassWhenTunnelActive,
+        underlayDecisionProvider: UnderlayDecisionProvider? = nil
+    ) async throws -> ProxyConnectionResult {
         guard proxy.upstream == nil else { throw ProxyChainError.unresolvedChain }
-        return try await CooperativePoolOffloader.run { isCancelled in
-            try run(
+        try proxy.validate()
+        if proxy.username?.isEmpty == false, password == nil { throw ProxyConnectionError.missingPassword }
+        guard target.scheme == "https" else { throw ProxyConnectionError.invalidResponse }
+        try Task.checkCancellation()
+
+        let resolveDecision = underlayDecisionProvider ?? defaultUnderlayDecision
+        let decision = try await CooperativePoolOffloader.run { isCancelled in
+            if isCancelled() { throw CancellationError() }
+            let resolved = try resolveDecision(hostVPNPolicy, [proxy.host])
+            if isCancelled() { throw CancellationError() }
+            return resolved
+        }
+
+        switch decision {
+        case .passthrough:
+            return try await CooperativePoolOffloader.run { isCancelled in
+                try run(
+                    proxy: proxy,
+                    password: password,
+                    target: target,
+                    certificate: certificate,
+                    timeout: timeout,
+                    isCancelled: isCancelled
+                )
+            }
+        case .bindPhysical(let underlay):
+            return try await runViaManagedSingbox(
                 proxy: proxy,
                 password: password,
+                underlay: underlay,
+                target: target,
+                certificate: certificate,
+                timeout: timeout,
+                executableURL: executableURL
+            )
+        }
+    }
+
+    /// 活跃 TUN 下测速公网单跳代理时，经带物理网卡底座的临时 sing-box 承接，防止经本机 VPN 二次套娃。
+    private static func runViaManagedSingbox(
+        proxy: ProxySettings,
+        password: String?,
+        underlay: SingboxUnderlay,
+        target: URL,
+        certificate: URL?,
+        timeout: TimeInterval,
+        executableURL: URL
+    ) async throws -> ProxyConnectionResult {
+        try Task.checkCancellation()
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("safarier-underlay-proxy-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let manager = SingboxProcessManager(executableURL: executableURL, stateDirectory: directory)
+        let profileID = UUID()
+        defer {
+            try? manager.stop(profileID: profileID)
+            manager.stopAll()
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        let localPort = try await CooperativePoolOffloader.run { isCancelled in
+            if isCancelled() { throw CancellationError() }
+            _ = try manager.start(
+                profileID: profileID,
+                proxy: proxy,
+                password: password,
+                underlay: underlay
+            )
+            let port = try manager.waitUntilReady(
+                profileID: profileID,
+                timeout: min(5, max(1, timeout)),
+                isCancelled: isCancelled
+            )
+            if isCancelled() { throw CancellationError() }
+            return port
+        }
+        try Task.checkCancellation()
+
+        let localProxy = ProxySettings(
+            name: "Underlay proxy test",
+            kind: .socks5,
+            host: SingboxConfigBuilder.defaultInboundAddress,
+            port: localPort
+        )
+        return try await CooperativePoolOffloader.run { isCancelled in
+            try run(
+                proxy: localProxy,
+                password: nil,
                 target: target,
                 certificate: certificate,
                 timeout: timeout,

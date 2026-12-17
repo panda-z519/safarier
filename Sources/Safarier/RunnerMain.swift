@@ -33,6 +33,7 @@ enum RunnerMain {
                 .map { DeviceSimulation.installDisplayOverride(for: $0, diagnostics: diagnostics) }
 
             // 出站：统一按 profile.outbound 分派；代理/节点/本机直连分别经 WebKit 或环境专属 sing-box 通道出网。
+            let hostVPNPolicy = workspace.hostVPNPolicy
             var effectiveProfile = profile
             var proxy: ProxySettings?
             var outbound: [String: Any] = ["kind": "direct"]
@@ -101,11 +102,11 @@ enum RunnerMain {
             case .proxy(let proxyID):
                 proxy = try workspace.proxies.record(id: proxyID)
                 if let saved = proxy {
-                    outbound = ["kind": "proxy", "name": saved.name]
-                    outboundDescription = L10n.text("代理「%@」（%@ %@:%lld）", saved.name, saved.kind.rawValue, saved.host, saved.port)
-                    if let chain = try ProxyChainBuilder.resolve(saved, in: workspace, credentials: KeychainCredentialStore()) {
+                    let credentials = KeychainCredentialStore()
+                    if let chain = try ProxyChainBuilder.resolve(saved, in: workspace, credentials: credentials) {
+                        let plan = try HostVPNUnderlayPlanner.plan(forChain: chain, policy: hostVPNPolicy)
                         let local = try startSingbox(profileID: profile.id, workspace: workspace) {
-                            try $0.start(profileID: profile.id, chain: chain)
+                            try $0.start(profileID: profile.id, chain: chain, underlay: plan.underlay)
                         }
                         effectiveProfile.proxyID = local.proxy.id
                         proxy = local.proxy
@@ -113,25 +114,71 @@ enum RunnerMain {
                             "kind": "proxyChain", "entry": chain.entryName, "exit": chain.exitName,
                             "singboxPID": local.pid, "localProxy": "\(local.proxy.host):\(local.proxy.port)",
                         ]
-                        outboundDescription = "\(chain.entryName) → \(chain.exitName)（链式代理）"
+                        HostVPNUnderlayPlanner.applyMetadata(plan, policy: hostVPNPolicy, to: &outbound)
+                        if let underlay = plan.underlay {
+                            outboundDescription = L10n.text("%@ → %@（链式代理 · 绕过本机 VPN：%@）", chain.entryName, chain.exitName, underlay.interfaceName)
+                            FileHandle.standardError.write(Data("[proxy] host-vpn-bypass proxyChain interface=\(underlay.interfaceName) dns=\(underlay.dnsServer)\n".utf8))
+                        } else if plan.mieruLimitationActive {
+                            outboundDescription = L10n.text("%@ → %@（链式代理 · Mieru 暂不支持自动绕过本机 VPN）", chain.entryName, chain.exitName)
+                        } else {
+                            outboundDescription = L10n.text("%@ → %@（链式代理）", chain.entryName, chain.exitName)
+                        }
+                    } else {
+                        let plan = try HostVPNUnderlayPlanner.plan(forSingleHopProxy: saved, policy: hostVPNPolicy)
+                        if let underlay = plan.underlay {
+                            let password: String?
+                            if saved.username?.isEmpty == false {
+                                password = try credentials.password(forKey: saved.credentialKey)
+                                if password == nil { throw ProxyConnectionError.missingPassword }
+                            } else {
+                                password = nil
+                            }
+                            let local = try startSingbox(profileID: profile.id, workspace: workspace) {
+                                try $0.start(profileID: profile.id, proxy: saved, password: password, underlay: underlay)
+                            }
+                            effectiveProfile.proxyID = local.proxy.id
+                            proxy = local.proxy
+                            outbound = [
+                                "kind": "proxy",
+                                "name": saved.name,
+                                "managedBySingbox": true,
+                                "singboxPID": local.pid,
+                                "localProxy": "\(local.proxy.host):\(local.proxy.port)",
+                            ]
+                            HostVPNUnderlayPlanner.applyMetadata(plan, policy: hostVPNPolicy, to: &outbound)
+                            outboundDescription = L10n.text("代理「%@」（%@ %@:%lld · 绕过本机 VPN：%@）", saved.name, saved.kind.rawValue, saved.host, saved.port, underlay.interfaceName)
+                            FileHandle.standardError.write(Data("[proxy] host-vpn-bypass single-hop-proxy name=\(saved.name) interface=\(underlay.interfaceName) dns=\(underlay.dnsServer)\n".utf8))
+                        } else {
+                            outbound = ["kind": "proxy", "name": saved.name]
+                            HostVPNUnderlayPlanner.applyMetadata(plan, policy: hostVPNPolicy, to: &outbound)
+                            outboundDescription = L10n.text("代理「%@」（%@ %@:%lld）", saved.name, saved.kind.rawValue, saved.host, saved.port)
+                        }
                     }
                 }
 
             case .customSingbox(let json):
+                let plan = try HostVPNUnderlayPlanner.plan(forCustomOutboundJSON: json, policy: hostVPNPolicy)
                 let local = try startSingbox(profileID: profile.id, workspace: workspace) {
-                    try $0.start(profileID: profile.id, outboundJSON: json)
+                    try $0.start(profileID: profile.id, outboundJSON: json, underlay: plan.underlay)
                 }
                 effectiveProfile.customOutboundJSON = nil
                 effectiveProfile.proxyID = local.proxy.id
                 proxy = local.proxy
                 outbound = ["kind": "customSingbox", "singboxPID": local.pid, "localProxy": "\(local.proxy.host):\(local.proxy.port)"]
-                outboundDescription = L10n.text("自定义代理（经 sing-box）")
+                HostVPNUnderlayPlanner.applyMetadata(plan, policy: hostVPNPolicy, to: &outbound)
+                if let underlay = plan.underlay {
+                    outboundDescription = L10n.text("自定义代理（经 sing-box · 绕过本机 VPN：%@）", underlay.interfaceName)
+                    FileHandle.standardError.write(Data("[proxy] host-vpn-bypass customSingbox interface=\(underlay.interfaceName) dns=\(underlay.dnsServer)\n".utf8))
+                } else {
+                    outboundDescription = L10n.text("自定义代理（经 sing-box）")
+                }
 
             case .subscriptionNode:
                 if let bound = try workspace.boundNode(for: profile) {
                     nodeHint = bound.node.name
+                    let plan = try HostVPNUnderlayPlanner.plan(forNode: bound.node, policy: hostVPNPolicy)
                     let local = try startSingbox(profileID: profile.id, workspace: workspace) {
-                        try $0.start(profileID: profile.id, node: bound.node)
+                        try $0.start(profileID: profile.id, node: bound.node, underlay: plan.underlay)
                     }
                     effectiveProfile.proxyID = local.proxy.id
                     proxy = local.proxy
@@ -143,9 +190,20 @@ enum RunnerMain {
                         "singboxPID": local.pid,
                         "localProxy": "\(local.proxy.host):\(local.proxy.port)",
                     ]
-                    outboundDescription = bound.node.type == .mieru
-                        ? L10n.text("订阅「%@」节点「%@」（经 Mieru）", bound.subscription.name, bound.node.name)
-                        : L10n.text("订阅「%@」节点「%@」（经 sing-box）", bound.subscription.name, bound.node.name)
+                    HostVPNUnderlayPlanner.applyMetadata(plan, policy: hostVPNPolicy, to: &outbound)
+                    if bound.node.type == .mieru {
+                        if plan.mieruLimitationActive {
+                            outboundDescription = L10n.text("订阅「%@」节点「%@」（经 Mieru · 暂不支持自动绕过本机 VPN）", bound.subscription.name, bound.node.name)
+                            FileHandle.standardError.write(Data("[proxy] mieru node cannot auto-bypass host TUN; proxy env vars stripped\n".utf8))
+                        } else {
+                            outboundDescription = L10n.text("订阅「%@」节点「%@」（经 Mieru）", bound.subscription.name, bound.node.name)
+                        }
+                    } else if let underlay = plan.underlay {
+                        outboundDescription = L10n.text("订阅「%@」节点「%@」（经 sing-box · 绕过本机 VPN：%@）", bound.subscription.name, bound.node.name, underlay.interfaceName)
+                        FileHandle.standardError.write(Data("[proxy] host-vpn-bypass subscriptionNode interface=\(underlay.interfaceName) dns=\(underlay.dnsServer)\n".utf8))
+                    } else {
+                        outboundDescription = L10n.text("订阅「%@」节点「%@」（经 sing-box）", bound.subscription.name, bound.node.name)
+                    }
                 }
             }
 

@@ -74,7 +74,7 @@ enum ManagerCLI {
     前置连接：本机 → 前置代理/节点 → 当前代理 → 网站。仅支持两跳；--upstream-proxy none 清除前置。
            自定义前置从文件读取单个 sing-box 出站 JSON，避免认证信息出现在命令行参数中。
     环境变量 SAFARIER_HOME 可覆盖元数据目录（默认 ~/Library/Application Support/Safarier）。
-    """) + "\n" + L10n.text("强风控注册 / 支付兼容选项（profile create/update）：--disable-itp / --enable-itp（开关智能防跟踪 ITP）、--allow-popups / --no-allow-popups（允许异步自动弹窗）、--ignore-global-extensions / --inherit-global-extensions（忽略全局扩展）、--clean-disposable / --keep-persistent（洁净注册试用模式）、--strict-signup-preset（一键套用强风控注册配置）。")
+    """) + "\n" + L10n.text("强风控注册 / 支付兼容选项（profile create/update）：--disable-itp / --enable-itp（开关智能防跟踪 ITP）、--allow-popups / --no-allow-popups（允许异步自动弹窗）、--ignore-global-extensions / --inherit-global-extensions（忽略全局扩展）、--clean-disposable / --keep-persistent（洁净注册试用模式）、--strict-signup-preset（一键套用强风控注册配置）。") + "\n" + L10n.text("宿主机 VPN 策略选项：safarier network status（查看宿主机 VPN/TUN 与绕过状态）、safarier network host-vpn bypass|relay（切换默认自动绕过本机 VPN 或允许经本机 VPN 中转）。")
 
     static func run(_ arguments: [String]) -> Int32 {
         do {
@@ -107,6 +107,8 @@ enum ManagerCLI {
             case ("sub", "list"): return try listSubscriptions(workspace)
             case ("sub", "update"): return try updateSubscriptions(workspace, try ParsedArguments(arguments.dropFirst(2)))
             case ("sub", "nodes"): return try listNodes(workspace, try ParsedArguments(arguments.dropFirst(2)))
+            case ("network", "status"): return try networkStatus(workspace)
+            case ("network", "host-vpn"): return try setHostVPNPolicy(workspace, Array(arguments.dropFirst(2)))
             case ("device", "list"): return listDevices()
             case ("ext", "list"): return try listExtensions(workspace, try ParsedArguments(arguments.dropFirst(2)))
             case ("ext", "add"): return try addExtension(workspace, try ParsedArguments(arguments.dropFirst(2), flags: ["--global", "--force"]))
@@ -136,6 +138,71 @@ enum ManagerCLI {
             printError(L10n.text("失败：%@", String(describing: error)))
             return 1
         }
+    }
+
+    // MARK: - network
+
+    private static func networkStatus(_ workspace: SafarierWorkspace) throws -> Int32 {
+        let settings = try workspace.networkSettings.load()
+        let snapshot = localNetworkSnapshotProvider()
+        let primary = snapshot.primaryOnlinePhysicalService
+        let policyLabel = settings.hostVPNPolicy == .bypassWhenTunnelActive
+            ? "bypass (\(settings.hostVPNPolicy.rawValue))"
+            : "relay (\(settings.hostVPNPolicy.rawValue))"
+        let interfaceLabel: String = {
+            guard let primary else { return L10n.text("无在线物理网卡") }
+            return primary.resolvedDisplayName == primary.interfaceName
+                ? primary.interfaceName
+                : "\(primary.resolvedDisplayName) (\(primary.interfaceName))"
+        }()
+        let effectiveBehavior: String = {
+            switch settings.hostVPNPolicy {
+            case .allowRelay:
+                return L10n.text("允许经本机 VPN / 系统路由中转")
+            case .bypassWhenTunnelActive:
+                if !snapshot.hasActiveTunnel {
+                    return L10n.text("未检测到活跃 TUN，常规直通")
+                }
+                if let primary {
+                    return L10n.text("自动绕过活跃 TUN（经由 %@）", primary.interfaceName)
+                }
+                return L10n.text("活跃 TUN 已触发绕过拦截（无在线物理网卡，Fail-Closed）")
+            }
+        }()
+        printTable(
+            ["ITEM", "VALUE"],
+            [
+                ["host_vpn_policy", policyLabel],
+                ["active_tunnel", snapshot.hasActiveTunnel ? "yes" : "no"],
+                ["system_proxy", snapshot.hasActiveSystemProxy ? "yes" : "no"],
+                ["primary_physical", interfaceLabel],
+                ["effective_mode", effectiveBehavior],
+            ]
+        )
+        return 0
+    }
+
+    private static func setHostVPNPolicy(_ workspace: SafarierWorkspace, _ arguments: [String]) throws -> Int32 {
+        guard arguments.count == 1 else {
+            throw CLIError(L10n.text("用法：safarier network host-vpn bypass|relay"))
+        }
+        let policy: HostVPNPolicy
+        switch arguments[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "bypass", HostVPNPolicy.bypassWhenTunnelActive.rawValue:
+            policy = .bypassWhenTunnelActive
+        case "relay", HostVPNPolicy.allowRelay.rawValue:
+            policy = .allowRelay
+        default:
+            throw CLIError(L10n.text("不支持的宿主机 VPN 策略：%@（仅支持 bypass 或 relay）", arguments[0]))
+        }
+        _ = try workspace.networkSettings.setHostVPNPolicy(policy)
+        HostNetworkUnderlayResolver.resetCache()
+        if policy == .bypassWhenTunnelActive {
+            print(L10n.text("已切换为自动绕过本机 VPN / TUN；已打开的环境窗口重启后生效"))
+        } else {
+            print(L10n.text("已切换为允许经本机 VPN 中转；已打开的环境窗口重启后生效"))
+        }
+        return 0
     }
 
     // MARK: - proxy

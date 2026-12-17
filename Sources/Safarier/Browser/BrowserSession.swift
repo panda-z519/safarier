@@ -191,7 +191,7 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         }
         first.window.tabGroup?.selectedWindow = first.window
         if !background {
-            NSApp.activate(ignoringOtherApps: true)
+            TestWindowPresentation.activateApp(ignoringOtherApps: true)
             first.window.makeKeyAndOrderFront(nil)
         }
     }
@@ -818,6 +818,8 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     /// 最前面的浏览窗口（当前 key window 是源代码窗口等非浏览窗口时用它）；都不在屏幕上时取最后打开的。
     var frontmostController: BrowserWindowController? {
         for window in NSApp.orderedWindows {
+            let active = window.tabGroup?.selectedWindow ?? window
+            if let controller = controllers.first(where: { $0.window === active }) { return controller }
             if let controller = controllers.first(where: { $0.window === window }) { return controller }
         }
         return controllers.last

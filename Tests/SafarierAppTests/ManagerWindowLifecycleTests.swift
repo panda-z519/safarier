@@ -237,7 +237,9 @@ final class ManagerWindowLifecycleTests: XCTestCase {
             backing: .buffered,
             defer: false
         )
-        parent.orderBack(nil)
+        TestWindowPresentation.silenceIfTesting(outerSheet)
+        TestWindowPresentation.silenceIfTesting(innerSheet)
+        TestWindowPresentation.sendToBack(parent)
         defer {
             parent.orderOut(nil)
             outerSheet.orderOut(nil)

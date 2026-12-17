@@ -278,6 +278,12 @@ enum DisplayText {
             switch error {
             case .invalidHTTPStatus(let code): return L10n.text("订阅服务器返回 HTTP %lld。", code)
             }
+        case let error as SubscriptionDualRouteFetchError:
+            return error.description
+        case let error as PhysicalDirectHTTPSFetchError:
+            return error.description
+        case let error as HostNetworkSettingsStoreError:
+            return error.localizedDescription
         case let error as InlineSubscriptionError:
             switch error {
             case .noNodes: return L10n.text("没有找到节点链接。")

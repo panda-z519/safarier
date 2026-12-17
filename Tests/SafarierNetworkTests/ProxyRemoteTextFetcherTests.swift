@@ -601,7 +601,11 @@ final class ProxyRemoteTextFetcherTests: XCTestCase {
             ["64:ff9b::127.0.0.1"],
         ] {
             do {
-                try await RemoteURLSafety.validateResolvedHostForDirectConnection(rebindURL) { _ in badAddresses }
+                try await RemoteURLSafety.validateResolvedHostForDirectConnection(
+                    rebindURL,
+                    resolver: { _ in badAddresses },
+                    fakeIPVerifier: { _ in false }
+                )
                 XCTFail("DNS 解析到禁止地址必须被拦截：\(badAddresses)")
             } catch let error as ProxyRemoteTextFetchError {
                 guard case .forbiddenHost("127.0.0.1.nip.io") = error else {
@@ -611,15 +615,15 @@ final class ProxyRemoteTextFetcherTests: XCTestCase {
         }
 
         // 2. 全部解析为公网 IPv4 / IPv6 时应放行
-        try await RemoteURLSafety.validateResolvedHostForDirectConnection(publicURL) { _ in
+        try await RemoteURLSafety.validateResolvedHostForDirectConnection(publicURL, resolver: { _ in
             ["93.184.216.34", "2606:4700:4700::1111"]
-        }
+        })
 
         // 3. 混合公网 + 无法识别文本按 Fail-Closed 拒绝
         do {
-            try await RemoteURLSafety.validateResolvedHostForDirectConnection(mixedURL) { _ in
+            try await RemoteURLSafety.validateResolvedHostForDirectConnection(mixedURL, resolver: { _ in
                 ["93.184.216.34", "not-an-ip"]
-            }
+            })
             XCTFail("非法解析结果必须按 Fail-Closed 拒绝")
         } catch let error as ProxyRemoteTextFetchError {
             guard case .forbiddenHost = error else {
@@ -628,10 +632,10 @@ final class ProxyRemoteTextFetcherTests: XCTestCase {
         }
 
         // 4. 字面量公网 IP 不应触发 DNS 解析
-        try await RemoteURLSafety.validateResolvedHostForDirectConnection(literalIPURL) { _ in
+        try await RemoteURLSafety.validateResolvedHostForDirectConnection(literalIPURL, resolver: { _ in
             XCTFail("字面量 IP 不应触发 DNS 解析")
             return []
-        }
+        })
     }
 
     func testDirectFetchStreamsWithinLimitAndRejectsOversizedStream() async throws {
@@ -765,6 +769,61 @@ final class ProxyRemoteTextFetcherTests: XCTestCase {
             XCTFail("HTTP 404 应抛出 httpError")
         } catch let error as ProxyRemoteTextFetchError {
             XCTAssertEqual(error, .httpError(statusCode: 404))
+        }
+    }
+
+    func testDirectFetchAllowsVerifiedFakeIPDomainAndBlocksFakeIPRedirectsAndRebinding() async throws {
+        let config = makeStubbedEphemeralConfiguration()
+        let fakeIPResolver: RemoteURLSafety.HostResolver = { _ in ["198.18.0.12"] }
+        let verifier: RemoteURLSafety.FakeIPDomainVerifier = { host in
+            host == "greasyfork.example.invalid" || host == "cdn.greasyfork.example.invalid"
+        }
+
+        let startURL = try XCTUnwrap(URL(string: "https://greasyfork.example.invalid/scripts/1.user.js"))
+        let cdnURL = try XCTUnwrap(URL(string: "https://cdn.greasyfork.example.invalid/scripts/1.user.js"))
+        let literalFakeIPRedirectStart = try XCTUnwrap(URL(string: "https://greasyfork.example.invalid/redir-literal-fakeip"))
+        let rebindRedirectStart = try XCTUnwrap(URL(string: "https://greasyfork.example.invalid/redir-rebind"))
+        let rebindTarget = try XCTUnwrap(URL(string: "https://rebind.evil.invalid/a.user.js"))
+
+        StubRemoteURLProtocol.register(url: startURL) { .redirect(to: cdnURL) }
+        StubRemoteURLProtocol.register(url: cdnURL) { .stream(statusCode: 200, chunks: [Data("// ==UserScript==\nfakeip-ok();\n".utf8)]) }
+        StubRemoteURLProtocol.register(url: literalFakeIPRedirectStart) { .redirect(to: URL(string: "http://198.18.0.1/a.user.js")!) }
+        StubRemoteURLProtocol.register(url: rebindRedirectStart) { .redirect(to: rebindTarget) }
+        StubRemoteURLProtocol.register(url: rebindTarget) { .stream(statusCode: 200, chunks: [Data("LEAKED".utf8)]) }
+        defer {
+            for url in [startURL, cdnURL, literalFakeIPRedirectStart, rebindRedirectStart, rebindTarget] {
+                StubRemoteURLProtocol.unregister(url: url)
+            }
+        }
+
+        // 1. 初始请求与重定向目标均命中 Fake-IP 但物理复核确认公网归属时应成功拉取
+        let body = try await ProxyRemoteTextFetcher.fetchTextDirect(
+            from: startURL,
+            maxBytes: 1024,
+            timeout: 5,
+            configuration: config,
+            hostResolver: fakeIPResolver,
+            fakeIPVerifier: verifier
+        )
+        XCTAssertEqual(body, "// ==UserScript==\nfakeip-ok();\n")
+
+        // 2. 重定向到字面量 Fake-IP 或复核失败的 DNS Rebinding 域名必须严格拦截
+        for blockedStart in [literalFakeIPRedirectStart, rebindRedirectStart] {
+            do {
+                _ = try await ProxyRemoteTextFetcher.fetchTextDirect(
+                    from: blockedStart,
+                    maxBytes: 1024,
+                    timeout: 5,
+                    configuration: config,
+                    hostResolver: fakeIPResolver,
+                    fakeIPVerifier: verifier
+                )
+                XCTFail("重定向到字面量 Fake-IP 或未通过复核的域名必须被拦截：\(blockedStart)")
+            } catch let error as ProxyRemoteTextFetchError {
+                guard case .redirectBlocked = error else {
+                    return XCTFail("期望 redirectBlocked（\(blockedStart)），实际：\(error)")
+                }
+            }
         }
     }
 

@@ -18,6 +18,10 @@ public struct SafarierWorkspace: Sendable {
     public var profileGroups: ProfileGroupRepository { .profileGroups(in: root) }
     public var proxies: ProxyRepository { .proxies(in: root) }
     public var subscriptions: SubscriptionRepository { .subscriptions(in: root) }
+    /// 工作区级宿主机网络与 VPN 绕过策略（`<root>/network-settings.json`）。
+    public var networkSettings: HostNetworkSettingsStore { HostNetworkSettingsStore(workspaceRoot: root) }
+    /// 当前工作区生效的宿主机 VPN 策略（文件缺失时默认自动绕过活跃 TUN）。
+    public var hostVPNPolicy: HostVPNPolicy { networkSettings.loadBestEffort().hostVPNPolicy }
     public var locksDirectory: URL { root.appendingPathComponent("locks", isDirectory: true) }
     public var logsDirectory: URL { root.appendingPathComponent("logs", isDirectory: true) }
     /// AI Agent 自动化桥接的本地 Unix Domain Socket 目录（每个运行中的环境一个 `.sock`）。

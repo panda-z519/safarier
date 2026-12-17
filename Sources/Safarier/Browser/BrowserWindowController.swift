@@ -4,7 +4,8 @@ import WebKit
 import SafarierCore
 import SafarierWebKit
 
-/// 浏览窗口子类：在系统菜单与当前响应链未消费快捷键时，将其转发给已加载扩展的快捷键命令。
+/// 浏览窗口子类：在系统菜单与当前响应链未消费快捷键时，将其转发给已加载扩展的快捷键命令；
+/// 在单元测试静默模式下自动隐藏窗口视觉与拦截抢焦点，同时完整保留 `isVisible` 与窗口栈顺序语义。
 @MainActor
 private final class BrowserWindow: NSWindow {
     var onUnhandledKeyEquivalent: ((NSEvent) -> Bool)?
@@ -14,6 +15,27 @@ private final class BrowserWindow: NSWindow {
             return true
         }
         return onUnhandledKeyEquivalent?(event) ?? false
+    }
+
+    override func makeKeyAndOrderFront(_ sender: Any?) {
+        TestWindowPresentation.silenceIfTesting(self)
+        super.makeKeyAndOrderFront(sender)
+    }
+
+    override func orderFront(_ sender: Any?) {
+        TestWindowPresentation.silenceIfTesting(self)
+        super.orderFront(sender)
+    }
+
+    override func orderBack(_ sender: Any?) {
+        TestWindowPresentation.silenceIfTesting(self)
+        super.orderBack(sender)
+    }
+
+    override func beginSheet(_ sheetWindow: NSWindow, completionHandler handler: ((NSApplication.ModalResponse) -> Void)? = nil) {
+        TestWindowPresentation.silenceIfTesting(self)
+        TestWindowPresentation.silenceIfTesting(sheetWindow)
+        super.beginSheet(sheetWindow, completionHandler: handler)
     }
 }
 
@@ -540,6 +562,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
             closeConfirmation = alert
             if window.isMiniaturized { window.deminiaturize(nil) }
             let sessionRef = session
+            TestWindowPresentation.silenceAlertSheetIfTesting(alert)
             alert.beginSheetModal(for: window) { [weak self] response in
                 self?.closeConfirmation = nil
                 switch BrowserSession.disposableCloseDecision(for: response) {
@@ -581,6 +604,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         closeConfirmation = alert
         if window.isMiniaturized { window.deminiaturize(nil) }
         let sessionRef = session
+        TestWindowPresentation.silenceAlertSheetIfTesting(alert)
         alert.beginSheetModal(for: window) { [weak self] response in
             self?.closeConfirmation = nil
             completion(sessionRef.acceptCloseConfirmation(alert, response: response))
@@ -891,6 +915,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         guard window.attachedSheet == nil else { return NSSound.beep() }
         let alert = session.makeClearHistoryAlert()
         clearHistoryConfirmation = alert
+        TestWindowPresentation.silenceAlertSheetIfTesting(alert)
         alert.beginSheetModal(for: window) { [weak self] response in
             guard let self else { return }
             self.clearHistoryConfirmation = nil

@@ -149,6 +149,12 @@ final class DisplayOverrideTests: XCTestCase {
         window.isReleasedWhenClosed = false
         let webView = WKWebView(frame: window.contentView!.bounds, configuration: WKWebViewConfiguration())
         window.contentView = webView
+        if ProcessInfo.processInfo.environment["SAFARIER_TEST_VISIBLE_WINDOWS"] != "1" {
+            window.alphaValue = 0.001
+            window.hasShadow = false
+            window.ignoresMouseEvents = true
+            window.animationBehavior = .none
+        }
         window.orderFront(nil)
         defer { window.close() }
         webView.loadHTMLString("<p>x</p>", baseURL: URL(string: "https://example.invalid/"))
@@ -174,6 +180,12 @@ final class DisplayOverrideTests: XCTestCase {
         window.isReleasedWhenClosed = false
         let webView = WKWebView(frame: window.contentView!.bounds, configuration: WKWebViewConfiguration())
         window.contentView = webView
+        if ProcessInfo.processInfo.environment["SAFARIER_TEST_VISIBLE_WINDOWS"] != "1" {
+            window.alphaValue = 0.001
+            window.hasShadow = false
+            window.ignoresMouseEvents = true
+            window.animationBehavior = .none
+        }
         window.orderFront(nil)
         defer { window.close() }
         webView.loadHTMLString("<p>x</p>", baseURL: URL(string: "https://example.invalid/"))

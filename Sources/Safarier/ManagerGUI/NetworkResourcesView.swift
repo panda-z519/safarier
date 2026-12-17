@@ -50,6 +50,14 @@ struct NetworkResourcesView: View {
             Rectangle()
                 .fill(palette.borderColor)
                 .frame(height: 1)
+            if model.hostVPNBannerPresentation.isVisible {
+                HostVPNStatusBannerView(presentation: model.hostVPNBannerPresentation) { nextPolicy in
+                    model.setHostVPNPolicy(nextPolicy)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 6)
+            }
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }

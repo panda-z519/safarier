@@ -81,24 +81,95 @@ public struct SingboxConfigBuilder: Sendable {
     public static let directLoopbackTag = "direct-loopback"
     public static let localDirectDNSTag = "local-direct-dns"
     public static let loopbackHostsDNSTag = "loopback-hosts"
+    public static let underlayDNSTag = "underlay-dns"
+
+    /// 构造绑定到指定物理网卡的直连 UDP DNS 服务器配置（sing-box 1.12+/1.14 对象格式）。
+    public static func makeUnderlayDNSServer(_ underlay: SingboxUnderlay) -> [String: SingboxJSONValue] {
+        [
+            "tag": .string(underlayDNSTag),
+            "type": .string("udp"),
+            "server": .string(underlay.dnsServer),
+            "server_port": .number(53),
+            "bind_interface": .string(underlay.interfaceName),
+        ]
+    }
+
+    /// 按 sing-box 1.14.6 规范为最外层直拨网络出站注入物理网卡与直连 DNS 底座：
+    /// - 带 `detour` 的出站原样返回（不与 `detour` 混用 dial 字段）；
+    /// - 已有显式 `bind_interface` 的出站尊重用户配置，原样返回；
+    /// - 回环/私网/局域网目标主机自动豁免，原样返回；
+    /// - 域名目标注入或替换 `domain_resolver` 指向 `underlay-dns`（保留原有 `strategy`）；字面量公网 IP 仅注入 `bind_interface`。
+    public static func applyingUnderlay(
+        _ underlay: SingboxUnderlay,
+        to outbound: [String: SingboxJSONValue]
+    ) -> [String: SingboxJSONValue] {
+        if let detour = outbound["detour"], detour != .null {
+            return outbound
+        }
+        if let existingInterface = outbound["bind_interface"], existingInterface != .null {
+            if case .string(let rawInterface) = existingInterface {
+                if !rawInterface.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return outbound
+                }
+            } else {
+                return outbound
+            }
+        }
+
+        let serverHost: String?
+        if case .string(let rawHost) = outbound["server"] {
+            let trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+            serverHost = trimmed.isEmpty ? nil : trimmed
+        } else {
+            serverHost = nil
+        }
+
+        if let serverHost, HostNetworkUnderlayResolver.shouldExemptHost(serverHost) {
+            return outbound
+        }
+
+        var result = outbound
+        result["bind_interface"] = .string(underlay.interfaceName)
+
+        if let serverHost, !HostNetworkUnderlayResolver.isLiteralIPAddress(serverHost) {
+            if case .object(var resolverObject) = result["domain_resolver"] {
+                resolverObject["server"] = .string(underlayDNSTag)
+                result["domain_resolver"] = .object(resolverObject)
+            } else {
+                result["domain_resolver"] = .string(underlayDNSTag)
+            }
+        }
+        return result
+    }
 
     public static func makeConfiguration(
         inboundPort: Int,
         node: SubscriptionNode,
         inboundAddress: String = defaultInboundAddress,
-        logLevel: String = "info"
+        logLevel: String = "info",
+        underlay: SingboxUnderlay? = nil
     ) throws -> SingboxConfiguration {
         guard (1...65535).contains(inboundPort) else { throw SingboxConfigError.invalidInboundPort(inboundPort) }
         do { try node.validateForRuntime() } catch let error as SubscriptionNodeValidationError {
             throw SingboxConfigError.invalidNode(error)
         }
         guard node.type != .mieru else { throw SingboxConfigError.mieruRequiresBridge }
-        return try makeConfiguration(inboundPort: inboundPort, outbound: makeOutbound(node), inboundAddress: inboundAddress, logLevel: logLevel)
+        return try makeConfiguration(
+            inboundPort: inboundPort,
+            outbound: makeOutbound(node),
+            inboundAddress: inboundAddress,
+            logLevel: logLevel,
+            underlay: underlay
+        )
     }
 
     static func makeConfiguration(
-        inboundPort: Int, outbound: [String: SingboxJSONValue], upstream: [String: SingboxJSONValue]? = nil,
-        inboundAddress: String = defaultInboundAddress, logLevel: String = "warn"
+        inboundPort: Int,
+        outbound: [String: SingboxJSONValue],
+        upstream: [String: SingboxJSONValue]? = nil,
+        inboundAddress: String = defaultInboundAddress,
+        logLevel: String = "warn",
+        underlay: SingboxUnderlay? = nil
     ) throws -> SingboxConfiguration {
         guard (1...65535).contains(inboundPort) else { throw SingboxConfigError.invalidInboundPort(inboundPort) }
         let inbound: [String: SingboxJSONValue] = [
@@ -109,22 +180,81 @@ public struct SingboxConfigBuilder: Sendable {
         ]
 
         var exit = outbound
-        var outbounds = [outbound, ["type": .string("direct"), "tag": .string(directTag)]]
+        exit["tag"] = .string(proxyTag)
+        let outbounds: [[String: SingboxJSONValue]]
         if var entry = upstream {
             entry["tag"] = .string("upstream")
-            exit["tag"] = .string(proxyTag)
+            if let underlay {
+                entry = applyingUnderlay(underlay, to: entry)
+                // 出口跳挂靠 detour 不能写 bind_interface，但若其带 ip-version 指向本地 node-dns，
+                // 在宿主机 Fake-IP 下会解析出 198.18.x.x 并发送给远端前置代理，需改走物理直连 DNS。
+                exit = rewritingNodeDNSResolver(in: exit, to: underlayDNSTag)
+            }
             exit["detour"] = .string("upstream")
-            // 两跳不提供任何直连或自动切换出口。
+            // 两跳不提供任何直连或自动切换出口，且带 detour 的出口绝不注入物理网卡底座。
             outbounds = [entry, exit]
+        } else {
+            if let underlay {
+                exit = applyingUnderlay(underlay, to: exit)
+            }
+            outbounds = [exit, ["type": .string("direct"), "tag": .string(directTag)]]
         }
+
+        let referencedTags = referencedDNSTags(in: outbounds)
+        var dnsServers: [SingboxJSONValue] = []
+        if let underlay, referencedTags.contains(underlayDNSTag) {
+            dnsServers.append(.object(makeUnderlayDNSServer(underlay)))
+        }
+        if referencedTags.contains("node-dns") {
+            dnsServers.append(.object(["type": .string("local"), "tag": .string("node-dns")]))
+        }
+        let dns: [String: SingboxJSONValue]? = dnsServers.isEmpty ? nil : ["servers": .array(dnsServers)]
+
         return SingboxConfiguration(
             log: ["level": .string(logLevel)],
             inbounds: [inbound],
             outbounds: outbounds,
             route: ["final": .string(proxyTag)],
-            dns: outbounds.contains(where: { $0["domain_resolver"] != nil })
-                ? ["servers": .array([.object(["type": .string("local"), "tag": .string("node-dns")])])] : nil
+            dns: dns
         )
+    }
+
+    private static func rewritingNodeDNSResolver(
+        in outbound: [String: SingboxJSONValue],
+        to dnsTag: String
+    ) -> [String: SingboxJSONValue] {
+        guard let resolver = outbound["domain_resolver"] else { return outbound }
+        var updated = outbound
+        switch resolver {
+        case .string(let tag) where tag == "node-dns":
+            updated["domain_resolver"] = .string(dnsTag)
+        case .object(var object):
+            if case .string(let tag) = object["server"], tag == "node-dns" {
+                object["server"] = .string(dnsTag)
+                updated["domain_resolver"] = .object(object)
+            }
+        default:
+            break
+        }
+        return updated
+    }
+
+    private static func referencedDNSTags(in outbounds: [[String: SingboxJSONValue]]) -> Set<String> {
+        var tags = Set<String>()
+        for outbound in outbounds {
+            guard let resolver = outbound["domain_resolver"] else { continue }
+            switch resolver {
+            case .string(let tag) where !tag.isEmpty:
+                tags.insert(tag)
+            case .object(let object):
+                if case .string(let tag) = object["server"], !tag.isEmpty {
+                    tags.insert(tag)
+                }
+            default:
+                break
+            }
+        }
+        return tags
     }
 
     /// 构造本机物理网卡直连配置：本地 SOCKS5 入站 + 绑定物理网卡的 direct 出站 + 不绑网卡的 direct-loopback 回环分流 + 绑定同接口的生效主 UDP DNS。

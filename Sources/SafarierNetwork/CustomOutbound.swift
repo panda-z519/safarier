@@ -55,8 +55,20 @@ public enum CustomOutbound {
         return String(decoding: try encoder.encode(outbound), as: UTF8.self)
     }
 
-    public static func configuration(json: String, inboundPort: Int) throws -> SingboxConfiguration {
-        try SingboxConfigBuilder.makeConfiguration(inboundPort: inboundPort, outbound: parse(json))
+    public static func configuration(
+        json: String,
+        inboundPort: Int,
+        inboundAddress: String = SingboxConfigBuilder.defaultInboundAddress,
+        logLevel: String = "warn",
+        underlay: SingboxUnderlay? = nil
+    ) throws -> SingboxConfiguration {
+        try SingboxConfigBuilder.makeConfiguration(
+            inboundPort: inboundPort,
+            outbound: parse(json),
+            inboundAddress: inboundAddress,
+            logLevel: logLevel,
+            underlay: underlay
+        )
     }
 
     /// 在临时私有目录中检查完整运行配置。输出可能包含凭据，因此不回显原始 stderr。
