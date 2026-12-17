@@ -1,3 +1,5 @@
+import Foundation
+import os
 import XCTest
 import SafarierCore
 @testable import SafarierNetwork
@@ -176,6 +178,233 @@ final class ProxyConnectionTesterTests: XCTestCase {
                 XCTFail("取消后预期 CancellationError，实际：\(error)")
             }
         }
+    }
+
+    func testSingleHopCheckPassthroughWithoutTunnelOrAllowRelayOrExemptHostDoesNotLaunchSingbox() async throws {
+        let fixture = try HTTPSProxyFixture()
+        defer { fixture.stop() }
+        let socksPort = try XCTUnwrap(fixture.ports["socks"])
+        let targetPort = try XCTUnwrap(fixture.ports["https"])
+        let target = URL(string: "https://localhost:\(targetPort)/trace")!
+        let certificate = fixture.root.appendingPathComponent("cert.pem")
+        let proxy = ProxySettings(name: "Loopback", kind: .socks5, host: "127.0.0.1", port: socksPort, username: "test-user")
+        // 传入不存在的 sing-box 路径，确保任何误触发托管 sing-box 的分支都会立刻暴露失败。
+        let missingExecutable = URL(fileURLWithPath: "/nonexistent/safarier-sing-box-\(UUID().uuidString)")
+
+        let noTunnelSnapshot = NetworkStateSnapshot(
+            primaryInterface: "en0",
+            primaryServiceID: "svc-wifi",
+            serviceOrder: ["svc-wifi"],
+            services: [
+                NetworkServiceState(
+                    id: "svc-wifi",
+                    interfaceName: "en0",
+                    displayName: "Wi-Fi",
+                    kind: .wifi,
+                    ipv4Addresses: ["192.168.1.25"],
+                    router: "192.168.1.1",
+                    dnsServers: ["223.5.5.5"]
+                )
+            ],
+            hasActiveTunnel: false,
+            hasActiveSystemProxy: false
+        )
+        let tunOnlySnapshot = NetworkStateSnapshot(
+            primaryInterface: "utun4",
+            primaryServiceID: "svc-tun",
+            serviceOrder: ["svc-tun"],
+            services: [
+                NetworkServiceState(
+                    id: "svc-tun",
+                    interfaceName: "utun4",
+                    displayName: "Clash TUN",
+                    ipv4Addresses: ["198.18.0.1"]
+                )
+            ],
+            hasActiveTunnel: true,
+            hasActiveSystemProxy: false
+        )
+
+        // 1. 无活跃 TUN：走直连 curl
+        let noTunnelResult = try await ProxyConnectionTester.check(
+            proxy: proxy,
+            password: "test-secret",
+            target: target,
+            certificate: certificate,
+            timeout: 5,
+            executableURL: missingExecutable,
+            hostVPNPolicy: .bypassWhenTunnelActive,
+            underlayDecisionProvider: { policy, hosts in
+                try HostNetworkUnderlayResolver.resolve(
+                    policy: policy,
+                    snapshot: noTunnelSnapshot,
+                    targetHosts: hosts,
+                    useCache: false
+                )
+            }
+        )
+        XCTAssertEqual(noTunnelResult.exitIP, "203.0.113.7")
+
+        // 2. 允许经本机 VPN 中转：即使存在活跃 TUN 也走直连 curl
+        let allowRelayResult = try await ProxyConnectionTester.check(
+            proxy: proxy,
+            password: "test-secret",
+            target: target,
+            certificate: certificate,
+            timeout: 5,
+            executableURL: missingExecutable,
+            hostVPNPolicy: .allowRelay,
+            underlayDecisionProvider: { policy, hosts in
+                try HostNetworkUnderlayResolver.resolve(
+                    policy: policy,
+                    snapshot: tunOnlySnapshot,
+                    targetHosts: hosts,
+                    useCache: false
+                )
+            }
+        )
+        XCTAssertEqual(allowRelayResult.exitIP, "203.0.113.7")
+
+        // 3. 活跃 TUN + 默认绕过策略，但目标为 127.0.0.1 回环豁免主机：不启动 sing-box，直接走直连 curl
+        let exemptResult = try await ProxyConnectionTester.check(
+            proxy: proxy,
+            password: "test-secret",
+            target: target,
+            certificate: certificate,
+            timeout: 5,
+            executableURL: missingExecutable,
+            hostVPNPolicy: .bypassWhenTunnelActive,
+            underlayDecisionProvider: { policy, hosts in
+                try HostNetworkUnderlayResolver.resolve(
+                    policy: policy,
+                    snapshot: tunOnlySnapshot,
+                    targetHosts: hosts,
+                    useCache: false
+                )
+            }
+        )
+        XCTAssertEqual(exemptResult.exitIP, "203.0.113.7")
+    }
+
+    func testSingleHopCheckFailsClosedWhenTunnelActiveAndNoPhysicalInterface() async {
+        let proxy = ProxySettings(name: "Public SOCKS", kind: .socks5, host: "proxy.example.com", port: 1080)
+        let tunOnlySnapshot = NetworkStateSnapshot(
+            primaryInterface: "utun4",
+            primaryServiceID: "svc-tun",
+            serviceOrder: ["svc-tun"],
+            services: [
+                NetworkServiceState(
+                    id: "svc-tun",
+                    interfaceName: "utun4",
+                    displayName: "Clash TUN",
+                    ipv4Addresses: ["198.18.0.1"]
+                )
+            ],
+            hasActiveTunnel: true,
+            hasActiveSystemProxy: false
+        )
+        let missingExecutable = URL(fileURLWithPath: "/nonexistent/safarier-sing-box-\(UUID().uuidString)")
+
+        do {
+            _ = try await ProxyConnectionTester.check(
+                proxy: proxy,
+                password: nil,
+                target: URL(string: "https://localhost:443/trace")!,
+                certificate: nil,
+                timeout: 2,
+                executableURL: missingExecutable,
+                hostVPNPolicy: .bypassWhenTunnelActive,
+                underlayDecisionProvider: { policy, hosts in
+                    try HostNetworkUnderlayResolver.resolve(
+                        policy: policy,
+                        snapshot: tunOnlySnapshot,
+                        targetHosts: hosts,
+                        useCache: false
+                    )
+                }
+            )
+            XCTFail("活跃 TUN 且无在线物理网卡时必须 Fail-Closed 抛错")
+        } catch let error as LocalNetworkDirectError {
+            XCTAssertEqual(error, .noPhysicalInterface)
+        } catch {
+            XCTFail("预期 LocalNetworkDirectError.noPhysicalInterface，实际：\(error)")
+        }
+    }
+
+    func testSingleHopCheckEntersManagedSingboxPathWhenTunnelActiveAndPublicHost() async {
+        let proxy = ProxySettings(
+            name: "Public HTTP",
+            kind: .httpConnect,
+            host: "proxy.example.com",
+            port: 8080,
+            username: "alice"
+        )
+        let missingExecutable = URL(fileURLWithPath: "/nonexistent/safarier-sing-box-\(UUID().uuidString)")
+        let observedHosts = OSAllocatedUnfairLock<[String]>(initialState: [])
+
+        do {
+            _ = try await ProxyConnectionTester.check(
+                proxy: proxy,
+                password: "secret",
+                target: URL(string: "https://localhost:443/trace")!,
+                certificate: nil,
+                timeout: 2,
+                executableURL: missingExecutable,
+                hostVPNPolicy: .bypassWhenTunnelActive,
+                underlayDecisionProvider: { _, hosts in
+                    observedHosts.withLock { $0 = hosts }
+                    return .bindPhysical(
+                        SingboxUnderlay(
+                            interfaceName: "en0",
+                            dnsServer: "223.5.5.5",
+                            displayName: "Wi-Fi",
+                            serviceID: "svc-wifi"
+                        )
+                    )
+                }
+            )
+            XCTFail("缺少 sing-box 可执行文件时应 Fail-Closed 报错，绝不能回退直连")
+        } catch let error as SingboxProcessError {
+            XCTAssertEqual(error, .executableNotFound(missingExecutable))
+        } catch {
+            XCTFail("预期 SingboxProcessError.executableNotFound，实际：\(error)")
+        }
+
+        XCTAssertEqual(observedHosts.withLock { $0 }, ["proxy.example.com"])
+    }
+
+    func testSingleHopCheckValidatesProxyAndPasswordBeforeUnderlayResolution() async {
+        let proxy = ProxySettings(
+            name: "Missing Secret",
+            kind: .socks5,
+            host: "proxy.example.com",
+            port: 1080,
+            username: "alice"
+        )
+        let decisionCalled = OSAllocatedUnfairLock(initialState: false)
+
+        do {
+            _ = try await ProxyConnectionTester.check(
+                proxy: proxy,
+                password: nil,
+                target: URL(string: "https://localhost:443/trace")!,
+                certificate: nil,
+                timeout: 2,
+                underlayDecisionProvider: { _, _ in
+                    decisionCalled.withLock { $0 = true }
+                    return .passthrough(reason: .noActiveTunnel)
+                }
+            )
+            XCTFail("缺少密码时必须优先抛出 missingPassword")
+        } catch let error as ProxyConnectionError {
+            guard case .missingPassword = error else {
+                return XCTFail("预期 missingPassword，实际：\(error)")
+            }
+        } catch {
+            XCTFail("预期 ProxyConnectionError.missingPassword，实际：\(error)")
+        }
+
+        XCTAssertFalse(decisionCalled.withLock { $0 })
     }
 }
 

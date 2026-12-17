@@ -15,6 +15,11 @@ struct SubscriptionDetailView: View {
             header(refreshing)
                 .padding(.horizontal, 20)
                 .padding(.vertical, 16)
+            SubscriptionHostVPNNoticesView(
+                model: model,
+                probeState: model.probeState,
+                subscription: subscription
+            )
             Divider()
             if subscription.nodes.isEmpty {
                 ContentUnavailableView(
@@ -29,7 +34,9 @@ struct SubscriptionDetailView: View {
                     probeState: model.probeState,
                     subscription: subscription,
                     usage: usage,
-                    upstreamUsage: upstreamUsage
+                    upstreamUsage: upstreamUsage,
+                    hostVPNPolicy: model.hostVPNPolicy,
+                    hasActiveTunnel: model.localNetworkSnapshot.hasActiveTunnel
                 )
             }
         }
@@ -136,6 +143,63 @@ struct SubscriptionDetailView: View {
     }
 }
 
+/// 仅观察 `probeState` 的宿主机 VPN 测速全败逃生条与 Mieru 隧道边界提示，避免测速进度更新拖慢订阅头部重绘。
+private struct SubscriptionHostVPNNoticesView: View {
+    @ObservedObject var model: ManagerModel
+    @ObservedObject var probeState: ManagerProbeState
+    let subscription: Subscription
+
+    private var testedStats: (tested: Int, succeeded: Int) {
+        var tested = 0
+        var succeeded = 0
+        for node in subscription.nodes {
+            switch probeState.nodeTestState(subscriptionID: subscription.id, node: node) {
+            case .success:
+                tested += 1
+                succeeded += 1
+            case .failure:
+                tested += 1
+            case .queued, .running, nil:
+                break
+            }
+        }
+        return (tested, succeeded)
+    }
+
+    var body: some View {
+        let stats = testedStats
+        let escapePresentation = SubscriptionAllTimeoutEscapePresentation.resolve(
+            policy: model.hostVPNPolicy,
+            hasActiveTunnel: model.localNetworkSnapshot.hasActiveTunnel,
+            testedNodeCount: stats.tested,
+            succeededNodeCount: stats.succeeded,
+            isTesting: probeState.isTestingNodes(subscriptionID: subscription.id)
+        )
+        let mieruPresentation = MieruTunnelNoticePresentation.resolve(
+            policy: model.hostVPNPolicy,
+            hasActiveTunnel: model.localNetworkSnapshot.hasActiveTunnel,
+            nodes: subscription.nodes
+        )
+        if escapePresentation.isVisible || mieruPresentation.isVisible {
+            VStack(alignment: .leading, spacing: 8) {
+                if escapePresentation.isVisible {
+                    SubscriptionAllTimeoutEscapeBannerView(presentation: escapePresentation) {
+                        model.switchToHostVPNRelayAndRetest(subscription: subscription)
+                    }
+                }
+                if mieruPresentation.isVisible {
+                    MieruTunnelLimitationBadgeView(
+                        presentation: mieruPresentation,
+                        style: .inlineBanner
+                    )
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 12)
+        }
+    }
+}
+
 /// 仅观察 `probeState` 的订阅全量测速 / 取消按钮，避免测速进度更新触发头部及父视图重绘。
 private struct SubscriptionLatencyActionButton: View {
     let model: ManagerModel
@@ -170,6 +234,8 @@ private struct SubscriptionNodesTableView: View {
     let subscription: Subscription
     let usage: [String: [Profile]]
     let upstreamUsage: [String: [ProxySettings]]
+    let hostVPNPolicy: HostVPNPolicy
+    let hasActiveTunnel: Bool
     @State private var sortOrder = [SubscriptionLatencyComparator()]
 
     private var rows: [SubscriptionNodeTableRow] {
@@ -182,8 +248,20 @@ private struct SubscriptionNodesTableView: View {
         Table(rows, sortOrder: $sortOrder) {
             TableColumn("名称") { row in Text(row.node.name) }
                 .width(min: 110, ideal: 150)
-            TableColumn("协议") { row in ProtocolBadge(type: row.node.type) }
-                .width(min: 60, ideal: 70, max: 90)
+            TableColumn("协议") { row in
+                HStack(spacing: 4) {
+                    ProtocolBadge(type: row.node.type)
+                    if row.node.type == .mieru {
+                        MieruTunnelLimitationBadgeView(
+                            policy: hostVPNPolicy,
+                            hasActiveTunnel: hasActiveTunnel,
+                            nodeType: row.node.type,
+                            style: .compactBadge
+                        )
+                    }
+                }
+            }
+                .width(min: 64, ideal: 162, max: 220)
             TableColumn("服务器") { row in
                 let node = row.node
                 let endpoint = "\(node.server):\(node.serverPort)"

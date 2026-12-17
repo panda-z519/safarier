@@ -271,6 +271,7 @@ public enum ProxyRemoteTextFetcher {
         private let lock = NSLock()
         private let maxBytes: Int
         private let hostResolver: RemoteURLSafety.HostResolver
+        private let fakeIPVerifier: RemoteURLSafety.FakeIPDomainVerifier?
         private var validatedURLs: Set<URL>
         private var redirectCount = 0
         private var _blockedError: ProxyRemoteTextFetchError?
@@ -280,9 +281,15 @@ public enum ProxyRemoteTextFetcher {
         private var continuation: CheckedContinuation<Data, Error>?
         private var finished = false
 
-        init(initialURL: URL, maxBytes: Int, hostResolver: @escaping RemoteURLSafety.HostResolver) {
+        init(
+            initialURL: URL,
+            maxBytes: Int,
+            hostResolver: @escaping RemoteURLSafety.HostResolver,
+            fakeIPVerifier: RemoteURLSafety.FakeIPDomainVerifier?
+        ) {
             self.maxBytes = maxBytes
             self.hostResolver = hostResolver
+            self.fakeIPVerifier = fakeIPVerifier
             self.validatedURLs = [initialURL]
         }
 
@@ -336,7 +343,11 @@ public enum ProxyRemoteTextFetcher {
                 return block(.redirectBlocked(L10n.text("重定向目标缺少 URL")), task: task)
             }
             do {
-                try await RemoteURLSafety.validateResolvedHostForDirectConnection(targetURL, resolver: hostResolver)
+                try await RemoteURLSafety.validateResolvedHostForDirectConnection(
+                    targetURL,
+                    resolver: hostResolver,
+                    fakeIPVerifier: fakeIPVerifier
+                )
                 lock.withLock {
                     _ = validatedURLs.insert(targetURL)
                 }
@@ -394,7 +405,11 @@ public enum ProxyRemoteTextFetcher {
 
             Task { [self] in
                 do {
-                    try await RemoteURLSafety.validateResolvedHostForDirectConnection(urlToValidate, resolver: hostResolver)
+                    try await RemoteURLSafety.validateResolvedHostForDirectConnection(
+                        urlToValidate,
+                        resolver: hostResolver,
+                        fakeIPVerifier: fakeIPVerifier
+                    )
                     lock.withLock {
                         _ = validatedURLs.insert(urlToValidate)
                     }
@@ -460,18 +475,28 @@ public enum ProxyRemoteTextFetcher {
         }
     }
 
-    /// 直连拉取内部入口（支持单测注入自定义 `URLSessionConfiguration` 与主机解析器）。
+    /// 直连拉取内部入口（支持单测注入自定义 `URLSessionConfiguration`、主机解析器与 Fake-IP 域名复核器）。
     static func fetchTextDirect(
         from url: URL, maxBytes: Int, timeout: TimeInterval, configuration: URLSessionConfiguration,
-        hostResolver: @escaping RemoteURLSafety.HostResolver = RemoteURLSafety.systemHostResolver
+        hostResolver: @escaping RemoteURLSafety.HostResolver = RemoteURLSafety.systemHostResolver,
+        fakeIPVerifier: RemoteURLSafety.FakeIPDomainVerifier? = nil
     ) async throws -> String {
         guard maxBytes > 0 else { throw ProxyRemoteTextFetchError.invalidMaxBytes(maxBytes) }
         try Task.checkCancellation()
-        try await RemoteURLSafety.validateResolvedHostForDirectConnection(url, resolver: hostResolver)
+        try await RemoteURLSafety.validateResolvedHostForDirectConnection(
+            url,
+            resolver: hostResolver,
+            fakeIPVerifier: fakeIPVerifier
+        )
 
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: max(0.1, timeout))
         request.httpMethod = "GET"
-        let delegate = DirectFetchDelegate(initialURL: url, maxBytes: maxBytes, hostResolver: hostResolver)
+        let delegate = DirectFetchDelegate(
+            initialURL: url,
+            maxBytes: maxBytes,
+            hostResolver: hostResolver,
+            fakeIPVerifier: fakeIPVerifier
+        )
         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
 

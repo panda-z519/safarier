@@ -14,16 +14,45 @@ public extension ProxyConnectionTester {
         min(maxParallelCurlRequests, max(1, count))
     }
 
-    static func check(nodes: [SubscriptionNode], update: @escaping NodeTestUpdate) async throws {
-        try await check(nodes: nodes, executableURL: SingboxProcessManager.defaultExecutableURL,
-                        target: endpoint, certificate: nil, timeout: nodeTimeout, update: update)
+    static func check(
+        nodes: [SubscriptionNode],
+        hostVPNPolicy: HostVPNPolicy = .bypassWhenTunnelActive,
+        snapshotProvider: HostNetworkUnderlayResolver.SnapshotProvider? = nil,
+        update: @escaping NodeTestUpdate
+    ) async throws {
+        let decisionProvider: UnderlayDecisionProvider? = snapshotProvider.map { provider in
+            { @Sendable policy, targetHosts in
+                try HostNetworkUnderlayResolver.resolve(
+                    policy: policy,
+                    targetHosts: targetHosts,
+                    snapshotProvider: provider
+                )
+            }
+        }
+        try await check(
+            nodes: nodes,
+            executableURL: SingboxProcessManager.defaultExecutableURL,
+            target: endpoint,
+            certificate: nil,
+            timeout: nodeTimeout,
+            hostVPNPolicy: hostVPNPolicy,
+            underlayDecisionProvider: decisionProvider,
+            update: update
+        )
     }
 
     /// One sing-box and one parallel curl process serve the whole batch. Results stream as each
     /// request completes; neither slow nodes nor curl's final exit status hide successful peers.
     static func check(
-        nodes: [SubscriptionNode], executableURL: URL, target: URL, certificate: URL?, timeout: TimeInterval,
-        stateDirectory: URL? = nil, update: @escaping NodeTestUpdate
+        nodes: [SubscriptionNode],
+        executableURL: URL,
+        target: URL,
+        certificate: URL?,
+        timeout: TimeInterval,
+        stateDirectory: URL? = nil,
+        hostVPNPolicy: HostVPNPolicy = .bypassWhenTunnelActive,
+        underlayDecisionProvider: UnderlayDecisionProvider? = nil,
+        update: @escaping NodeTestUpdate
     ) async throws {
         var seen = Set<UUID>()
         var valid: [SubscriptionNode] = []
@@ -43,17 +72,39 @@ public extension ProxyConnectionTester {
                 _ = setrlimit(RLIMIT_NOFILE, &limits)
             }
         }
+        let native = valid.filter { $0.type != .mieru }
+        let mieruNodes = valid.filter { $0.type == .mieru }
+        let nativeUnderlay: SingboxUnderlay?
+        if !native.isEmpty {
+            let targetHosts = native.map(\.server)
+            let resolveDecision = underlayDecisionProvider ?? defaultUnderlayDecision
+            // 统一按宿主机网络策略解析物理网卡底座；活跃 TUN 下无可用物理网卡时严格 Fail-Closed 向上抛错。
+            nativeUnderlay = try await CooperativePoolOffloader.run { isCancelled in
+                if isCancelled() { throw CancellationError() }
+                let decision = try resolveDecision(hostVPNPolicy, targetHosts)
+                if isCancelled() { throw CancellationError() }
+                return decision.underlay
+            }
+        } else {
+            nativeUnderlay = nil
+        }
+
         try await withThrowingTaskGroup(of: Void.self) { group in
-            let native = valid.filter { $0.type != .mieru }
             if !native.isEmpty {
                 group.addTask {
-                    try await checkBatch(nodes: native, executableURL: executableURL, target: target,
-                                         certificate: certificate, timeout: timeout,
-                                         stateDirectory: stateDirectory, update: update)
+                    try await checkBatch(
+                        nodes: native,
+                        executableURL: executableURL,
+                        target: target,
+                        certificate: certificate,
+                        timeout: timeout,
+                        stateDirectory: stateDirectory,
+                        underlay: nativeUnderlay,
+                        update: update
+                    )
                 }
             }
             // Mieru uses its own executable, so it retains a dedicated bridge per node with bounded concurrency.
-            let mieruNodes = valid.filter { $0.type == .mieru }
             if !mieruNodes.isEmpty {
                 group.addTask {
                     try await checkMieruNodes(
@@ -61,8 +112,14 @@ public extension ProxyConnectionTester {
                         maxConcurrent: maxConcurrentMieruTests,
                         using: { node in
                             try await check(node: node, executableURL: executableURL) { proxy, password in
-                                try await check(proxy: proxy, password: password, target: target,
-                                                certificate: certificate, timeout: timeout)
+                                try await check(
+                                    proxy: proxy,
+                                    password: password,
+                                    target: target,
+                                    certificate: certificate,
+                                    timeout: timeout,
+                                    hostVPNPolicy: .allowRelay
+                                )
                             }
                         },
                         update: update
@@ -128,8 +185,14 @@ public extension ProxyConnectionTester {
     }
 
     private static func checkBatch(
-        nodes: [SubscriptionNode], executableURL: URL, target: URL, certificate: URL?, timeout: TimeInterval,
-        stateDirectory: URL?, update: @escaping NodeTestUpdate
+        nodes: [SubscriptionNode],
+        executableURL: URL,
+        target: URL,
+        certificate: URL?,
+        timeout: TimeInterval,
+        stateDirectory: URL?,
+        underlay: SingboxUnderlay?,
+        update: @escaping NodeTestUpdate
     ) async throws {
         let directory = (stateDirectory ?? FileManager.default.temporaryDirectory)
             .appendingPathComponent("safarier-node-test-\(UUID().uuidString)")
@@ -145,7 +208,12 @@ public extension ProxyConnectionTester {
         let port = try await CooperativePoolOffloader.run { isCancelled in
             if isCancelled() { throw CancellationError() }
             let port = try manager.port(for: id)
-            let configuration = try nodeTestConfiguration(nodes: nodes, inboundPort: port, password: password)
+            let configuration = try nodeTestConfiguration(
+                nodes: nodes,
+                inboundPort: port,
+                password: password,
+                underlay: underlay
+            )
             try manager.start(profileID: id, configuration: configuration)
             return try manager.waitUntilReady(profileID: id, timeout: 5, isCancelled: isCancelled)
         }
@@ -156,7 +224,12 @@ public extension ProxyConnectionTester {
 
     /// A separate authenticated SOCKS user selects each outbound, allowing one listener without
     /// port allocation races. Unmatched traffic is rejected; there is no direct outbound.
-    static func nodeTestConfiguration(nodes: [SubscriptionNode], inboundPort: Int, password: String) throws -> SingboxConfiguration {
+    static func nodeTestConfiguration(
+        nodes: [SubscriptionNode],
+        inboundPort: Int,
+        password: String,
+        underlay: SingboxUnderlay? = nil
+    ) throws -> SingboxConfiguration {
         guard (1...65535).contains(inboundPort) else { throw SingboxConfigError.invalidInboundPort(inboundPort) }
         var outbounds: [[String: SingboxJSONValue]] = []
         var rules: [SingboxJSONValue] = []
@@ -167,20 +240,46 @@ public extension ProxyConnectionTester {
             let key = node.id.uuidString
             var outbound = SingboxConfigBuilder.makeOutbound(node)
             outbound["tag"] = .string(key)
+            if let underlay {
+                outbound = SingboxConfigBuilder.applyingUnderlay(underlay, to: outbound)
+            }
             outbounds.append(outbound)
             users.append(.object(["username": .string(key), "password": .string(password)]))
             rules.append(.object(["auth_user": .array([.string(key)]),
                                   "action": .string("route"), "outbound": .string(key)]))
         }
         rules.append(.object(["action": .string("reject")]))
+
+        let referencedDNSTags = Set(outbounds.compactMap(referencedDNSTag(in:)))
+        var dnsServers: [SingboxJSONValue] = []
+        if let underlay, referencedDNSTags.contains(SingboxConfigBuilder.underlayDNSTag) {
+            dnsServers.append(.object(SingboxConfigBuilder.makeUnderlayDNSServer(underlay)))
+        }
+        if referencedDNSTags.contains("node-dns") {
+            dnsServers.append(.object(["type": .string("local"), "tag": .string("node-dns")]))
+        }
+
         return SingboxConfiguration(
             log: ["level": .string("error")],
             inbounds: [["type": .string("socks"), "tag": .string("node-tests"),
                         "listen": .string("127.0.0.1"), "listen_port": .number(inboundPort), "users": .array(users)]],
             outbounds: outbounds, route: ["rules": .array(rules)],
-            dns: outbounds.contains { $0["domain_resolver"] != nil }
-                ? ["servers": .array([.object(["type": .string("local"), "tag": .string("node-dns")])])] : nil
+            dns: dnsServers.isEmpty ? nil : ["servers": .array(dnsServers)]
         )
+    }
+
+    private static func referencedDNSTag(in outbound: [String: SingboxJSONValue]) -> String? {
+        switch outbound["domain_resolver"] {
+        case .string(let tag):
+            return tag
+        case .object(let object):
+            if case .string(let tag) = object["server"] {
+                return tag
+            }
+            return nil
+        default:
+            return nil
+        }
     }
 
     private static func runParallel(

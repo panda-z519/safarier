@@ -426,19 +426,91 @@ public enum SubscriptionFetchError: Error, Equatable {
     case invalidHTTPStatus(Int)
 }
 
+/// 双通道订阅拉取全部失败或均未解析出有效节点时的聚合错误（文案严格脱敏，不包含订阅 URL、查询参数或凭据）。
+public struct SubscriptionDualRouteFetchError: Error, Equatable, LocalizedError, CustomStringConvertible, Sendable {
+    public let systemReason: String
+    public let physicalDirectReason: String
+
+    public init(systemReason: String, physicalDirectReason: String) {
+        self.systemReason = systemReason
+        self.physicalDirectReason = physicalDirectReason
+    }
+
+    public var errorDescription: String? {
+        L10n.text(
+            "订阅拉取失败：系统网络通道（%@）与本机物理直连通道（%@）均未获取到有效节点。",
+            systemReason,
+            physicalDirectReason
+        )
+    }
+
+    public var description: String {
+        errorDescription ?? "SubscriptionDualRouteFetchError(system: \(systemReason), physicalDirect: \(physicalDirectReason))"
+    }
+}
+
+/// 标记单通道虽收到 HTTP 2xx 响应，但最终未能解析出任何有效节点（例如空订阅或人机验证页）。
+private struct SubscriptionRouteEmptyNodesError: Error, Sendable {}
+
 public struct SubscriptionFetcher: Sendable {
+    public static let defaultStaggerDelay: TimeInterval = 3.0
+
+    public typealias SnapshotProvider = @Sendable () -> NetworkStateSnapshot
+    public typealias RouteTextFetcher = @Sendable (
+        _ url: URL,
+        _ userAgent: String,
+        _ timeout: TimeInterval
+    ) async throws -> (text: String, statusCode: Int, headers: [String: String])
+
     public var timeout: TimeInterval
     private let session: URLSession
     private let directSession: URLSession
+    private let staggerDelay: TimeInterval
+    private let snapshotProvider: SnapshotProvider
+    private let customSystemFetcher: RouteTextFetcher?
+    private let customPhysicalDirectFetcher: RouteTextFetcher?
 
     public init(timeout: TimeInterval = 30) {
-        self.init(timeout: timeout, session: .shared, directSession: Self.directFallbackSession)
+        self.timeout = timeout
+        self.session = .shared
+        self.directSession = Self.directFallbackSession
+        self.staggerDelay = Self.defaultStaggerDelay
+        self.snapshotProvider = { LocalNetworkInterfaceResolver.captureCurrentSnapshot() }
+        self.customSystemFetcher = nil
+        self.customPhysicalDirectFetcher = nil
     }
 
-    init(timeout: TimeInterval = 30, session: URLSession, directSession: URLSession) {
+    init(
+        timeout: TimeInterval = 30,
+        session: URLSession,
+        directSession: URLSession,
+        staggerDelay: TimeInterval = SubscriptionFetcher.defaultStaggerDelay,
+        snapshotProvider: @escaping SnapshotProvider = { NetworkStateSnapshot() },
+        physicalDirectFetcher: RouteTextFetcher? = nil
+    ) {
         self.timeout = timeout
         self.session = session
         self.directSession = directSession
+        self.staggerDelay = staggerDelay
+        self.snapshotProvider = snapshotProvider
+        self.customSystemFetcher = nil
+        self.customPhysicalDirectFetcher = physicalDirectFetcher
+    }
+
+    init(
+        timeout: TimeInterval = 30,
+        staggerDelay: TimeInterval = SubscriptionFetcher.defaultStaggerDelay,
+        snapshotProvider: @escaping SnapshotProvider = { LocalNetworkInterfaceResolver.captureCurrentSnapshot() },
+        systemFetcher: @escaping RouteTextFetcher,
+        physicalDirectFetcher: @escaping RouteTextFetcher
+    ) {
+        self.timeout = timeout
+        self.session = .shared
+        self.directSession = Self.directFallbackSession
+        self.staggerDelay = staggerDelay
+        self.snapshotProvider = snapshotProvider
+        self.customSystemFetcher = systemFetcher
+        self.customPhysicalDirectFetcher = physicalDirectFetcher
     }
 
     private static let directFallbackSession: URLSession = {
@@ -453,10 +525,271 @@ public struct SubscriptionFetcher: Sendable {
     }
 
     /// 和 `fetch` 一样，另外带回跳过了哪些不支持的协议。
+    ///
+    /// - 本地 `file://` 直接读取解析；
+    /// - 宿主机无系统代理且无活跃 TUN 时仅走系统网络单路（零额外开销）；
+    /// - 宿主机存在系统代理或活跃 TUN 时启用「系统网络主路 + 3 秒错峰/失败即时触发的物理网卡直连备路」双通道竞速，
+    ///   以“率先解析出至少 1 个有效节点”为胜出门槛并立即取消另一路。
     public func fetchResult(from url: URL) async throws -> SubscriptionParseResult {
+        try Task.checkCancellation()
         if url.scheme?.lowercased() == "file" {
             return try Self.parse(Data(contentsOf: url))
         }
+
+        let snapshot = await CooperativePoolOffloader.run { _ in snapshotProvider() }
+        if !snapshot.hasActiveProxyOrTunnel {
+            if let customSystemFetcher {
+                return try await Self.fetchAndParse(
+                    from: url,
+                    timeout: timeout,
+                    requireNonEmptyNodes: false,
+                    fetchText: customSystemFetcher
+                )
+            }
+            return try await fetchResultSingleRouteLegacy(from: url)
+        }
+
+        let sessionForPrimary = self.session
+        let primaryFetcher: RouteTextFetcher = customSystemFetcher ?? { targetURL, userAgent, requestTimeout in
+            try await Self.downloadViaSession(
+                session: sessionForPrimary,
+                from: targetURL,
+                userAgent: userAgent,
+                timeout: requestTimeout
+            )
+        }
+        let backupFetcher: RouteTextFetcher = customPhysicalDirectFetcher ?? { targetURL, userAgent, requestTimeout in
+            try await PhysicalDirectHTTPSFetcher.fetchText(
+                from: targetURL,
+                userAgent: userAgent,
+                timeout: requestTimeout,
+                snapshotProvider: { snapshot }
+            )
+        }
+        return try await fetchResultDualRouteRace(
+            from: url,
+            primaryFetcher: primaryFetcher,
+            backupFetcher: backupFetcher
+        )
+    }
+
+    // MARK: - 双通道 3 秒错峰竞速
+
+    private enum DualRouteRaceEvent: Sendable {
+        case primarySucceeded(SubscriptionParseResult)
+        case primaryFailed(Error)
+        case staggerElapsed
+        case backupSucceeded(SubscriptionParseResult)
+        case backupFailed(Error)
+    }
+
+    private func fetchResultDualRouteRace(
+        from url: URL,
+        primaryFetcher: @escaping RouteTextFetcher,
+        backupFetcher: @escaping RouteTextFetcher
+    ) async throws -> SubscriptionParseResult {
+        try Task.checkCancellation()
+        let requestTimeout = timeout
+        let delaySeconds = staggerDelay.isFinite ? min(max(0, staggerDelay), 3600) : Self.defaultStaggerDelay
+        let delayNanoseconds = UInt64((delaySeconds * 1_000_000_000.0).rounded())
+
+        let outcome: (winner: SubscriptionParseResult?, primaryError: Error?, backupError: Error?) =
+            await withTaskGroup(of: DualRouteRaceEvent.self) { group in
+                group.addTask {
+                    do {
+                        let result = try await Self.fetchAndParse(
+                            from: url,
+                            timeout: requestTimeout,
+                            requireNonEmptyNodes: true,
+                            fetchText: primaryFetcher
+                        )
+                        return .primarySucceeded(result)
+                    } catch {
+                        return .primaryFailed(error)
+                    }
+                }
+
+                group.addTask {
+                    if delayNanoseconds > 0 {
+                        try? await Task.sleep(nanoseconds: delayNanoseconds)
+                    }
+                    return .staggerElapsed
+                }
+
+                var backupStarted = false
+                var primaryDone = false
+                var backupDone = false
+                var primaryError: Error?
+                var backupError: Error?
+                var winner: SubscriptionParseResult?
+
+                func startBackupIfNeeded(in group: inout TaskGroup<DualRouteRaceEvent>) {
+                    guard !backupStarted, !Task.isCancelled else { return }
+                    backupStarted = true
+                    group.addTask {
+                        do {
+                            let result = try await Self.fetchAndParse(
+                                from: url,
+                                timeout: requestTimeout,
+                                requireNonEmptyNodes: true,
+                                fetchText: backupFetcher
+                            )
+                            return .backupSucceeded(result)
+                        } catch {
+                            return .backupFailed(error)
+                        }
+                    }
+                }
+
+                for await event in group {
+                    if Task.isCancelled {
+                        group.cancelAll()
+                        break
+                    }
+                    switch event {
+                    case .primarySucceeded(let result):
+                        winner = result
+                        group.cancelAll()
+                    case .backupSucceeded(let result):
+                        winner = result
+                        group.cancelAll()
+                    case .primaryFailed(let error):
+                        primaryDone = true
+                        primaryError = error
+                        if Task.isCancelled {
+                            group.cancelAll()
+                        } else if !backupStarted {
+                            // 主路提前失败时不等满 3 秒，立刻拉起物理网卡直连备路。
+                            startBackupIfNeeded(in: &group)
+                        } else if backupDone {
+                            group.cancelAll()
+                        }
+                    case .staggerElapsed:
+                        if !primaryDone && !backupStarted {
+                            // 主路超过错峰时间仍未出有效节点，立即拉起备路并发竞速。
+                            startBackupIfNeeded(in: &group)
+                        }
+                    case .backupFailed(let error):
+                        backupDone = true
+                        backupError = error
+                        if primaryDone {
+                            group.cancelAll()
+                        }
+                    }
+
+                    if winner != nil || (primaryDone && backupDone) || Task.isCancelled {
+                        break
+                    }
+                }
+
+                return (winner, primaryError, backupError)
+            }
+
+        if Task.isCancelled {
+            throw CancellationError()
+        }
+        if let winner = outcome.winner {
+            return winner
+        }
+        if let primaryError = outcome.primaryError, Self.isCancellation(primaryError),
+           outcome.backupError.map(Self.isCancellation) ?? true {
+            throw CancellationError()
+        }
+        throw SubscriptionDualRouteFetchError(
+            systemReason: Self.sanitizeRouteFailureReason(outcome.primaryError),
+            physicalDirectReason: Self.sanitizeRouteFailureReason(outcome.backupError)
+        )
+    }
+
+    // MARK: - 单通道拉取与协议协商（Shadowrocket -> ClashMeta）
+
+    private static func fetchAndParse(
+        from url: URL,
+        timeout: TimeInterval,
+        requireNonEmptyNodes: Bool,
+        fetchText: @escaping RouteTextFetcher
+    ) async throws -> SubscriptionParseResult {
+        try Task.checkCancellation()
+        let initial = try await fetchText(url, "Shadowrocket", timeout)
+        guard (200...299).contains(initial.statusCode) else {
+            throw SubscriptionFetchError.invalidHTTPStatus(initial.statusCode)
+        }
+
+        let result: SubscriptionParseResult
+        do {
+            result = try parse(initial.text)
+        } catch SubscriptionParseError.unsupportedScheme(let scheme) where needsClash(scheme) {
+            // 全部是 Hysteria2 链接时，向服务商请求引擎支持的 Clash 格式。
+            let clash = try await fetchClash(from: url, timeout: timeout, fetchText: fetchText)
+            if requireNonEmptyNodes && clash.nodes.isEmpty {
+                throw SubscriptionRouteEmptyNodesError()
+            }
+            return clash
+        }
+
+        if result.nodes.isEmpty {
+            // 首次 Shadowrocket UA 未返回节点时，尝试协商一次 ClashMeta UA。
+            do {
+                let clash = try await fetchClash(from: url, timeout: timeout, fetchText: fetchText)
+                if !clash.nodes.isEmpty {
+                    return clash
+                }
+            } catch {
+                if isCancellation(error) { throw error }
+                try Task.checkCancellation()
+            }
+            if requireNonEmptyNodes {
+                throw SubscriptionRouteEmptyNodesError()
+            }
+            return result
+        }
+
+        guard result.skippedSchemes.keys.contains(where: needsClash) else { return result }
+        do {
+            let complete = try await fetchClash(from: url, timeout: timeout, fetchText: fetchText)
+            if isCompleteClashUpgrade(complete: complete, original: result) {
+                return complete
+            }
+            return result
+        } catch {
+            if isCancellation(error) { throw error }
+            try Task.checkCancellation()
+            return result
+        }
+    }
+
+    private static func fetchClash(
+        from url: URL,
+        timeout: TimeInterval,
+        fetchText: @escaping RouteTextFetcher
+    ) async throws -> SubscriptionParseResult {
+        try Task.checkCancellation()
+        let response = try await fetchText(url, "ClashMeta", timeout)
+        guard (200...299).contains(response.statusCode) else {
+            throw SubscriptionFetchError.invalidHTTPStatus(response.statusCode)
+        }
+        return try parse(response.text)
+    }
+
+    private static func isCompleteClashUpgrade(
+        complete: SubscriptionParseResult,
+        original: SubscriptionParseResult
+    ) -> Bool {
+        // 格式切换必须补齐节点，并保留原来可用节点的名称和连接身份，避免已有环境失去绑定。
+        complete.nodes.count > original.nodes.count
+            && complete.skippedCount < original.skippedCount
+            && original.nodes.allSatisfy { item in
+                complete.nodes.contains {
+                    $0.name == item.name && $0.type == item.type && $0.server == item.server &&
+                    $0.serverPort == item.serverPort && $0.uuid == item.uuid &&
+                    $0.username == item.username && $0.password == item.password
+                }
+            }
+    }
+
+    // MARK: - 既有单路下载（无系统代理且无活跃 TUN 时保持零回归）
+
+    private func fetchResultSingleRouteLegacy(from url: URL) async throws -> SubscriptionParseResult {
         let download = try await download(from: url, userAgent: "Shadowrocket")
         let result: SubscriptionParseResult
         do {
@@ -468,18 +801,10 @@ public struct SubscriptionFetcher: Sendable {
         guard result.skippedSchemes.keys.contains(where: Self.needsClash) else { return result }
         do {
             let complete = try await fetchClash(from: url, directly: download.directly)
-            // 格式切换必须补齐节点，并保留原来可用节点的名称和连接身份，避免已有环境失去绑定。
-            guard complete.nodes.count > result.nodes.count, complete.skippedCount < result.skippedCount,
-                  result.nodes.allSatisfy({ original in
-                      complete.nodes.contains {
-                          $0.name == original.name && $0.type == original.type && $0.server == original.server &&
-                          $0.serverPort == original.serverPort && $0.uuid == original.uuid &&
-                          $0.username == original.username && $0.password == original.password
-                      }
-                  }) else { return result }
+            guard Self.isCompleteClashUpgrade(complete: complete, original: result) else { return result }
             return complete
         } catch {
-            if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+            if Self.isCancellation(error) { throw error }
             try Task.checkCancellation()
             // 服务商不支持格式协商时，仍保留第一次已经取得的可用节点和跳过说明。
             return result
@@ -514,9 +839,104 @@ public struct SubscriptionFetcher: Sendable {
         return (body, usedDirectly)
     }
 
+    private static func downloadViaSession(
+        session: URLSession,
+        from url: URL,
+        userAgent: String,
+        timeout: TimeInterval
+    ) async throws -> (text: String, statusCode: Int, headers: [String: String]) {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = timeout
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        try Task.checkCancellation()
+        let (body, response) = try await session.data(for: request)
+        try Task.checkCancellation()
+
+        let httpResponse = response as? HTTPURLResponse
+        let statusCode = httpResponse?.statusCode ?? 200
+        var headers: [String: String] = [:]
+        if let rawHeaders = httpResponse?.allHeaderFields {
+            for (rawKey, rawValue) in rawHeaders {
+                let key = String(describing: rawKey).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !key.isEmpty else { continue }
+                headers[key] = String(describing: rawValue).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        guard (200...299).contains(statusCode) else {
+            return (text: "", statusCode: statusCode, headers: headers)
+        }
+        guard let text = String(data: body, encoding: .utf8) else {
+            throw SubscriptionParseError.invalidBase64
+        }
+        return (text: text, statusCode: statusCode, headers: headers)
+    }
+
     private static func parse(_ data: Data) throws -> SubscriptionParseResult {
         try Task.checkCancellation()
         guard let text = String(data: data, encoding: .utf8) else { throw SubscriptionParseError.invalidBase64 }
         return try SubscriptionParser.parseResult(text)
+    }
+
+    private static func parse(_ text: String) throws -> SubscriptionParseResult {
+        try Task.checkCancellation()
+        return try SubscriptionParser.parseResult(text)
+    }
+
+    private static func isCancellation(_ error: Error) -> Bool {
+        error is CancellationError || (error as? URLError)?.code == .cancelled
+    }
+
+    /// 将单通道错误转换为严格不含 URL、查询参数或认证凭据的安全中文摘要。
+    static func sanitizeRouteFailureReason(_ error: Error?) -> String {
+        guard let error else {
+            return L10n.text("未获取到有效节点")
+        }
+        if error is SubscriptionRouteEmptyNodesError {
+            return L10n.text("未解析出有效节点")
+        }
+        if let fetchError = error as? SubscriptionFetchError {
+            switch fetchError {
+            case .invalidHTTPStatus(let code):
+                return L10n.text("HTTP %lld", code)
+            }
+        }
+        if let physicalError = error as? PhysicalDirectHTTPSFetchError {
+            return physicalError.description
+        }
+        if let localError = error as? LocalNetworkDirectError {
+            return localError.description
+        }
+        if let parseError = error as? SubscriptionParseError {
+            switch parseError {
+            case .invalidLine:
+                return L10n.text("响应内容不是有效的订阅节点格式")
+            case .invalidBase64:
+                return L10n.text("订阅内容编码无效")
+            case .invalidJSON:
+                return L10n.text("节点 JSON 格式无效")
+            case .invalidClash:
+                return L10n.text("Clash 订阅格式无效")
+            case .unsupportedScheme(let scheme):
+                return L10n.text("不支持的节点协议：%@", scheme)
+            }
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut:
+                return L10n.text("请求超时")
+            case .cannotFindHost, .dnsLookupFailed:
+                return L10n.text("域名解析失败")
+            case .cannotConnectToHost, .networkConnectionLost, .notConnectedToInternet:
+                return L10n.text("网络连接失败")
+            case .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
+                 .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid:
+                return L10n.text("TLS 握手或证书校验失败")
+            case .cancelled:
+                return L10n.text("请求已取消")
+            default:
+                return L10n.text("网络错误（%lld）", urlError.code.rawValue)
+            }
+        }
+        return L10n.text("拉取失败（%@）", String(describing: type(of: error)))
     }
 }

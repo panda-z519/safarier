@@ -53,7 +53,7 @@ final class StartPageTests: XCTestCase {
         window.contentView = container
         view.frame = container.bounds
         view.layoutSubtreeIfNeeded()
-        window.orderFront(nil)
+        TestWindowPresentation.present(window, makeKey: false)
         windows.append(window)
         return window
     }

@@ -337,6 +337,86 @@ final class SingboxConfigBuilderTests: XCTestCase {
             localProcess.waitUntilExit()
             let localMessage = String(data: localOutput.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
             XCTAssertEqual(localProcess.terminationStatus, 0, "\(executable.path) local-direct: \(localMessage)")
+
+            let underlay = SingboxUnderlay(interfaceName: "en0", dnsServer: "192.0.2.53")
+            let underlayConfigs: [(String, SingboxConfiguration)] = [
+                (
+                    "underlay-domain-vless",
+                    try SingboxConfigBuilder.makeConfiguration(
+                        inboundPort: 20_003,
+                        node: SubscriptionNode(
+                            name: "edge",
+                            type: .vless,
+                            server: "edge.example.com",
+                            serverPort: 443,
+                            uuid: "00000000-0000-0000-0000-000000000001",
+                            tls: true,
+                            serverName: "edge.example.com"
+                        ),
+                        logLevel: "warn",
+                        underlay: underlay
+                    )
+                ),
+                (
+                    "underlay-ip-socks",
+                    try SingboxConfigBuilder.makeConfiguration(
+                        inboundPort: 20_004,
+                        node: SubscriptionNode(name: "ip", type: .socks, server: "192.0.2.6", serverPort: 1080),
+                        logLevel: "warn",
+                        underlay: underlay
+                    )
+                ),
+                (
+                    "underlay-domain-ip-version",
+                    try SingboxConfigBuilder.makeConfiguration(
+                        inboundPort: 20_005,
+                        node: SubscriptionNode(
+                            name: "v4",
+                            type: .trojan,
+                            server: "trojan.example.com",
+                            serverPort: 443,
+                            password: "secret",
+                            tls: true,
+                            parameters: ["ip-version": "ipv4-prefer"]
+                        ),
+                        logLevel: "warn",
+                        underlay: underlay
+                    )
+                ),
+                (
+                    "underlay-loopback-exempt",
+                    try SingboxConfigBuilder.makeConfiguration(
+                        inboundPort: 20_006,
+                        node: SubscriptionNode(name: "local", type: .socks, server: "127.0.0.1", serverPort: 1080),
+                        logLevel: "warn",
+                        underlay: underlay
+                    )
+                ),
+                (
+                    "underlay-single-hop-proxy",
+                    try ProxyChainBuilder.makeSingleHopConfiguration(
+                        inboundPort: 20_007,
+                        proxy: ProxySettings(name: "Public", kind: .socks5, host: "proxy.example.com", port: 1080, username: "alice"),
+                        password: "secret",
+                        logLevel: "warn",
+                        underlay: underlay
+                    )
+                ),
+            ]
+            for (label, config) in underlayConfigs {
+                let configURL = directory.appendingPathComponent("\(label).json")
+                try config.encoded().write(to: configURL)
+                let checkProcess = Process()
+                checkProcess.executableURL = executable
+                checkProcess.arguments = ["check", "-c", configURL.path]
+                let checkOutput = Pipe()
+                checkProcess.standardOutput = checkOutput
+                checkProcess.standardError = checkOutput
+                try checkProcess.run()
+                checkProcess.waitUntilExit()
+                let checkMessage = String(data: checkOutput.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                XCTAssertEqual(checkProcess.terminationStatus, 0, "\(executable.path) \(label): \(checkMessage)")
+            }
         }
     }
 
@@ -414,5 +494,101 @@ final class SingboxConfigBuilderTests: XCTestCase {
         XCTAssertThrowsError(try SingboxConfigBuilder.makeConfiguration(inboundPort: 1080, node: socksTLS))
         let plain = SubscriptionNode(name: "p", type: .socks, server: "example.com", serverPort: 1080)
         XCTAssertNoThrow(try plain.validateForRuntime())
+    }
+
+    func testUnderlayInjectionForDomainIPLoopbackAndIPVersionNodes() throws {
+        let underlay = SingboxUnderlay(interfaceName: "en0", dnsServer: "192.0.2.53", displayName: "Wi-Fi", serviceID: "svc-1")
+        let expectedDNSServer: SingboxJSONValue = .object([
+            "tag": .string(SingboxConfigBuilder.underlayDNSTag),
+            "type": .string("udp"),
+            "server": .string("192.0.2.53"),
+            "server_port": .number(53),
+            "bind_interface": .string("en0"),
+        ])
+
+        // 1. 域名节点：注入 bind_interface 与 underlay-dns，且不生成多余的 node-dns。
+        let domainNode = SubscriptionNode(
+            name: "domain",
+            type: .vless,
+            server: "edge.example.com",
+            serverPort: 443,
+            uuid: "00000000-0000-0000-0000-000000000001",
+            tls: true
+        )
+        let domainConfig = try SingboxConfigBuilder.makeConfiguration(inboundPort: 20_001, node: domainNode, underlay: underlay)
+        let domainOutbound = try XCTUnwrap(domainConfig.outbounds.first)
+        XCTAssertEqual(domainOutbound["bind_interface"], .string("en0"))
+        XCTAssertEqual(domainOutbound["domain_resolver"], .string(SingboxConfigBuilder.underlayDNSTag))
+        XCTAssertEqual(domainConfig.dns, ["servers": .array([expectedDNSServer])])
+
+        // 2. 字面量公网 IP 节点：仅注入 bind_interface，不注入 domain_resolver，也不生成 dns 块。
+        let ipNode = SubscriptionNode(name: "ip", type: .socks, server: "192.0.2.10", serverPort: 1080)
+        let ipConfig = try SingboxConfigBuilder.makeConfiguration(inboundPort: 20_002, node: ipNode, underlay: underlay)
+        let ipOutbound = try XCTUnwrap(ipConfig.outbounds.first)
+        XCTAssertEqual(ipOutbound["bind_interface"], .string("en0"))
+        XCTAssertNil(ipOutbound["domain_resolver"])
+        XCTAssertNil(ipConfig.dns)
+
+        // 3. 带 ip-version 策略的域名节点：替换 server 为 underlay-dns 并保留 strategy，不残留 local node-dns。
+        let ipVersionNode = SubscriptionNode(
+            name: "v4",
+            type: .trojan,
+            server: "v4.example.com",
+            serverPort: 443,
+            password: "secret",
+            tls: true,
+            parameters: ["ip-version": "ipv4"]
+        )
+        let ipVersionConfig = try SingboxConfigBuilder.makeConfiguration(inboundPort: 20_003, node: ipVersionNode, underlay: underlay)
+        let ipVersionOutbound = try XCTUnwrap(ipVersionConfig.outbounds.first)
+        XCTAssertEqual(ipVersionOutbound["bind_interface"], .string("en0"))
+        XCTAssertEqual(ipVersionOutbound["domain_resolver"], .object([
+            "server": .string(SingboxConfigBuilder.underlayDNSTag),
+            "strategy": .string("ipv4_only"),
+        ]))
+        XCTAssertEqual(ipVersionConfig.dns, ["servers": .array([expectedDNSServer])])
+
+        // 4. 回环/私网/局域网目标豁免：不注入 bind_interface 与 underlay-dns。
+        for exemptHost in ["127.0.0.1", "192.168.1.5", "10.0.0.2", "localhost", "proxy.local"] {
+            let exemptNode = SubscriptionNode(name: "exempt", type: .socks, server: exemptHost, serverPort: 1080)
+            let exemptConfig = try SingboxConfigBuilder.makeConfiguration(inboundPort: 20_004, node: exemptNode, underlay: underlay)
+            let exemptOutbound = try XCTUnwrap(exemptConfig.outbounds.first)
+            XCTAssertNil(exemptOutbound["bind_interface"], exemptHost)
+            XCTAssertNil(exemptOutbound["domain_resolver"], exemptHost)
+            XCTAssertNil(exemptConfig.dns, exemptHost)
+        }
+    }
+
+    func testApplyingUnderlayRespectsDetourAndExplicitBindInterface() {
+        let underlay = SingboxUnderlay(interfaceName: "en0", dnsServer: "192.0.2.53")
+
+        let detoured: [String: SingboxJSONValue] = [
+            "type": .string("socks"),
+            "tag": .string("proxy"),
+            "server": .string("exit.example.com"),
+            "server_port": .number(1080),
+            "detour": .string("upstream"),
+        ]
+        XCTAssertEqual(SingboxConfigBuilder.applyingUnderlay(underlay, to: detoured), detoured)
+
+        let pinnedByUser: [String: SingboxJSONValue] = [
+            "type": .string("socks"),
+            "tag": .string("proxy"),
+            "server": .string("custom.example.com"),
+            "server_port": .number(1080),
+            "bind_interface": .string("en1"),
+        ]
+        XCTAssertEqual(SingboxConfigBuilder.applyingUnderlay(underlay, to: pinnedByUser), pinnedByUser)
+
+        let emptyBindInterface: [String: SingboxJSONValue] = [
+            "type": .string("socks"),
+            "tag": .string("proxy"),
+            "server": .string("custom.example.com"),
+            "server_port": .number(1080),
+            "bind_interface": .string("   "),
+        ]
+        let injected = SingboxConfigBuilder.applyingUnderlay(underlay, to: emptyBindInterface)
+        XCTAssertEqual(injected["bind_interface"], .string("en0"))
+        XCTAssertEqual(injected["domain_resolver"], .string(SingboxConfigBuilder.underlayDNSTag))
     }
 }

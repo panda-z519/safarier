@@ -418,7 +418,7 @@ final class AgentBridgeServer {
                 controller.loadDeferredIfNeeded()
                 controller.window.makeKeyAndOrderFront(nil)
                 controller.window.makeFirstResponder(controller.webView)
-                NSApp.activate(ignoringOtherApps: true)
+                TestWindowPresentation.activateApp(ignoringOtherApps: true)
                 return makeTabsResponse(message: "focused environment")
             case .eval:
                 guard let script = request.script, !script.isEmpty else {

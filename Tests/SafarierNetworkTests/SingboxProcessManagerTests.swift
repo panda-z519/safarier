@@ -242,4 +242,58 @@ final class SingboxProcessManagerTests: XCTestCase {
         XCTAssertFalse(alive(pid))
         XCTAssertTrue(SingboxProcessManager.isPortAvailable(port))
     }
+
+    func testStartSingleHopManagedProxyWithUnderlayWritesPrivateConfigAndCleansUp() throws {
+        let manager = try makeManager()
+        let id = UUID()
+        let proxy = ProxySettings(name: "Managed", kind: .socks5, host: "proxy.example.com", port: 1080, username: "alice")
+        let underlay = SingboxUnderlay(interfaceName: "en0", dnsServer: "192.0.2.53")
+
+        let pid = try manager.start(profileID: id, proxy: proxy, password: "secret", underlay: underlay)
+        let port = try manager.waitUntilReady(profileID: id)
+
+        XCTAssertTrue(manager.isRunning(profileID: id))
+        XCTAssertTrue(alive(pid))
+        let configURL = manager.configurationFileURL(for: id)
+        let attributes = try FileManager.default.attributesOfItem(atPath: configURL.path)
+        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+
+        let config = try JSONDecoder().decode(SingboxConfiguration.self, from: Data(contentsOf: configURL))
+        XCTAssertEqual(config.outbounds.first?["bind_interface"], .string("en0"))
+        XCTAssertEqual(config.outbounds.first?["domain_resolver"], .string(SingboxConfigBuilder.underlayDNSTag))
+        XCTAssertEqual(config.outbounds.first?["password"], .string("secret"))
+        XCTAssertEqual(config.dns, ["servers": .array([.object(SingboxConfigBuilder.makeUnderlayDNSServer(underlay))])])
+
+        try manager.stop(profileID: id)
+        XCTAssertFalse(alive(pid))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: configURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: manager.pidFileURL(for: id).path))
+        XCTAssertTrue(SingboxProcessManager.isPortAvailable(port))
+    }
+
+    func testSanitizedMieruEnvironmentStripsAllProxyVariablesAndSetsConfigJSONFile() {
+        let source: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/Users/tester",
+            "MIERU_CONFIG_FILE": "/tmp/legacy.json",
+            "HTTP_PROXY": "http://127.0.0.1:7890",
+            "HTTPS_PROXY": "http://127.0.0.1:7890",
+            "ALL_PROXY": "socks5://127.0.0.1:7890",
+            "NO_PROXY": "localhost,127.0.0.1",
+            "http_proxy": "http://127.0.0.1:7890",
+            "https_proxy": "http://127.0.0.1:7890",
+            "all_proxy": "socks5://127.0.0.1:7890",
+            "no_proxy": "localhost",
+        ]
+        let configURL = URL(fileURLWithPath: "/tmp/safarier/mieru-profile.json")
+        let sanitized = SingboxProcessManager.sanitizedMieruEnvironment(from: source, configURL: configURL)
+
+        XCTAssertEqual(sanitized["PATH"], "/usr/bin:/bin")
+        XCTAssertEqual(sanitized["HOME"], "/Users/tester")
+        XCTAssertEqual(sanitized["MIERU_CONFIG_JSON_FILE"], configURL.path)
+        XCTAssertNil(sanitized["MIERU_CONFIG_FILE"])
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"] {
+            XCTAssertNil(sanitized[key], "应清除环境变量 \(key)")
+        }
+    }
 }

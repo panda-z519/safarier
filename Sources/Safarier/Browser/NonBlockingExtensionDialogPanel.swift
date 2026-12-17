@@ -114,7 +114,7 @@ final class NonBlockingExtensionDialogPanel: NSPanel, NSWindowDelegate {
         } else {
             center()
         }
-        makeKeyAndOrderFront(nil)
+        TestWindowPresentation.present(self)
     }
 
     func resolveIfNeeded(_ choice: Choice) {

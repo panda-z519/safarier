@@ -60,4 +60,53 @@ final class CustomOutboundTests: XCTestCase {
         let bad = #"{"type":"http","server":"192.0.2.1","server_port":8080,"invalid_option":true}"#
         XCTAssertThrowsError(try CustomOutbound.checked(bad, executableURL: executable))
     }
+
+    func testCustomOutboundUnderlayInjectionPreservesExplicitBindInterfaceAndExemptsLoopback() throws {
+        let underlay = SingboxUnderlay(interfaceName: "en0", dnsServer: "192.0.2.53")
+
+        // 默认公网域名自定义出站：注入 bind_interface 与 underlay-dns，并保留已有 domain_resolver 的 strategy。
+        let publicJSON = #"{"type":"socks","server":"proxy.example.com","server_port":1080,"version":"5","domain_resolver":{"server":"legacy","strategy":"prefer_ipv4"}}"#
+        let publicConfig = try CustomOutbound.configuration(json: publicJSON, inboundPort: 23_456, underlay: underlay)
+        XCTAssertEqual(publicConfig.outbounds[0]["bind_interface"], .string("en0"))
+        XCTAssertEqual(publicConfig.outbounds[0]["domain_resolver"], .object([
+            "server": .string(SingboxConfigBuilder.underlayDNSTag),
+            "strategy": .string("prefer_ipv4"),
+        ]))
+        XCTAssertEqual(publicConfig.dns, ["servers": .array([.object(SingboxConfigBuilder.makeUnderlayDNSServer(underlay))])])
+
+        // 用户显式指定 bind_interface 时保持原值不被覆盖。
+        let explicitJSON = #"{"type":"socks","server":"proxy.example.com","server_port":1080,"version":"5","bind_interface":"en1"}"#
+        let explicitConfig = try CustomOutbound.configuration(json: explicitJSON, inboundPort: 23_457, underlay: underlay)
+        XCTAssertEqual(explicitConfig.outbounds[0]["bind_interface"], .string("en1"))
+        XCTAssertNil(explicitConfig.outbounds[0]["domain_resolver"])
+        XCTAssertNil(explicitConfig.dns)
+
+        // 回环/私网目标自动豁免。
+        let loopbackJSON = #"{"type":"socks","server":"127.0.0.1","server_port":1080,"version":"5"}"#
+        let loopbackConfig = try CustomOutbound.configuration(json: loopbackJSON, inboundPort: 23_458, underlay: underlay)
+        XCTAssertNil(loopbackConfig.outbounds[0]["bind_interface"])
+        XCTAssertNil(loopbackConfig.outbounds[0]["domain_resolver"])
+        XCTAssertNil(loopbackConfig.dns)
+
+        // 若本机安装真实 sing-box，校验两种带 underlay 配置均可通过 check。
+        if let executable = SingboxProcessManager.locateExecutable() {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("custom-underlay-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            for (name, config) in [("public", publicConfig), ("explicit", explicitConfig)] {
+                let fileURL = root.appendingPathComponent("\(name).json")
+                try config.encoded().write(to: fileURL)
+                let process = Process()
+                process.executableURL = executable
+                process.arguments = ["check", "-c", fileURL.path]
+                let output = Pipe()
+                process.standardOutput = output
+                process.standardError = output
+                try process.run()
+                process.waitUntilExit()
+                let message = String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                XCTAssertEqual(process.terminationStatus, 0, "\(name): \(message)")
+            }
+        }
+    }
 }

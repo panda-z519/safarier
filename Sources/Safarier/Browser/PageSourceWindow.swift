@@ -67,7 +67,7 @@ final class PageSourceWindowController: NSObject, NSWindowDelegate {
         } else {
             window.center()
         }
-        window.makeKeyAndOrderFront(nil)
+        TestWindowPresentation.present(window)
         window.makeFirstResponder(textView)
     }
 

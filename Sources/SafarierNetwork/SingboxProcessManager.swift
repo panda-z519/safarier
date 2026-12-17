@@ -194,26 +194,40 @@ public final class SingboxProcessManager: @unchecked Sendable {
         directory.appendingPathComponent("\(profileID.uuidString).pid")
     }
 
-    public func configuration(for profileID: UUID, node: SubscriptionNode) throws -> SingboxConfiguration {
-        try SingboxConfigBuilder.makeConfiguration(inboundPort: port(for: profileID), node: node, logLevel: logLevel)
+    public func configuration(
+        for profileID: UUID,
+        node: SubscriptionNode,
+        underlay: SingboxUnderlay? = nil
+    ) throws -> SingboxConfiguration {
+        try SingboxConfigBuilder.makeConfiguration(
+            inboundPort: port(for: profileID),
+            node: node,
+            logLevel: logLevel,
+            underlay: underlay
+        )
     }
 
     // MARK: - 生命周期
 
     /// 写配置、起 sing-box，立即返回 pid；要等本地端口可用请接着调 `waitUntilReady`。
     @discardableResult
-    public func start(profileID: UUID, node: SubscriptionNode) throws -> Int32 {
+    public func start(profileID: UUID, node: SubscriptionNode, underlay: SingboxUnderlay? = nil) throws -> Int32 {
         if node.type == .mieru { return try startMieru(profileID: profileID, node: node) }
-        return try start(profileID: profileID) { try configuration(for: profileID, node: node) }
+        return try start(profileID: profileID) { try configuration(for: profileID, node: node, underlay: underlay) }
     }
 
     @discardableResult
-    public func start(profileID: UUID, chain: ResolvedProxyChain) throws -> Int32 {
-        try start(profileID: profileID, chain: chain, isCancelled: { Task.isCancelled })
+    public func start(profileID: UUID, chain: ResolvedProxyChain, underlay: SingboxUnderlay? = nil) throws -> Int32 {
+        try start(profileID: profileID, chain: chain, underlay: underlay, isCancelled: { Task.isCancelled })
     }
 
     @discardableResult
-    func start(profileID: UUID, chain: ResolvedProxyChain, isCancelled: () -> Bool) throws -> Int32 {
+    func start(
+        profileID: UUID,
+        chain: ResolvedProxyChain,
+        underlay: SingboxUnderlay? = nil,
+        isCancelled: () -> Bool
+    ) throws -> Int32 {
         if case .node(let node) = chain.upstream, node.type == .mieru {
             guard !isRunning(profileID: profileID) else { throw SingboxProcessError.alreadyRunning(profileID) }
             stopPreviousBridge(profileID: profileID)
@@ -228,7 +242,7 @@ public final class SingboxProcessManager: @unchecked Sendable {
                     try SingboxConfigBuilder.makeConfiguration(inboundPort: port(for: profileID), outbound: chain.exit,
                         upstream: ["type": .string("socks"), "server": .string("127.0.0.1"),
                                    "server_port": .number(bridgePort), "version": .string("5"), "network": .string("tcp")],
-                        logLevel: logLevel)
+                        logLevel: logLevel, underlay: underlay)
                 }
                 lock.lock(); mieruBridges[profileID] = bridge; lock.unlock()
                 return pid
@@ -238,14 +252,38 @@ public final class SingboxProcessManager: @unchecked Sendable {
             }
         }
         return try start(profileID: profileID) {
-            try chain.configuration(inboundPort: port(for: profileID), logLevel: logLevel)
+            try chain.configuration(inboundPort: port(for: profileID), logLevel: logLevel, underlay: underlay)
         }
     }
 
     @discardableResult
-    public func start(profileID: UUID, outboundJSON: String) throws -> Int32 {
+    public func start(profileID: UUID, outboundJSON: String, underlay: SingboxUnderlay? = nil) throws -> Int32 {
         try start(profileID: profileID) {
-            try CustomOutbound.configuration(json: outboundJSON, inboundPort: port(for: profileID))
+            try CustomOutbound.configuration(
+                json: outboundJSON,
+                inboundPort: port(for: profileID),
+                logLevel: logLevel,
+                underlay: underlay
+            )
+        }
+    }
+
+    /// 托管单跳手动代理（SOCKS5/HTTP）并可选注入物理网卡底座；写 0600 私有配置并拉起 sing-box，返回子进程 PID。
+    @discardableResult
+    public func start(
+        profileID: UUID,
+        proxy: ProxySettings,
+        password: String?,
+        underlay: SingboxUnderlay? = nil
+    ) throws -> Int32 {
+        try start(profileID: profileID) {
+            try ProxyChainBuilder.makeSingleHopConfiguration(
+                inboundPort: port(for: profileID),
+                proxy: proxy,
+                password: password,
+                logLevel: logLevel,
+                underlay: underlay
+            )
         }
     }
 
@@ -279,6 +317,25 @@ public final class SingboxProcessManager: @unchecked Sendable {
                                 configuration: { try MieruConfigBuilder.build(inboundPort: port(for: profileID), node: node) }, mieru: true)
     }
 
+    private static let mieruStrippedProxyEnvironmentKeys: [String] = [
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    ]
+
+    /// 为 Mieru 子进程构造干净环境变量：清除大小写代理环境变量与旧版 `MIERU_CONFIG_FILE`，仅写入本次 JSON 配置路径。
+    static func sanitizedMieruEnvironment(
+        from environment: [String: String],
+        configURL: URL
+    ) -> [String: String] {
+        var sanitized = environment
+        sanitized.removeValue(forKey: "MIERU_CONFIG_FILE")
+        for key in mieruStrippedProxyEnvironmentKeys {
+            sanitized.removeValue(forKey: key)
+        }
+        sanitized["MIERU_CONFIG_JSON_FILE"] = configURL.path
+        return sanitized
+    }
+
     private func startProcess(profileID: UUID, executable: URL, reapMieru: Bool = true,
                               configuration: () throws -> Data, mieru: Bool) throws -> Int32 {
         lock.lock()
@@ -308,10 +365,10 @@ public final class SingboxProcessManager: @unchecked Sendable {
         process.executableURL = executable
         process.arguments = mieru ? ["run"] : ["run", "-c", configURL.path]
         if mieru {
-            var environment = ProcessInfo.processInfo.environment
-            environment.removeValue(forKey: "MIERU_CONFIG_FILE")
-            environment["MIERU_CONFIG_JSON_FILE"] = configURL.path
-            process.environment = environment
+            process.environment = Self.sanitizedMieruEnvironment(
+                from: ProcessInfo.processInfo.environment,
+                configURL: configURL
+            )
         }
         process.standardInput = FileHandle.nullDevice
         // Mieru 的配置错误可能回显凭据，不能将其原始输出写入 Runner 日志。

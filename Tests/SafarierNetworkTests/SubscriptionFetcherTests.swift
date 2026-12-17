@@ -1,4 +1,5 @@
 import Foundation
+import os
 import XCTest
 @testable import SafarierNetwork
 
@@ -199,6 +200,300 @@ final class SubscriptionFetcherTests: XCTestCase {
             XCTFail("已取消的操作不应拉取订阅")
         } catch is CancellationError {
             XCTAssertTrue(requests(for: url).isEmpty)
+        }
+    }
+
+    // MARK: - 双通道 3 秒错峰竞速测试（S4 / S8）
+
+    func testNoProxyAndNoTunnelUsesPrimaryOnlyWithoutPhysicalBackup() async throws {
+        let primaryCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let backupCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let url = try XCTUnwrap(URL(string: "https://sub.example.com/feed?token=secret"))
+
+        let fetcher = SubscriptionFetcher(
+            timeout: 10,
+            staggerDelay: 0.05,
+            snapshotProvider: { NetworkStateSnapshot(hasActiveTunnel: false, hasActiveSystemProxy: false) },
+            systemFetcher: { _, _, _ in
+                primaryCalls.withLock { $0 += 1 }
+                return (text: "socks://primary.example:1080#PrimaryNode", statusCode: 200, headers: [:])
+            },
+            physicalDirectFetcher: { _, _, _ in
+                backupCalls.withLock { $0 += 1 }
+                return (text: "socks://backup.example:1080#BackupNode", statusCode: 200, headers: [:])
+            }
+        )
+
+        let result = try await fetcher.fetchResult(from: url)
+        XCTAssertEqual(result.nodes.map(\.name), ["PrimaryNode"])
+        XCTAssertEqual(primaryCalls.withLock { $0 }, 1)
+        XCTAssertEqual(backupCalls.withLock { $0 }, 0, "无系统代理与无 TUN 时绝不应触发物理直连备路")
+    }
+
+    func testActiveTunnelFastPrimarySuccessNeverTriggersPhysicalBackup() async throws {
+        let primaryCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let backupCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let url = try XCTUnwrap(URL(string: "https://sub.example.com/feed"))
+
+        let fetcher = SubscriptionFetcher(
+            timeout: 10,
+            staggerDelay: 0.2,
+            snapshotProvider: { NetworkStateSnapshot(hasActiveTunnel: true) },
+            systemFetcher: { _, _, _ in
+                primaryCalls.withLock { $0 += 1 }
+                return (text: "socks://fast.example:1080#FastPrimary", statusCode: 200, headers: [:])
+            },
+            physicalDirectFetcher: { _, _, _ in
+                backupCalls.withLock { $0 += 1 }
+                return (text: "socks://backup.example:1080#BackupNode", statusCode: 200, headers: [:])
+            }
+        )
+
+        let result = try await fetcher.fetchResult(from: url)
+        XCTAssertEqual(result.nodes.map(\.name), ["FastPrimary"])
+        XCTAssertEqual(primaryCalls.withLock { $0 }, 1)
+        XCTAssertEqual(backupCalls.withLock { $0 }, 0, "主路快速返回有效节点时备路绝不应被触发")
+    }
+
+    func testPrimary403OrNetworkErrorImmediatelyTriggersPhysicalBackupWithoutWaitingFullStagger() async throws {
+        let url = try XCTUnwrap(URL(string: "https://sub.example.com/feed"))
+
+        for mode in ["403", "networkError"] {
+            let backupCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+            let fetcher = SubscriptionFetcher(
+                timeout: 10,
+                staggerDelay: 2.0,
+                snapshotProvider: { NetworkStateSnapshot(hasActiveSystemProxy: true) },
+                systemFetcher: { _, _, _ in
+                    if mode == "403" {
+                        return (text: "Forbidden", statusCode: 403, headers: [:])
+                    }
+                    throw URLError(.cannotConnectToHost)
+                },
+                physicalDirectFetcher: { _, _, _ in
+                    backupCalls.withLock { $0 += 1 }
+                    return (text: "socks://physical.example:1080#PhysicalDirect", statusCode: 200, headers: [:])
+                }
+            )
+
+            let start = ProcessInfo.processInfo.systemUptime
+            let result = try await fetcher.fetchResult(from: url)
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+
+            XCTAssertEqual(result.nodes.map(\.name), ["PhysicalDirect"], mode)
+            XCTAssertEqual(backupCalls.withLock { $0 }, 1, mode)
+            XCTAssertLessThan(elapsed, 1.0, "\(mode) 失败时必须不等满 staggerDelay 立刻切换物理直连备路")
+        }
+    }
+
+    func testHangingPrimaryStartsBackupAfterStaggerAndCancelsPrimaryWhenBackupWins() async throws {
+        let primaryCancelled = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let backupCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let url = try XCTUnwrap(URL(string: "https://sub.example.com/slow"))
+
+        let fetcher = SubscriptionFetcher(
+            timeout: 10,
+            staggerDelay: 0.05,
+            snapshotProvider: { NetworkStateSnapshot(hasActiveTunnel: true) },
+            systemFetcher: { _, _, _ in
+                do {
+                    try await Task.sleep(nanoseconds: 10_000_000_000)
+                } catch {
+                    primaryCancelled.withLock { $0 = true }
+                    throw error
+                }
+                return (text: "socks://late.example:1080#LatePrimary", statusCode: 200, headers: [:])
+            },
+            physicalDirectFetcher: { _, _, _ in
+                backupCalls.withLock { $0 += 1 }
+                return (text: "socks://physical.example:1080#PhysicalWinner", statusCode: 200, headers: [:])
+            }
+        )
+
+        let start = ProcessInfo.processInfo.systemUptime
+        let result = try await fetcher.fetchResult(from: url)
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+
+        XCTAssertEqual(result.nodes.map(\.name), ["PhysicalWinner"])
+        XCTAssertEqual(backupCalls.withLock { $0 }, 1)
+        XCTAssertTrue(primaryCancelled.withLock { $0 }, "备路率先胜出时必须立即取消挂起的主路任务")
+        XCTAssertLessThan(elapsed, 1.5)
+    }
+
+    func testPrimaryHTTP200CloudflareChallengeOrEmptyFeedFallsBackToPhysicalBackup() async throws {
+        let url = try XCTUnwrap(URL(string: "https://sub.example.com/cf"))
+        let invalidBodies = [
+            "<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>Cloudflare</body></html>",
+            "# empty comment only\n   ",
+        ]
+
+        for body in invalidBodies {
+            let backupCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+            let fetcher = SubscriptionFetcher(
+                timeout: 10,
+                staggerDelay: 2.0,
+                snapshotProvider: { NetworkStateSnapshot(hasActiveTunnel: true) },
+                systemFetcher: { _, _, _ in
+                    (text: body, statusCode: 200, headers: ["content-type": "text/html"])
+                },
+                physicalDirectFetcher: { _, _, _ in
+                    backupCalls.withLock { $0 += 1 }
+                    return (text: "socks://physical.example:1080#RealNode", statusCode: 200, headers: [:])
+                }
+            )
+
+            let start = ProcessInfo.processInfo.systemUptime
+            let result = try await fetcher.fetchResult(from: url)
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+
+            XCTAssertEqual(result.nodes.map(\.name), ["RealNode"])
+            XCTAssertEqual(backupCalls.withLock { $0 }, 1)
+            XCTAssertLessThan(elapsed, 1.0, "主路返回 HTTP 200 拦截页/空订阅解析出 0 节点后应立刻切备路")
+        }
+    }
+
+    func testBlockedPhysicalBackupAllowsSlowerVPNPrimaryToWin() async throws {
+        let backupCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let url = try XCTUnwrap(URL(string: "https://overseas.example.com/sub"))
+
+        let fetcher = SubscriptionFetcher(
+            timeout: 10,
+            staggerDelay: 0.05,
+            snapshotProvider: { NetworkStateSnapshot(hasActiveTunnel: true) },
+            systemFetcher: { _, _, _ in
+                try await Task.sleep(nanoseconds: 150_000_000)
+                return (text: "socks://vpn.example:1080#VPNWinner", statusCode: 200, headers: [:])
+            },
+            physicalDirectFetcher: { _, _, _ in
+                backupCalls.withLock { $0 += 1 }
+                throw PhysicalDirectHTTPSFetchError.curlTimedOut
+            }
+        )
+
+        let result = try await fetcher.fetchResult(from: url)
+        XCTAssertEqual(result.nodes.map(\.name), ["VPNWinner"])
+        XCTAssertEqual(backupCalls.withLock { $0 }, 1, "备路被墙失败不应中断仍在经 VPN 拉取的主路")
+    }
+
+    func testPhysicalBackupNegotiatesClashMetaWhenHysteriaOnly() async throws {
+        let backupUserAgents = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let url = try XCTUnwrap(URL(string: "https://sub.example.com/hy2"))
+
+        let fetcher = SubscriptionFetcher(
+            timeout: 10,
+            staggerDelay: 2.0,
+            snapshotProvider: { NetworkStateSnapshot(hasActiveTunnel: true) },
+            systemFetcher: { _, _, _ in
+                (text: "Forbidden", statusCode: 403, headers: [:])
+            },
+            physicalDirectFetcher: { _, userAgent, _ in
+                backupUserAgents.withLock { $0.append(userAgent) }
+                if userAgent == "ClashMeta" {
+                    let yaml = """
+                    proxies:
+                      - {name: PhysicalHy2, type: hysteria2, server: h.example, port: 443, password: pw, sni: h.example}
+                    """
+                    return (text: yaml, statusCode: 200, headers: [:])
+                }
+                return (text: "hysteria2://pw@h.example:443#PhysicalHy2", statusCode: 200, headers: [:])
+            }
+        )
+
+        let result = try await fetcher.fetchResult(from: url)
+        XCTAssertEqual(result.nodes.map(\.name), ["PhysicalHy2"])
+        XCTAssertEqual(backupUserAgents.withLock { $0 }, ["Shadowrocket", "ClashMeta"])
+    }
+
+    func testBothRoutesFailureThrowsSanitizedErrorWithoutLeakingSubscriptionToken() async throws {
+        let secretURL = try XCTUnwrap(URL(string: "https://sub.example.com/api/v1/subscribe?token=super-secret-token-999&flag=1"))
+        let urlErrorWithSecret = URLError(
+            .timedOut,
+            userInfo: [
+                NSURLErrorFailingURLStringErrorKey: secretURL.absoluteString,
+                NSLocalizedDescriptionKey: "The request to \(secretURL.absoluteString) timed out.",
+            ]
+        )
+
+        let fetcher = SubscriptionFetcher(
+            timeout: 10,
+            staggerDelay: 0.05,
+            snapshotProvider: { NetworkStateSnapshot(hasActiveTunnel: true) },
+            systemFetcher: { _, _, _ in
+                throw urlErrorWithSecret
+            },
+            physicalDirectFetcher: { _, _, _ in
+                (text: "<html>Just a moment...</html>", statusCode: 200, headers: [:])
+            }
+        )
+
+        do {
+            _ = try await fetcher.fetchResult(from: secretURL)
+            XCTFail("双路均失败或解析出 0 节点时必须抛出聚合错误")
+        } catch let error as SubscriptionDualRouteFetchError {
+            let text = error.description + " " + (error.errorDescription ?? "")
+            XCTAssertFalse(text.contains("super-secret-token-999"), "错误文案严禁泄露订阅 token 参数")
+            XCTAssertFalse(text.contains("token="), "错误文案严禁泄露查询参数")
+            XCTAssertFalse(error.systemReason.isEmpty)
+            XCTAssertFalse(error.physicalDirectReason.isEmpty)
+        }
+    }
+
+    func testExternalTaskCancellationCancelsBothRoutesAndThrowsCancellationError() async throws {
+        let primaryStarted = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let backupStarted = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let primaryCancelled = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let backupCancelled = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let url = try XCTUnwrap(URL(string: "https://sub.example.com/cancel-race"))
+
+        let fetcher = SubscriptionFetcher(
+            timeout: 10,
+            staggerDelay: 0.03,
+            snapshotProvider: { NetworkStateSnapshot(hasActiveTunnel: true) },
+            systemFetcher: { _, _, _ in
+                primaryStarted.withLock { $0 = true }
+                do {
+                    try await Task.sleep(nanoseconds: 10_000_000_000)
+                } catch {
+                    primaryCancelled.withLock { $0 = true }
+                    throw error
+                }
+                return (text: "socks://a.example:1080#A", statusCode: 200, headers: [:])
+            },
+            physicalDirectFetcher: { _, _, _ in
+                backupStarted.withLock { $0 = true }
+                do {
+                    try await Task.sleep(nanoseconds: 10_000_000_000)
+                } catch {
+                    backupCancelled.withLock { $0 = true }
+                    throw error
+                }
+                return (text: "socks://b.example:1080#B", statusCode: 200, headers: [:])
+            }
+        )
+
+        let task = Task {
+            try await fetcher.fetchResult(from: url)
+        }
+
+        // 等待两路均已拉起后再从外部取消整个 Task。
+        let waitDeadline = ProcessInfo.processInfo.systemUptime + 2.0
+        while ProcessInfo.processInfo.systemUptime < waitDeadline {
+            if primaryStarted.withLock({ $0 }) && backupStarted.withLock({ $0 }) {
+                break
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(primaryStarted.withLock { $0 }, "主路应已启动")
+        XCTAssertTrue(backupStarted.withLock { $0 }, "错峰时间后备路应已启动")
+
+        task.cancel()
+
+        do {
+            _ = try await task.value
+            XCTFail("外部取消后应抛出 CancellationError")
+        } catch is CancellationError {
+            XCTAssertTrue(primaryCancelled.withLock { $0 }, "外部取消时主路必须被取消")
+            XCTAssertTrue(backupCancelled.withLock { $0 }, "外部取消时备路必须被取消")
         }
     }
 
