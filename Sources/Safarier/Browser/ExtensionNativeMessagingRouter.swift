@@ -102,15 +102,21 @@ final class UserscriptsNativeMessagingAdapter: ExtensionNativeMessagingHandler {
         profileID: UUID? = nil,
         effectiveOutboundProxy: WebViewConfigurationFactory.Output.EffectiveOutboundProxy? = nil,
         bypassSystemProxy: Bool = false,
+        allowsLocalNetworkAccess: Bool = false,
         chooseDirectoryHandler: UserscriptsNativeHost.ChooseDirectoryHandler? = nil
     ) {
         self.workspaceRoot = workspaceRoot
         self.workspace = SafarierWorkspace(root: workspaceRoot)
         let outboundProxy = effectiveOutboundProxy
         let bypass = bypassSystemProxy
-        // 3A 严格复用当前环境生效代理与 Fail-Closed 策略，绝不绕过代理直连。
+        let allowsLocalNetwork = allowsLocalNetworkAccess
+        // 3A 严格复用当前环境生效代理与 Fail-Closed 策略，绝不绕过代理直连；
+        // 当环境开启本地网络拦截时，前置拦截全部本地/局域网地址，与底层 SSRF 校验形成双保险。
         let remoteFetcher: UserscriptsNativeHost.RemoteTextFetcher = { url in
-            try await ProxyRemoteTextFetcher.fetchText(
+            if !allowsLocalNetwork, LocalNetworkGuard.isLocal(url) {
+                throw ProxyRemoteTextFetchError.forbiddenHost(url.host ?? url.absoluteString)
+            }
+            return try await ProxyRemoteTextFetcher.fetchText(
                 from: url,
                 proxy: outboundProxy?.proxy,
                 password: outboundProxy?.password,
@@ -193,7 +199,8 @@ final class UserscriptsNativeMessagingAdapter: ExtensionNativeMessagingHandler {
             workspaceRoot: session.workspace.root,
             profileID: session.profile.id,
             effectiveOutboundProxy: session.effectiveOutboundProxy,
-            bypassSystemProxy: failClosedIfNoProxy
+            bypassSystemProxy: failClosedIfNoProxy,
+            allowsLocalNetworkAccess: session.profile.allowsLocalNetworkAccess
         )
     }
 

@@ -74,7 +74,7 @@ enum ManagerCLI {
     前置连接：本机 → 前置代理/节点 → 当前代理 → 网站。仅支持两跳；--upstream-proxy none 清除前置。
            自定义前置从文件读取单个 sing-box 出站 JSON，避免认证信息出现在命令行参数中。
     环境变量 SAFARIER_HOME 可覆盖元数据目录（默认 ~/Library/Application Support/Safarier）。
-    """) + "\n" + L10n.text("强风控注册 / 支付兼容选项（profile create/update）：--disable-itp / --enable-itp（开关智能防跟踪 ITP）、--allow-popups / --no-allow-popups（允许异步自动弹窗）、--ignore-global-extensions / --inherit-global-extensions（忽略全局扩展）、--clean-disposable / --keep-persistent（洁净注册试用模式）、--strict-signup-preset（一键套用强风控注册配置）。") + "\n" + L10n.text("宿主机 VPN 策略选项：safarier network status（查看宿主机 VPN/TUN 与绕过状态）、safarier network host-vpn bypass|relay（切换默认自动绕过本机 VPN 或允许经本机 VPN 中转）。")
+    """) + "\n" + L10n.text("强风控注册 / 支付兼容选项（profile create/update）：--disable-itp / --enable-itp（开关智能防跟踪 ITP）、--allow-popups / --no-allow-popups（允许异步自动弹窗）、--ignore-global-extensions / --inherit-global-extensions（忽略全局扩展）、--clean-disposable / --keep-persistent（洁净注册试用模式）、--strict-signup-preset（一键套用强风控注册配置）。") + "\n" + L10n.text("本地网络访问控制（profile create/update）：--allow-local-network / --no-allow-local-network（默认拦截公网网页和扩展探测本机/局域网端口）。") + "\n" + L10n.text("宿主机 VPN 策略选项：safarier network status（查看宿主机 VPN/TUN 与绕过状态）、safarier network host-vpn bypass|relay（切换默认自动绕过本机 VPN 或允许经本机 VPN 中转）。")
 
     static func run(_ arguments: [String]) -> Int32 {
         do {
@@ -83,6 +83,7 @@ enum ManagerCLI {
             case ("profile", "list"): return try listProfiles(workspace)
             case ("profile", "create"): return try createProfile(workspace, try ParsedArguments(arguments.dropFirst(2), flags: [
                 "--bypass-system-proxy",
+                "--allow-local-network", "--no-allow-local-network",
                 "--disable-itp", "--enable-itp",
                 "--allow-popups", "--no-allow-popups",
                 "--ignore-global-extensions", "--inherit-global-extensions",
@@ -91,6 +92,7 @@ enum ManagerCLI {
             ]))
             case ("profile", "update"): return try updateProfile(workspace, try ParsedArguments(arguments.dropFirst(2), flags: [
                 "--bypass-system-proxy", "--no-bypass-system-proxy",
+                "--allow-local-network", "--no-allow-local-network",
                 "--disable-itp", "--enable-itp",
                 "--allow-popups", "--no-allow-popups",
                 "--ignore-global-extensions", "--inherit-global-extensions",

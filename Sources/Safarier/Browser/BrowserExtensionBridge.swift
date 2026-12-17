@@ -259,17 +259,34 @@ final class BrowserExtensionBridge: NSObject, WKWebExtensionControllerDelegate {
         return openExtensionPage(url: optionsURL, context: context, preferredHost: preferredHost, background: false)
     }
 
+    /// 扩展尝试导航、新建标签或新建窗口访问被拦截的本机/局域网地址时返回的统一错误。
+    static let localNetworkBlockedError = NSError(
+        domain: "SafarierWebExtensions",
+        code: 2,
+        userInfo: [NSLocalizedDescriptionKey: "Local network addresses are blocked in this environment."]
+    )
+
+    /// 预检扩展发起的目标 URL 是否应被本地网络拦截阻止（阻止在建窗/建标签之前，避免残留空白窗口或标签）。
+    func blocksExtensionNavigation(to url: URL?) -> Bool {
+        guard let url, let session, session.blocksLocalNetwork else { return false }
+        return !LocalNetworkGuard.allowsTopLevelNavigation(to: url, from: nil, browserInitiated: false, revisitsHistory: false)
+    }
+
     @discardableResult
     func openTabForExtension(
         in host: BrowserWindowController?,
         url: URL?,
         background: Bool
     ) -> BrowserWindowController? {
+        if blocksExtensionNavigation(to: url) {
+            FileHandle.standardError.write(Data(LocalNetworkGuard.blockedNavigationLog.utf8))
+            return nil
+        }
         if let url, let extContext = runtime?.controller.extensionContext(for: url) {
             return openExtensionPage(url: url, context: extContext, preferredHost: host, background: background)
         }
         guard let session else { return nil }
-        return session.openTab(in: host, url: url, background: background)
+        return session.openTab(in: host, url: url, background: background, initiator: .content(source: nil))
     }
 
     @discardableResult
@@ -391,6 +408,11 @@ final class BrowserExtensionBridge: NSObject, WKWebExtensionControllerDelegate {
         }
 
         let urls = configuration.tabURLs
+        if urls.contains(where: { blocksExtensionNavigation(to: $0) }) {
+            FileHandle.standardError.write(Data(LocalNetworkGuard.blockedWindowLog.utf8))
+            completionHandler(nil, Self.localNetworkBlockedError)
+            return
+        }
         let firstURL = urls.first
         let firstController: BrowserWindowController
         if let firstURL, let firstExtContext = controller.extensionContext(for: firstURL),
@@ -407,7 +429,8 @@ final class BrowserExtensionBridge: NSObject, WKWebExtensionControllerDelegate {
                 url: firstURL,
                 contentSize: contentSize,
                 isPopup: configuration.windowType == .popup,
-                background: !configuration.shouldBeFocused
+                background: !configuration.shouldBeFocused,
+                initiator: .content(source: nil)
             )
         }
         applyRequestedOrigin(requestedFrame.origin, to: firstController.window)

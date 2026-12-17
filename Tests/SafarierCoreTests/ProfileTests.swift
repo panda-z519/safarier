@@ -355,4 +355,25 @@ final class ProfileTests: XCTestCase {
         XCTAssertTrue(decoded.isCleanDisposablePersistent)
         XCTAssertTrue(decoded.duplicated(name: "OracleTrial 副本").cleanDisposable)
     }
+
+    func testAllowsLocalNetworkAccessDefaultsBackwardCompatibilityAndDuplication() throws {
+        let defaultProfile = Profile(name: "Default", mode: .persistent)
+        XCTAssertFalse(defaultProfile.allowsLocalNetworkAccess)
+
+        let legacyJSON = """
+        {
+          "id": "33333333-3333-3333-3333-333333333333",
+          "name": "Legacy",
+          "mode": "persistent",
+          "createdAt": 0
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(Profile.self, from: Data(legacyJSON.utf8))
+        XCTAssertFalse(decodedLegacy.allowsLocalNetworkAccess)
+
+        let allowed = Profile(name: "OAuthCallback", mode: .persistent, allowsLocalNetworkAccess: true)
+        let roundTrip = try JSONDecoder().decode(Profile.self, from: JSONEncoder().encode(allowed))
+        XCTAssertTrue(roundTrip.allowsLocalNetworkAccess)
+        XCTAssertTrue(roundTrip.duplicated(name: "OAuthCallback 副本").allowsLocalNetworkAccess)
+    }
 }

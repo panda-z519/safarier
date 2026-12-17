@@ -1,6 +1,7 @@
 import AppKit
 import NaturalLanguage
 import WebKit
+import SafarierWebKit
 
 /// 包装单个 `BrowserWindowController` 作为 WebKit 扩展标签页对象。
 /// 仅弱引用控制器与桥接对象，确保标签或窗口关闭后可立即释放，不产生循环引用或野指针。
@@ -144,7 +145,10 @@ final class BrowserExtensionTab: NSObject, WKWebExtensionTab {
             completionHandler(nil)
             return
         }
-        controller.openURL(url)
+        guard controller.openURL(url, initiator: .content(source: nil)) else {
+            completionHandler(BrowserExtensionBridge.localNetworkBlockedError)
+            return
+        }
         completionHandler(nil)
     }
 
@@ -157,11 +161,7 @@ final class BrowserExtensionTab: NSObject, WKWebExtensionTab {
             completionHandler(nil)
             return
         }
-        if fromOrigin {
-            controller.reloadFromOrigin(nil)
-        } else {
-            controller.reloadPage(nil)
-        }
+        controller.reload(fromOrigin: fromOrigin, initiator: .content(source: controller.webView.url))
         completionHandler(nil)
     }
 
@@ -225,6 +225,11 @@ final class BrowserExtensionTab: NSObject, WKWebExtensionTab {
             targetHost = windowHost
         } else {
             targetHost = controller
+        }
+        if bridge.blocksExtensionNavigation(to: targetURL) {
+            FileHandle.standardError.write(Data(LocalNetworkGuard.blockedNavigationLog.utf8))
+            completionHandler(nil, BrowserExtensionBridge.localNetworkBlockedError)
+            return
         }
         let duplicatedTab = bridge.openConfiguredTab(
             url: targetURL,
@@ -545,6 +550,11 @@ extension BrowserExtensionBridge {
             host = parentTab.controller
         } else {
             host = session.frontmostController
+        }
+        if blocksExtensionNavigation(to: configuration.url) {
+            FileHandle.standardError.write(Data(LocalNetworkGuard.blockedNavigationLog.utf8))
+            completionHandler(nil, Self.localNetworkBlockedError)
+            return
         }
         let openedTab = openConfiguredTab(url: configuration.url, in: host, configuration: configuration)
         completionHandler(openedTab, nil)
