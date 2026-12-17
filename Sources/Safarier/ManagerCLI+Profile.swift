@@ -234,6 +234,12 @@ extension ManagerCLI {
             targetOutbound = try makeDirectOutbound(bypassSystemProxy: bypassSystemProxy, rawLocalInterface: rawLocalInterface, snapshot: &cachedSnapshot)
         }
 
+        let allowLocalNetwork = args.flag("--allow-local-network")
+        let blockLocalNetwork = args.flag("--no-allow-local-network")
+        if allowLocalNetwork && blockLocalNetwork {
+            throw CLIError(L10n.text("--allow-local-network 和 --no-allow-local-network 不能同时使用"))
+        }
+
         let deviceModel = try args.value("--device").flatMap(parseDevice)
         let startupTabs = try startupTabsOption(args)
         let language = args.value("--lang").map(parseLanguageOption)
@@ -249,7 +255,8 @@ extension ManagerCLI {
             notes: args.value("--notes") ?? "",
             spi: try args.spi() ?? .defaultFeatures,
             deviceModel: deviceModel,
-            startupTabs: startupTabs
+            startupTabs: startupTabs,
+            allowsLocalNetworkAccess: allowLocalNetwork
         )
         profile.setOutbound(targetOutbound)
         let isolatedSecondary = isIsolatedSecondaryDirect(outbound: targetOutbound, snapshot: cachedSnapshot)
@@ -267,6 +274,9 @@ extension ManagerCLI {
             profile.disableTrackingPrevention = true
             profile.allowAutomaticPopups = true
             profile.ignoreGlobalExtensions = true
+            if !allowLocalNetwork {
+                profile.allowsLocalNetworkAccess = false
+            }
         }
         if let value = compatibility.disableTrackingPrevention { profile.disableTrackingPrevention = value }
         if let value = compatibility.allowAutomaticPopups { profile.allowAutomaticPopups = value }
@@ -297,6 +307,13 @@ extension ManagerCLI {
         if disableBypass, case .query = rawLocalInterface {
             throw CLIError(L10n.text("--local-interface 不能和 --no-bypass-system-proxy 同时使用"))
         }
+        let allowLocalNetwork = args.flag("--allow-local-network")
+        let blockLocalNetwork = args.flag("--no-allow-local-network")
+        if allowLocalNetwork && blockLocalNetwork {
+            throw CLIError(L10n.text("--allow-local-network 和 --no-allow-local-network 不能同时使用"))
+        }
+        if allowLocalNetwork { profile.allowsLocalNetworkAccess = true }
+        if blockLocalNetwork { profile.allowsLocalNetworkAccess = false }
 
         if let name = args.value("--name") { profile.name = name }
         if let option = args.value("--lang").map(parseLanguageOption) {
@@ -378,6 +395,9 @@ extension ManagerCLI {
             profile.disableTrackingPrevention = true
             profile.allowAutomaticPopups = true
             profile.ignoreGlobalExtensions = true
+            if !allowLocalNetwork {
+                profile.allowsLocalNetworkAccess = false
+            }
         }
         if let value = compatibility.disableTrackingPrevention { profile.disableTrackingPrevention = value }
         if let value = compatibility.allowAutomaticPopups { profile.allowAutomaticPopups = value }

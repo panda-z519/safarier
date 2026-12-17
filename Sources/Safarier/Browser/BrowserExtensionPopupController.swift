@@ -125,10 +125,6 @@ final class ExtensionPopupWebViewDelegate: NSObject, WKUIDelegate, WKNavigationD
     // MARK: - WKNavigationDelegate
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        if navigationAction.shouldPerformDownload {
-            decisionHandler(.download)
-            return
-        }
         let isTopLevel = navigationAction.targetFrame?.isMainFrame != false
         if let url = navigationAction.request.url, BrowserWindowController.isExternalAppURL(url) {
             decisionHandler(.cancel)
@@ -139,11 +135,24 @@ final class ExtensionPopupWebViewDelegate: NSObject, WKUIDelegate, WKNavigationD
             }
             return
         }
+        // 在下载与新建标签之前先校验本地网络拦截，防止扩展弹窗通过 <a download> 或点击本地链接绕过或弹出空白标签。
+        if isTopLevel,
+           let url = navigationAction.request.url,
+           bridge?.session?.blocksLocalNetwork == true,
+           !LocalNetworkGuard.allowsTopLevelNavigation(to: url, from: nil, browserInitiated: false, revisitsHistory: false) {
+            FileHandle.standardError.write(Data(LocalNetworkGuard.blockedNavigationLog.utf8))
+            decisionHandler(.cancel)
+            return
+        }
+        if navigationAction.shouldPerformDownload {
+            decisionHandler(.download)
+            return
+        }
         if isTopLevel,
            let url = navigationAction.request.url,
            let scheme = url.scheme?.lowercased(),
            scheme == "http" || scheme == "https" {
-            bridge?.session?.openTab(in: resolvedHost(), url: url, background: false)
+            bridge?.session?.openTab(in: resolvedHost(), url: url, background: false, initiator: .content(source: nil))
             decisionHandler(.cancel)
             return
         }
@@ -193,6 +202,11 @@ final class ExtensionPopupWebViewDelegate: NSObject, WKUIDelegate, WKNavigationD
                 }
                 return nil
             }
+            if session.blocksLocalNetwork,
+               !LocalNetworkGuard.allowsTopLevelNavigation(to: targetURL, from: nil, browserInitiated: false, revisitsHistory: false) {
+                FileHandle.standardError.write(Data(LocalNetworkGuard.blockedWindowLog.utf8))
+                return nil
+            }
             if let extContext = bridge.runtime?.controller.extensionContext(for: targetURL) {
                 if wantsWindow {
                     let source: BrowserSession.WebViewContentSource = extContext.webViewConfiguration.map {
@@ -203,15 +217,16 @@ final class ExtensionPopupWebViewDelegate: NSObject, WKUIDelegate, WKNavigationD
                         url: targetURL,
                         contentSize: targetSize,
                         isPopup: true,
-                        background: false
+                        background: false,
+                        initiator: .content(source: nil)
                     )
                 } else {
                     bridge.openTabForExtension(in: host, url: targetURL, background: false)
                 }
             } else if wantsWindow {
-                session.openWindow(url: targetURL, contentSize: targetSize, isPopup: true, background: false)
+                session.openWindow(url: targetURL, contentSize: targetSize, isPopup: true, background: false, initiator: .content(source: nil))
             } else {
-                session.openTab(in: host, url: targetURL, background: false)
+                session.openTab(in: host, url: targetURL, background: false, initiator: .content(source: nil))
             }
             return nil
         }

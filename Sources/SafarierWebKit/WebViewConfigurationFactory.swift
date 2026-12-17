@@ -60,6 +60,8 @@ public struct WebViewConfigurationFactory {
     public let userAgentVersion: SafarierWebKitInfo.UserAgentVersion?
     public let engineBaseline: EngineBaselineDiagnostic
     public let extensionWorkspace: SafarierWorkspace?
+    /// `LocalNetworkGuard` 编译好的规则；Profile 没有允许访问本地网络时装到页面和扩展上。
+    public let localNetworkRules: WKContentRuleList?
 
     /// `dataStores`、`privacy` 传 nil 时用默认实现（默认参数里不能直接调 @MainActor 初始化器）。
     public init(
@@ -68,7 +70,8 @@ public struct WebViewConfigurationFactory {
         privacy: (any PrivacyProtectionAdapter)? = nil,
         userAgentVersion: SafarierWebKitInfo.UserAgentVersion? = SafarierWebKitInfo.userAgentSafariVersion(),
         engineBaseline: EngineBaselineDiagnostic = SafarierWebKitInfo.engineBaseline(),
-        extensionWorkspace: SafarierWorkspace? = nil
+        extensionWorkspace: SafarierWorkspace? = nil,
+        localNetworkRules: WKContentRuleList? = nil
     ) {
         self.init(
             dataStores: dataStores,
@@ -77,7 +80,8 @@ public struct WebViewConfigurationFactory {
             safariApplicationName: userAgentVersion.flatMap { SafarierWebKitInfo.safariApplicationNameForUserAgent(safariVersion: $0.version) },
             userAgentVersion: userAgentVersion,
             engineBaseline: engineBaseline,
-            extensionWorkspace: extensionWorkspace
+            extensionWorkspace: extensionWorkspace,
+            localNetworkRules: localNetworkRules
         )
     }
 
@@ -88,7 +92,8 @@ public struct WebViewConfigurationFactory {
         safariApplicationName: String?,
         userAgentVersion: SafarierWebKitInfo.UserAgentVersion? = nil,
         engineBaseline: EngineBaselineDiagnostic = SafarierWebKitInfo.engineBaseline(),
-        extensionWorkspace: SafarierWorkspace? = nil
+        extensionWorkspace: SafarierWorkspace? = nil,
+        localNetworkRules: WKContentRuleList? = nil
     ) {
         self.dataStores = dataStores ?? DataStoreManager()
         self.credentials = credentials
@@ -97,6 +102,7 @@ public struct WebViewConfigurationFactory {
         self.userAgentVersion = userAgentVersion
         self.engineBaseline = engineBaseline
         self.extensionWorkspace = extensionWorkspace
+        self.localNetworkRules = localNetworkRules
     }
 
     /// - Parameters:
@@ -210,14 +216,29 @@ public struct WebViewConfigurationFactory {
         )
         privacy.apply(to: configuration, for: profile, report: &report)
 
-        // 在数据存储、代理（含 Fail-Closed 校验）、公开偏好设置、UA 与隐私适配器（可能替换进程池）全部生效后再挂载扩展控制器，
-        // 确保扩展后台与页面共享同一隔离存储、进程池与代理链路。
+        let effectiveLocalNetworkRules: WKContentRuleList?
+        if profile.allowsLocalNetworkAccess {
+            effectiveLocalNetworkRules = nil
+            report.set(.notRequested, for: .localNetworkGuard)
+        } else if let localNetworkRules {
+            effectiveLocalNetworkRules = localNetworkRules
+            // 网页打开的弹窗沿用这份配置的 userContentController，一并受规则约束。
+            configuration.userContentController.add(localNetworkRules)
+            report.set(.active(L10n.text("内容拦截规则 %@：公网网页和扩展不能访问本机、局域网地址", LocalNetworkGuard.identifier)), for: .localNetworkGuard)
+        } else {
+            effectiveLocalNetworkRules = nil
+            report.set(.unavailable(L10n.text("本地网络拦截规则没有加载")), for: .localNetworkGuard)
+        }
+
+        // 在数据存储、代理（含 Fail-Closed 校验）、公开偏好设置、UA、本地网络规则与隐私适配器（可能替换进程池）全部生效后再挂载扩展控制器，
+        // 确保扩展后台与页面共享同一隔离存储、进程池、代理链路与本地网络防护。
         let extensionMount: (runtime: (any WebExtensionRuntimeProtocol)?, state: CapabilityState)
         if let extensionWorkspace {
             extensionMount = WebExtensionSupport.attach(
                 profile: profile,
                 workspace: extensionWorkspace,
                 store: store,
+                localNetworkRules: effectiveLocalNetworkRules,
                 to: configuration
             )
         } else {

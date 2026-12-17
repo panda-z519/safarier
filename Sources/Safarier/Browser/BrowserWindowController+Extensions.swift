@@ -62,6 +62,7 @@ extension BrowserWindowController {
         isTabPlayingAudio = false
         committedURL = nil
         pendingNavigationURL = nil
+        clearPendingLoad()
         isLoadingErrorPage = false
         failedURL = nil
         // 切换 WebView 后同步重置导航诊断状态，避免旧文档的状态码、重定向次数与错误码残留到新文档。

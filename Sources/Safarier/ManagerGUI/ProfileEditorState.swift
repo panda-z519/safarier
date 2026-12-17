@@ -26,6 +26,7 @@ struct ProfileEditorValues: Equatable {
     var customJSON: String
     var bypassSystemProxy: Bool
     var localNetworkInterface: LocalNetworkInterfacePin?
+    var allowsLocalNetworkAccess: Bool
     var groupID: UUID?
 
     init(original: Profile?, defaultGroupID: UUID? = nil) {
@@ -73,6 +74,7 @@ struct ProfileEditorValues: Equatable {
         allowAutomaticPopups = original?.allowAutomaticPopups ?? true
         ignoreGlobalExtensions = original?.ignoreGlobalExtensions ?? false
         cleanDisposable = original?.isCleanDisposablePersistent ?? false
+        allowsLocalNetworkAccess = original?.allowsLocalNetworkAccess ?? false
         notes = original?.notes ?? ""
         groupID = original?.groupID ?? defaultGroupID
     }
@@ -120,6 +122,7 @@ struct ProfileEditorValues: Equatable {
         profile.allowAutomaticPopups = allowAutomaticPopups
         profile.ignoreGlobalExtensions = ignoreGlobalExtensions
         profile.cleanDisposable = profile.mode == .persistent ? cleanDisposable : false
+        profile.allowsLocalNetworkAccess = allowsLocalNetworkAccess
         profile.notes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
         profile.groupID = groupID
 
@@ -150,6 +153,7 @@ struct ProfileEditorValues: Equatable {
         disableTrackingPrevention = true
         allowAutomaticPopups = true
         ignoreGlobalExtensions = true
+        allowsLocalNetworkAccess = false
         return switchedToPersistent
     }
 
@@ -165,6 +169,7 @@ struct ProfileEditorValues: Equatable {
             && disableTrackingPrevention
             && allowAutomaticPopups
             && ignoreGlobalExtensions
+            && !allowsLocalNetworkAccess
             && webRTCOK
     }
 }

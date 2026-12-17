@@ -180,6 +180,7 @@ public enum RemoteURLSafety {
     static func isForbiddenHostname(_ host: String) -> Bool {
         host == "localhost" || host.hasSuffix(".localhost")
             || host == "local" || host.hasSuffix(".local")
+            || host == "home.arpa" || host.hasSuffix(".home.arpa")
             || host == "localhost.localdomain"
     }
 

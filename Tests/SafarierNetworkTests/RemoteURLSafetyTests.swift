@@ -34,6 +34,8 @@ final class RemoteURLSafetyTests: XCTestCase {
             "http://[::ffff:198.18.0.1]/a.user.js",
             "http://127.0.0.1/a.user.js",
             "http://10.0.0.1/a.user.js",
+            "http://home.arpa/a.user.js",
+            "https://router.home.arpa/a.user.js",
         ]
 
         for raw in forbiddenLiteralURLs {

@@ -96,6 +96,9 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
     public var deviceModel: String?
     /// 所属环境分组 ID；nil 或指向已删除分组时视为「未分组」。
     public var groupID: UUID?
+    /// 允许公网网页和扩展访问本机、局域网地址。默认 false：由 `LocalNetworkGuard` 拦截，防止端口扫描和局域网探测；
+    /// 直接打开的本地网页（路由器后台、本机开发服务器）不受影响。
+    public var allowsLocalNetworkAccess: Bool
 
     /// 环境的唯一有效出站方式；统一封装底层互斥字段，磁盘 JSON 结构保持完全兼容。
     public enum Outbound: Equatable, Sendable {
@@ -204,7 +207,8 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         ignoreGlobalExtensions: Bool = false,
         cleanDisposable: Bool = false,
         startupTabs: [StartupTab]? = nil,
-        groupID: UUID? = nil
+        groupID: UUID? = nil,
+        allowsLocalNetworkAccess: Bool = false
     ) {
         let hasProxy = proxyID != nil || subscriptionID != nil || !(customOutboundJSON?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         self.id = id
@@ -231,6 +235,7 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         self.bypassSystemProxy = bypassSystemProxy
         self.localNetworkInterface = localNetworkInterface
         self.groupID = groupID
+        self.allowsLocalNetworkAccess = allowsLocalNetworkAccess
     }
 
     /// 旧版 JSON 只有 id/name/mode/createdAt（及可选 proxyID），新增字段（含 spi）缺失时使用默认值。
@@ -239,7 +244,7 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         case subscriptionID, nodeName, deviceModel, followProxyLanguages, followProxyTimeZone
         case customOutboundJSON, bypassSystemProxy, localNetworkInterface, hideApplePayCardStatus
         case disableTrackingPrevention, allowAutomaticPopups, ignoreGlobalExtensions, cleanDisposable
-        case startupTabs, groupID
+        case startupTabs, groupID, allowsLocalNetworkAccess
     }
 
     public init(from decoder: Decoder) throws {
@@ -276,6 +281,7 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         followProxyLanguages = try container.decodeIfPresent(Bool.self, forKey: .followProxyLanguages) ?? false
         followProxyTimeZone = try container.decodeIfPresent(Bool.self, forKey: .followProxyTimeZone) ?? false
         groupID = try container.decodeIfPresent(UUID.self, forKey: .groupID)
+        allowsLocalNetworkAccess = try container.decodeIfPresent(Bool.self, forKey: .allowsLocalNetworkAccess) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -306,6 +312,7 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         try container.encode(bypassSystemProxy, forKey: .bypassSystemProxy)
         try container.encodeIfPresent(localNetworkInterface, forKey: .localNetworkInterface)
         try container.encodeIfPresent(groupID, forKey: .groupID)
+        try container.encode(allowsLocalNetworkAccess, forKey: .allowsLocalNetworkAccess)
     }
 
     // MARK: - 复制环境
@@ -342,7 +349,8 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
             ignoreGlobalExtensions: ignoreGlobalExtensions,
             cleanDisposable: isCleanDisposablePersistent,
             startupTabs: startupTabs.map { StartupTab(url: $0.url, isEnabled: $0.isEnabled) },
-            groupID: groupID
+            groupID: groupID,
+            allowsLocalNetworkAccess: allowsLocalNetworkAccess
         )
     }
 

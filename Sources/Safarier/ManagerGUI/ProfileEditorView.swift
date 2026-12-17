@@ -537,6 +537,10 @@ struct ProfileEditorView: View {
                 Text("忽略全局启用的扩展")
                 Text("本环境不继承全局扩展，仅加载单独为本环境启用的扩展，避免广告拦截器或油猴脚本干扰注册与支付。")
             }
+            Toggle(isOn: $editor.values.allowsLocalNetworkAccess) {
+                Text("允许网页访问本地网络")
+                Text("默认阻止公网网页和扩展探测本机端口与局域网设备（不影响直接打开本地网址）。仅在需要本机应用 OAuth 回调到 127.0.0.1 等场景时开启，修改后重启环境生效。")
+            }
         } header: {
             Text("隐私与指纹保护")
         } footer: {

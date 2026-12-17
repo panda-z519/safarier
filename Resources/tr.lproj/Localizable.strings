@@ -1756,3 +1756,13 @@
 "请求已取消" = "İstek iptal edildi";
 "网络错误（%lld）" = "Ağ hatası (%lld)";
 "拉取失败（%@）" = "İndirme başarısız (%@)";
+"内容拦截规则 %@：公网网页和扩展不能访问本机、局域网地址" = "İçerik engelleme kural listesi %@: genel web siteleri ve uzantılar bu Mac'e veya yerel ağa erişemez";
+"本地网络拦截规则没有加载" = "Yerel ağ engelleme kuralları yüklenemedi";
+"本地网络拦截" = "Yerel ağ engelleme";
+"允许网页访问本地网络" = "Web Sitelerinin Yerel Ağa Erişmesine İzin Ver";
+"默认阻止公网网页和扩展探测本机端口与局域网设备（不影响直接打开本地网址）。仅在需要本机应用 OAuth 回调到 127.0.0.1 等场景时开启，修改后重启环境生效。" = "Varsayılan olarak genel web sitelerinin ve uzantıların yerel bağlantı noktalarını ve LAN cihazlarını taramasını engeller (yerel adresleri doğrudan açmak çalışmaya devam eder). Yalnızca 127.0.0.1'e yönlenen yerel uygulama OAuth geri çağrıları gibi durumlarda açın; değişiklikten sonra profili yeniden başlatın.";
+"本地网络端口防探测" = "Yerel Ağ Bağlantı Noktası Tarama Koruması";
+"当前允许公网网页和扩展访问本机与局域网地址，站点可通过端口耗时探测本机服务并关联同一台 Mac 上的其他环境；如无本机 OAuth 回调需求建议关闭放行。" = "Genel web siteleri ve uzantılar şu anda yerel ve LAN adreslerine erişebiliyor. Siteler yanıt sürelerinden açık yerel bağlantı noktalarını tespit edip bu Mac'teki diğer profillerle ilişkilendirebilir; yerel OAuth geri çağrısı gerekmiyorsa kapatmanız önerilir.";
+"已默认开启本地网络拦截，阻止公网网页与扩展探测本机和局域网端口。" = "Yerel ağ engelleme varsayılan olarak açık; genel web sitelerinin ve uzantıların yerel ve LAN bağlantı noktalarını taraması engellenir.";
+"本地网络访问控制（profile create/update）：--allow-local-network / --no-allow-local-network（默认拦截公网网页和扩展探测本机/局域网端口）。" = "Yerel ağ erişim kontrolü (profile create/update): --allow-local-network / --no-allow-local-network (varsayılan olarak genel web sitelerinin ve uzantıların yerel/LAN bağlantı noktalarını taramasını engeller).";
+"--allow-local-network 和 --no-allow-local-network 不能同时使用" = "--allow-local-network ve --no-allow-local-network birlikte kullanılamaz";

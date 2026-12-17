@@ -36,6 +36,12 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         let webKitLoadsContent: Bool
     }
 
+    /// 规则装上且环境没有放开本地网络访问时为真；测试里未传规则时为假。
+    var blocksLocalNetwork: Bool {
+        if case .active = report[.localNetworkGuard] { return !profile.allowsLocalNetworkAccess }
+        return false
+    }
+
     /// 跨进程扩展变更观察者令牌（用于响应管理器/CLI 的增删改启停，实现双向实时热同步）。
     var extensionsSyncObserver: NSObjectProtocol?
     /// 已同步加载到当前运行时的扩展版本/修订快照，用于增量检测原地升级或修订变化。
@@ -267,7 +273,14 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
 
     /// 按显式内容来源打开独立新窗口（消除魔法 `alignPopup` 布尔组合）。
     @discardableResult
-    func openWindow(source: WebViewContentSource, url: URL? = nil, contentSize: NSSize? = nil, isPopup: Bool? = nil, background: Bool = false) -> BrowserWindowController {
+    func openWindow(
+        source: WebViewContentSource,
+        url: URL? = nil,
+        contentSize: NSSize? = nil,
+        isPopup: Bool? = nil,
+        background: Bool = false,
+        initiator: BrowserWindowController.NavigationInitiator = .browser
+    ) -> BrowserWindowController {
         let anchor = (keyController ?? frontmostController)?.window
         let plan = resolveLaunchPlan(for: source, url: url, isPopup: isPopup)
         let controller = makeController(plan: plan, contentSize: contentSize ?? newWindowContentSize())
@@ -282,22 +295,38 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         controller.window.tabbingMode = .disallowed
         if background { controller.window.orderBack(nil) } else { controller.window.makeKeyAndOrderFront(nil) }
         controller.window.tabbingMode = .automatic
-        show(controller, plan: plan, background: background)
+        show(controller, plan: plan, background: background, initiator: initiator)
         if !background && controller.window.isKeyWindow { notifyExtensionControllerFocused(controller) }
         return controller
     }
 
     /// 兼容常规调用的新窗口入口：`popupConfiguration` 来自网页 `window.open` 时走 `.webPopup`，否则按 `.standard(url)` 解析。
     @discardableResult
-    func openWindow(url: URL?, configuration popupConfiguration: WKWebViewConfiguration? = nil, contentSize: NSSize? = nil, isPopup: Bool? = nil, background: Bool = false) -> BrowserWindowController {
+    func openWindow(
+        url: URL?,
+        configuration popupConfiguration: WKWebViewConfiguration? = nil,
+        contentSize: NSSize? = nil,
+        isPopup: Bool? = nil,
+        background: Bool = false,
+        initiator: BrowserWindowController.NavigationInitiator = .browser
+    ) -> BrowserWindowController {
         let source: WebViewContentSource = popupConfiguration.map { .webPopup($0) } ?? .standard(url)
-        return openWindow(source: source, url: url, contentSize: contentSize, isPopup: isPopup, background: background)
+        return openWindow(source: source, url: url, contentSize: contentSize, isPopup: isPopup, background: background, initiator: initiator)
     }
 
     /// 按显式内容来源在 `host` 所在窗口新增标签页；`host` 为空时自动回退独立新窗口。
     @discardableResult
-    func openTab(in host: BrowserWindowController?, source: WebViewContentSource, url: URL? = nil, isPopup: Bool? = nil, background: Bool = false) -> BrowserWindowController {
-        guard let host else { return openWindow(source: source, url: url, isPopup: isPopup, background: background) }
+    func openTab(
+        in host: BrowserWindowController?,
+        source: WebViewContentSource,
+        url: URL? = nil,
+        isPopup: Bool? = nil,
+        background: Bool = false,
+        initiator: BrowserWindowController.NavigationInitiator = .browser
+    ) -> BrowserWindowController {
+        guard let host else {
+            return openWindow(source: source, url: url, contentSize: nil, isPopup: isPopup, background: background, initiator: initiator)
+        }
         let plan = resolveLaunchPlan(for: source, url: url, isPopup: isPopup)
         let controller = makeController(plan: plan, contentSize: host.window.contentLayoutRect.size)
         attachTab(controller, after: host)
@@ -309,19 +338,34 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         } else {
             controller.window.makeKeyAndOrderFront(nil)
         }
-        show(controller, plan: plan, background: background)
+        show(controller, plan: plan, background: background, initiator: initiator)
         return controller
     }
 
     /// 在 `host` 所在窗口里加一个标签。`background` 为 true 时不切过去（⌘点按链接）。
     @discardableResult
-    func openTab(in host: BrowserWindowController?, url: URL?, configuration popupConfiguration: WKWebViewConfiguration? = nil, isPopup: Bool? = nil, background: Bool = false) -> BrowserWindowController {
+    func openTab(
+        in host: BrowserWindowController?,
+        url: URL?,
+        configuration popupConfiguration: WKWebViewConfiguration? = nil,
+        isPopup: Bool? = nil,
+        background: Bool = false,
+        initiator: BrowserWindowController.NavigationInitiator = .browser
+    ) -> BrowserWindowController {
         let source: WebViewContentSource = popupConfiguration.map { .webPopup($0) } ?? .standard(url)
-        return openTab(in: host, source: source, url: url, isPopup: isPopup, background: background)
+        return openTab(in: host, source: source, url: url, isPopup: isPopup, background: background, initiator: initiator)
     }
 
-    private func show(_ controller: BrowserWindowController, plan: WebViewLaunchPlan, background: Bool) {
-        guard plan.webKitLoadsContent else { return controller.load(plan.loadURL) }
+    private func show(
+        _ controller: BrowserWindowController,
+        plan: WebViewLaunchPlan,
+        background: Bool,
+        initiator: BrowserWindowController.NavigationInitiator = .browser
+    ) {
+        guard plan.webKitLoadsContent else {
+            _ = controller.load(plan.loadURL, initiator: initiator)
+            return
+        }
         controller.updateState()
         if !background { controller.window.makeFirstResponder(controller.webView) }
     }

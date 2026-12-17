@@ -1043,6 +1043,39 @@ final class InlineProfileEditorTests: XCTestCase {
         let promoted = try XCTUnwrap(workspace.profiles.record(id: recreated.id))
         XCTAssertFalse(promoted.cleanDisposable)
         XCTAssertFalse(promoted.isCleanDisposablePersistent)
+
+        // 4. 放开本地网络访问时，强风控体检必须报 warning 且一键修复重置回默认拦截
+        var openLocalValues = values
+        openLocalValues.allowsLocalNetworkAccess = true
+        let openLocalInput = StrictSignupPreflightAuditor.AuditInput(
+            values: openLocalValues,
+            isNew: false,
+            localNetworkSnapshot: snapshot,
+            installedExtensions: [],
+            engineBaseline: matchingBaseline,
+            liveGeo: liveUS,
+            systemRegionCode: "CN",
+            systemTimeZoneIdentifier: "Asia/Shanghai"
+        )
+        let openLocalReport = StrictSignupPreflightAuditor.audit(openLocalInput)
+        let localGuardItem = try XCTUnwrap(openLocalReport.items.first { $0.id == .localNetworkGuard })
+        XCTAssertEqual(localGuardItem.severity, .warning)
+        XCTAssertTrue(localGuardItem.canAutoFix)
+        XCTAssertTrue(StrictSignupPreflightAuditor.applyAutoFixes(to: &openLocalValues, input: openLocalInput))
+        XCTAssertFalse(openLocalValues.allowsLocalNetworkAccess)
+        let fixedReport = StrictSignupPreflightAuditor.audit(
+            StrictSignupPreflightAuditor.AuditInput(
+                values: openLocalValues,
+                isNew: false,
+                localNetworkSnapshot: snapshot,
+                installedExtensions: [],
+                engineBaseline: matchingBaseline,
+                liveGeo: liveUS,
+                systemRegionCode: "CN",
+                systemTimeZoneIdentifier: "Asia/Shanghai"
+            )
+        )
+        XCTAssertEqual(fixedReport.items.first { $0.id == .localNetworkGuard }?.severity, .pass)
     }
 
     @MainActor

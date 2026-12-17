@@ -889,6 +889,7 @@ public enum WebExtensionSupport {
         profile: Profile,
         workspace: SafarierWorkspace,
         store: WKWebsiteDataStore? = nil,
+        localNetworkRules: WKContentRuleList? = nil,
         to configuration: WKWebViewConfiguration
     ) -> (runtime: (any WebExtensionRuntimeProtocol)?, state: CapabilityState) {
         guard #available(macOS 15.4, *) else {
@@ -929,6 +930,10 @@ public enum WebExtensionSupport {
         extensionWebViewConfiguration.preferences.javaScriptCanOpenWindowsAutomatically = true
         extensionWebViewConfiguration.mediaTypesRequiringUserActionForPlayback = configuration.mediaTypesRequiringUserActionForPlayback
         extensionWebViewConfiguration.upgradeKnownHostsToHTTPS = configuration.upgradeKnownHostsToHTTPS
+        if let localNetworkRules {
+            // 扩展后台页、弹出面板与选项页使用独立配置，必须显式挂载同一套本地网络拦截规则。
+            extensionWebViewConfiguration.userContentController.add(localNetworkRules)
+        }
 
         controllerConfig.defaultWebsiteDataStore = effectiveStore
         controllerConfig.webViewConfiguration = extensionWebViewConfiguration

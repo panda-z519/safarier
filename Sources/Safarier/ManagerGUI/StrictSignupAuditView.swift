@@ -28,6 +28,7 @@ enum StrictSignupPreflightAuditor {
         case storageMode
         case trackingAndFingerprinting
         case webRTCLeak
+        case localNetworkGuard
         case popupsAndExtensions
         case regionConsistency
         case engineBaseline
@@ -112,6 +113,7 @@ enum StrictSignupPreflightAuditor {
             auditStorageMode(input),
             auditTrackingAndFingerprinting(input),
             auditWebRTC(input),
+            auditLocalNetworkGuard(input),
             auditPopupsAndExtensions(input),
             auditRegionConsistency(input),
             auditEngineBaseline(input),
@@ -140,6 +142,8 @@ enum StrictSignupPreflightAuditor {
                 values.disableTrackingPrevention = true
             case .webRTCLeak:
                 values.spi.insert(.disableWebRTC)
+            case .localNetworkGuard:
+                values.allowsLocalNetworkAccess = false
             case .popupsAndExtensions:
                 values.allowAutomaticPopups = true
                 values.ignoreGlobalExtensions = true
@@ -180,7 +184,7 @@ enum StrictSignupPreflightAuditor {
         return values != before
     }
 
-    // MARK: - 6 项单项体检
+    // MARK: - 7 项单项体检
 
     private static func auditStorageMode(_ input: AuditInput) -> CheckItem {
         let title = L10n.text("沙盒存储与无痕风险")
@@ -273,6 +277,26 @@ enum StrictSignupPreflightAuditor {
             detail: disabledWebRTC
                 ? L10n.text("已关闭 WebRTC，避免 UDP 直连泄露真实出口或局域网地址。")
                 : L10n.text("当前为普通直连且未检测到活跃虚拟隧道或系统代理，WebRTC 出口与网页出口一致。"),
+            canAutoFix: false
+        )
+    }
+
+    private static func auditLocalNetworkGuard(_ input: AuditInput) -> CheckItem {
+        let title = L10n.text("本地网络端口防探测")
+        if input.values.allowsLocalNetworkAccess {
+            return CheckItem(
+                id: .localNetworkGuard,
+                severity: .warning,
+                title: title,
+                detail: L10n.text("当前允许公网网页和扩展访问本机与局域网地址，站点可通过端口耗时探测本机服务并关联同一台 Mac 上的其他环境；如无本机 OAuth 回调需求建议关闭放行。"),
+                canAutoFix: true
+            )
+        }
+        return CheckItem(
+            id: .localNetworkGuard,
+            severity: .pass,
+            title: title,
+            detail: L10n.text("已默认开启本地网络拦截，阻止公网网页与扩展探测本机和局域网端口。"),
             canAutoFix: false
         )
     }
@@ -525,7 +549,7 @@ enum StrictSignupPreflightAuditor {
     }
 }
 
-/// 强风控注册体检弹窗：展示 6 项红黄绿明细、按需实测出口地理与一键修复。
+/// 强风控注册体检弹窗：展示 7 项红黄绿明细、按需实测出口地理与一键修复。
 struct StrictSignupAuditSheet: View {
     @ObservedObject var model: ManagerModel
     @ObservedObject var editor: ProfileEditorState

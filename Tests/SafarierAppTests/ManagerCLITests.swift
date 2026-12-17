@@ -286,5 +286,19 @@ final class ManagerCLITests: XCTestCase {
         // 8. 内部延迟清理命令对非法 --after-pid 返回错误码
         XCTAssertNotEqual(ManagerCLI.run(["_purge-datastore", UUID().uuidString, "--after-pid", "0"]), 0)
         XCTAssertNotEqual(ManagerCLI.run(["_purge-datastore", UUID().uuidString, "--after-pid", "abc"]), 0)
+
+        // 9. --allow-local-network / --no-allow-local-network 与互斥校验
+        XCTAssertEqual(ManagerCLI.run(["profile", "create", "--name", "LocalNetAllowed", "--allow-local-network"]), 0)
+        let allowed = try XCTUnwrap(workspace.profiles.all().first { $0.name == "LocalNetAllowed" })
+        XCTAssertTrue(allowed.allowsLocalNetworkAccess)
+        XCTAssertEqual(ManagerCLI.run(["profile", "create", "--name", "LocalNetExplicitBlock", "--no-allow-local-network"]), 0)
+        let blocked = try XCTUnwrap(workspace.profiles.all().first { $0.name == "LocalNetExplicitBlock" })
+        XCTAssertFalse(blocked.allowsLocalNetworkAccess)
+        XCTAssertNotEqual(ManagerCLI.run(["profile", "create", "--name", "LocalNetConflict", "--allow-local-network", "--no-allow-local-network"]), 0)
+        XCTAssertNotEqual(ManagerCLI.run(["profile", "update", allowed.id.uuidString, "--allow-local-network", "--no-allow-local-network"]), 0)
+        XCTAssertEqual(ManagerCLI.run(["profile", "update", allowed.id.uuidString, "--no-allow-local-network"]), 0)
+        XCTAssertEqual(try workspace.profiles.record(id: allowed.id)?.allowsLocalNetworkAccess, false)
+        XCTAssertEqual(ManagerCLI.run(["profile", "update", allowed.id.uuidString, "--allow-local-network"]), 0)
+        XCTAssertEqual(try workspace.profiles.record(id: allowed.id)?.allowsLocalNetworkAccess, true)
     }
 }
