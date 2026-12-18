@@ -457,10 +457,12 @@ struct ContrastAwareLatencyView: View {
         switch state {
         case .queued:
             Text("等待测试")
+                .lineLimit(1)
                 .foregroundStyle(palette.selectedRowSubtitle)
         case .running:
             ProgressView()
                 .controlSize(.mini)
+                .frame(width: 14, height: 14)
                 .help("正在测试延迟…")
         case .success(let result):
             let ms = Int((result.duration * 1000).rounded())
@@ -475,11 +477,13 @@ struct ContrastAwareLatencyView: View {
                 Text(L10n.text("%lld ms", ms))
                     .monospacedDigit()
                     .fontWeight(.medium)
+                    .lineLimit(1)
                     .foregroundStyle(Color.white)
             }
             .padding(.horizontal, 6)
-            .padding(.vertical, 2)
+            .padding(.vertical, 1)
             .background(Capsule().fill(Color.black.opacity(0.58)))
+            .fixedSize(horizontal: true, vertical: false)
             .help(L10n.text("HTTPS 请求耗时 · %@", result.testedAt.formatted(date: .omitted, time: .standard)))
         case .failure(let message):
             HStack(spacing: 3) {
@@ -487,21 +491,53 @@ struct ContrastAwareLatencyView: View {
                     .accessibilityHidden(true)
                 Text("失败")
                     .fontWeight(.medium)
+                    .lineLimit(1)
             }
             .foregroundStyle(Color.white)
             .padding(.horizontal, 6)
-            .padding(.vertical, 2)
+            .padding(.vertical, 1)
             .background(Capsule().fill(Color(red: 0.62, green: 0.06, blue: 0.06).opacity(0.92)))
+            .fixedSize(horizontal: true, vertical: false)
             .help(DisplayText.sanitizeDiagnosticText(message))
         case nil:
             Text("尚未测试")
+                .lineLimit(1)
                 .foregroundStyle(palette.selectedRowSubtitle)
         }
     }
 }
 
+/// 表格内严格单行的可点击跳转链接，避免 macOS `.buttonStyle(.link)` 在窄列中自动折行撑高行高。
+private struct SingleLineTableLinkButton: View {
+    let title: String
+    let foreground: Color
+    let isSelected: Bool
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(verbatim: title)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .underline(isHovered || isSelected)
+                .foregroundStyle(foreground)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(title)
+        .accessibilityAddTraits(.isLink)
+    }
+}
+
 /// 仅观察 `probeState` 的订阅节点延迟表，支持表内搜索、协议筛选、测速进度汇总、不可运行节点标注、重名区分与一键跳转引用。
 private struct SubscriptionNodesTableView: View {
+    /// 统一锁定所有列的单元格内容高度与最小行高，避免测速排序或长名称导致 `NSTableView` 自动行高反复跳变与复用错乱。
+    private static let rowContentHeight: CGFloat = 20
+    private static let tableRowHeight: CGFloat = 28
+
     let model: ManagerModel
     @ObservedObject var probeState: ManagerProbeState
     let subscription: Subscription
@@ -608,13 +644,23 @@ private struct SubscriptionNodesTableView: View {
                         let entry = nodeIndex.entryByID[row.id]
                         let isSelected = selectedNodeID == row.id
                         let blockedReason = entry?.runtimeBlockReason
-                        VStack(alignment: .leading, spacing: 2) {
+                        tableCell {
                             HStack(spacing: 6) {
                                 Text(row.node.name)
                                     .lineLimit(1)
                                     .truncationMode(.tail)
+                                    .layoutPriority(1)
                                     .foregroundStyle(isSelected ? palette.selectedRowText : palette.primaryText)
                                     .help(entry?.duplicateTag.map { "\(row.node.name) · \($0)" } ?? row.node.name)
+                                if let duplicateTag = entry?.duplicateTag {
+                                    Text(verbatim: "· \(duplicateTag)")
+                                        .font(.caption2)
+                                        .monospaced()
+                                        .foregroundStyle(isSelected ? palette.selectedRowSubtitle : palette.secondaryText)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .help(duplicateTag)
+                                }
                                 if let error = blockedReason {
                                     Text(row.node.type == .socks && row.node.tls ? L10n.text("暂不支持 TLS") : L10n.text("不可运行"))
                                         .font(.caption2.weight(.medium))
@@ -628,157 +674,172 @@ private struct SubscriptionNodesTableView: View {
                                                     : palette.dangerBadgeFill
                                             )
                                         )
+                                        .lineLimit(1)
                                         .fixedSize(horizontal: true, vertical: false)
                                         .help(error)
                                 }
-                            }
-                            if let duplicateTag = entry?.duplicateTag {
-                                Text(verbatim: duplicateTag)
-                                    .font(.caption2)
-                                    .monospaced()
-                                    .foregroundStyle(isSelected ? palette.selectedRowSubtitle : palette.secondaryText)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                    .help(duplicateTag)
                             }
                         }
                     }
                     .width(min: 136, ideal: 180)
                     TableColumn("协议") { row in
-                        HStack(spacing: 4) {
-                            ProtocolBadge(type: row.node.type)
-                            if row.node.type == .mieru {
-                                MieruTunnelLimitationBadgeView(
-                                    policy: hostVPNPolicy,
-                                    hasActiveTunnel: hasActiveTunnel,
-                                    nodeType: row.node.type,
-                                    style: .compactBadge
-                                )
+                        tableCell {
+                            HStack(spacing: 4) {
+                                ProtocolBadge(type: row.node.type)
+                                if row.node.type == .mieru {
+                                    MieruTunnelLimitationBadgeView(
+                                        policy: hostVPNPolicy,
+                                        hasActiveTunnel: hasActiveTunnel,
+                                        nodeType: row.node.type,
+                                        style: .compactBadge
+                                    )
+                                }
                             }
+                            .help(DisplayText.nodeType(row.node.type))
                         }
-                        .help(DisplayText.nodeType(row.node.type))
                     }
                     .width(min: 78, ideal: 140, max: 220)
                     TableColumn("服务器") { row in
                         let endpoint = nodeIndex.entryByID[row.id]?.endpoint ?? "\(row.node.server):\(row.node.serverPort)"
                         let isSelected = selectedNodeID == row.id
-                        Text(verbatim: endpoint)
-                            .monospaced()
-                            .foregroundStyle(isSelected ? palette.selectedRowText : palette.primaryText)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .help(endpoint)
+                        tableCell {
+                            Text(verbatim: endpoint)
+                                .monospaced()
+                                .foregroundStyle(isSelected ? palette.selectedRowText : palette.primaryText)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(endpoint)
+                        }
                     }
                     .width(min: 140, ideal: 185)
                     TableColumn("传输") { row in
                         let transport = row.node.transport ?? "tcp"
                         let isSelected = selectedNodeID == row.id
-                        Text(verbatim: transport)
-                            .foregroundStyle(isSelected ? palette.selectedRowText : palette.primaryText)
-                            .lineLimit(1)
-                            .help(transport)
+                        tableCell {
+                            Text(verbatim: transport)
+                                .foregroundStyle(isSelected ? palette.selectedRowText : palette.primaryText)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .help(transport)
+                        }
                     }
                     .width(min: 68, ideal: 80, max: 112)
                     TableColumn("TLS") { row in
                         let node = row.node
                         let isSelected = selectedNodeID == row.id
                         let blockedReason = nodeIndex.entryByID[row.id]?.runtimeBlockReason
-                        if node.tls {
-                            Image(systemName: "lock.fill")
-                                .foregroundStyle(isSelected ? palette.selectedRowText : (node.type == .socks ? palette.dangerBadgeText : palette.positiveBadgeText))
-                                .help(blockedReason ?? (node.serverName ?? "TLS"))
-                                .accessibilityLabel(node.type == .socks ? L10n.text("暂不支持 TLS") : L10n.text("已启用 TLS"))
-                        } else {
-                            Text("—")
-                                .foregroundStyle(isSelected ? palette.selectedRowSubtitle : palette.secondaryText)
+                        tableCell {
+                            if node.tls {
+                                Image(systemName: "lock.fill")
+                                    .foregroundStyle(isSelected ? palette.selectedRowText : (node.type == .socks ? palette.dangerBadgeText : palette.positiveBadgeText))
+                                    .help(blockedReason ?? (node.serverName ?? "TLS"))
+                                    .accessibilityLabel(node.type == .socks ? L10n.text("暂不支持 TLS") : L10n.text("已启用 TLS"))
+                            } else {
+                                Text("—")
+                                    .lineLimit(1)
+                                    .foregroundStyle(isSelected ? palette.selectedRowSubtitle : palette.secondaryText)
+                            }
                         }
                     }
                     .width(min: 44, ideal: 50, max: 66)
                     TableColumn("HTTPS 延迟", sortUsing: SubscriptionLatencyComparator()) { row in
                         let blockedReason = nodeIndex.entryByID[row.id]?.runtimeBlockReason
                         let isSelected = selectedNodeID == row.id
-                        HStack(spacing: 4) {
-                            if let blockedReason {
-                                Text("不可运行")
-                                    .font(.caption.weight(isSelected ? .medium : .regular))
-                                    .foregroundStyle(isSelected ? Color.white : palette.dangerBadgeText)
-                                    .padding(.horizontal, isSelected ? 6 : 0)
-                                    .padding(.vertical, isSelected ? 2 : 0)
-                                    .background(
-                                        Capsule().fill(
-                                            isSelected
-                                                ? Color(red: 0.62, green: 0.06, blue: 0.06).opacity(0.92)
-                                                : Color.clear
+                        tableCell {
+                            HStack(spacing: 4) {
+                                if let blockedReason {
+                                    Text("不可运行")
+                                        .font(.caption.weight(isSelected ? .medium : .regular))
+                                        .foregroundStyle(isSelected ? Color.white : palette.dangerBadgeText)
+                                        .padding(.horizontal, isSelected ? 6 : 0)
+                                        .padding(.vertical, isSelected ? 1 : 0)
+                                        .background(
+                                            Capsule().fill(
+                                                isSelected
+                                                    ? Color(red: 0.62, green: 0.06, blue: 0.06).opacity(0.92)
+                                                    : Color.clear
+                                            )
                                         )
-                                    )
-                                    .lineLimit(1)
-                                    .help(blockedReason)
-                            } else {
-                                ContrastAwareLatencyView(state: row.testState, isHighlighted: isSelected)
+                                        .lineLimit(1)
+                                        .help(blockedReason)
+                                } else {
+                                    ContrastAwareLatencyView(state: row.testState, isHighlighted: isSelected)
+                                }
+                                Spacer(minLength: 4)
+                                Button {
+                                    model.testNodes([row.node], subscriptionID: subscription.id)
+                                } label: {
+                                    Image(systemName: "speedometer")
+                                        .foregroundStyle(isSelected ? palette.selectedRowText : palette.primaryText)
+                                }
+                                .buttonStyle(.borderless)
+                                .help(blockedReason ?? L10n.text("测试延迟"))
+                                .accessibilityLabel(L10n.text("测试延迟"))
+                                .disabled(blockedReason != nil || row.testState == .running || row.testState == .queued)
                             }
-                            Spacer(minLength: 4)
-                            Button {
-                                model.testNodes([row.node], subscriptionID: subscription.id)
-                            } label: {
-                                Image(systemName: "speedometer")
-                                    .foregroundStyle(isSelected ? palette.selectedRowText : palette.primaryText)
-                            }
-                            .buttonStyle(.borderless)
-                            .help(blockedReason ?? L10n.text("测试延迟"))
-                            .accessibilityLabel(L10n.text("测试延迟"))
-                            .disabled(blockedReason != nil || row.testState == .running || row.testState == .queued)
                         }
                     }
                     .width(min: 128, ideal: 152, max: 215)
                     TableColumn("绑定环境") { row in
                         let profiles = usage[row.node.name] ?? []
                         let isSelected = selectedNodeID == row.id
-                        if profiles.isEmpty {
-                            Text("—").foregroundStyle(isSelected ? palette.selectedRowSubtitle : palette.tertiaryText)
-                        } else if profiles.count == 1, let single = profiles.first {
-                            Button(single.name) {
-                                model.selection = .profile(single.id)
-                            }
-                            .buttonStyle(.link)
-                            .foregroundStyle(isSelected ? palette.selectedRowText : palette.accentColor)
-                            .lineLimit(1)
-                            .help(single.name)
-                        } else {
-                            Menu(L10n.text("%lld 个环境", profiles.count)) {
-                                ForEach(profiles) { profile in
-                                    Button(profile.name) { model.selection = .profile(profile.id) }
+                        tableCell {
+                            if profiles.isEmpty {
+                                Text("—")
+                                    .lineLimit(1)
+                                    .foregroundStyle(isSelected ? palette.selectedRowSubtitle : palette.tertiaryText)
+                            } else if profiles.count == 1, let single = profiles.first {
+                                SingleLineTableLinkButton(
+                                    title: single.name,
+                                    foreground: isSelected ? palette.selectedRowText : palette.accentColor,
+                                    isSelected: isSelected
+                                ) {
+                                    model.selection = .profile(single.id)
                                 }
+                            } else {
+                                Menu(L10n.text("%lld 个环境", profiles.count)) {
+                                    ForEach(profiles) { profile in
+                                        Button(profile.name) { model.selection = .profile(profile.id) }
+                                    }
+                                }
+                                .menuStyle(.borderlessButton)
+                                .lineLimit(1)
+                                .help(profiles.map(\.name).joined(separator: L10n.text("、")))
                             }
-                            .menuStyle(.borderlessButton)
-                            .help(profiles.map(\.name).joined(separator: L10n.text("、")))
                         }
                     }
                     .width(min: 88, ideal: 120)
                     TableColumn("用作前置") { row in
                         let proxies = upstreamUsage[row.node.name] ?? []
                         let isSelected = selectedNodeID == row.id
-                        if proxies.isEmpty {
-                            Text("—").foregroundStyle(isSelected ? palette.selectedRowSubtitle : palette.tertiaryText)
-                        } else if proxies.count == 1, let single = proxies.first {
-                            Button(single.name) {
-                                model.selection = .proxy(single.id)
-                            }
-                            .buttonStyle(.link)
-                            .foregroundStyle(isSelected ? palette.selectedRowText : palette.accentColor)
-                            .lineLimit(1)
-                            .help(single.name)
-                        } else {
-                            Menu(L10n.text("%lld 个代理", proxies.count)) {
-                                ForEach(proxies) { proxy in
-                                    Button(proxy.name) { model.selection = .proxy(proxy.id) }
+                        tableCell {
+                            if proxies.isEmpty {
+                                Text("—")
+                                    .lineLimit(1)
+                                    .foregroundStyle(isSelected ? palette.selectedRowSubtitle : palette.tertiaryText)
+                            } else if proxies.count == 1, let single = proxies.first {
+                                SingleLineTableLinkButton(
+                                    title: single.name,
+                                    foreground: isSelected ? palette.selectedRowText : palette.accentColor,
+                                    isSelected: isSelected
+                                ) {
+                                    model.selection = .proxy(single.id)
                                 }
+                            } else {
+                                Menu(L10n.text("%lld 个代理", proxies.count)) {
+                                    ForEach(proxies) { proxy in
+                                        Button(proxy.name) { model.selection = .proxy(proxy.id) }
+                                    }
+                                }
+                                .menuStyle(.borderlessButton)
+                                .lineLimit(1)
+                                .help(proxies.map(\.name).joined(separator: L10n.text("、")))
                             }
-                            .menuStyle(.borderlessButton)
-                            .help(proxies.map(\.name).joined(separator: L10n.text("、")))
                         }
                     }
                     .width(min: 100, ideal: 138)
                 }
+                .environment(\.defaultMinListRowHeight, Self.tableRowHeight)
             }
         }
         .onChange(of: subscription.nodes) { rebuildIndexAndRows() }
@@ -786,6 +847,11 @@ private struct SubscriptionNodesTableView: View {
         .onChange(of: selectedProtocol) { recomputeRows() }
         .onChange(of: sortOrder) { recomputeRows() }
         .onChange(of: probeState.nodeTests) { recomputeRows() }
+    }
+
+    private func tableCell<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        content()
+            .frame(maxWidth: .infinity, minHeight: Self.rowContentHeight, maxHeight: Self.rowContentHeight, alignment: .leading)
     }
 
     private var tableToolbar: some View {
