@@ -1,13 +1,13 @@
 cask "safarier" do
-  version "1.5.22"
+  version "1.5.24"
 
   on_arm do
-    sha256 "8baf28f53f5fd329d50730c812f844c579adec524a3373008e92bccec7d12a40"
+    sha256 "3d814e3d69ddf91b8fc4b1e6e313ba5ce62d9f9307df093cde464b9fd29f6bc8"
 
     url "https://github.com/panda-z519/safarier/releases/download/v#{version}/Safarier-v#{version}-macOS-arm64.zip"
   end
   on_intel do
-    sha256 "5ce11ffeac740f176a5b7162f7fe88b9267134d020358a21fcad8e8ca3777683"
+    sha256 "adb262cedf73571d12de74959950b9f8d3b2533df7ae9abde9c9e0e11ed1a6b4"
 
     url "https://github.com/panda-z519/safarier/releases/download/v#{version}/Safarier-v#{version}-macOS-x86_64.zip"
   end

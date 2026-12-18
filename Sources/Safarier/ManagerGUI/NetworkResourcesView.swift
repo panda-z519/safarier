@@ -12,6 +12,7 @@ struct NetworkResourcesView: View {
     @Environment(\.managerAppearancePalette) private var palette
     /// 仅在 selection == .networkResources（当前分页为空）时记住用户选中的分页。
     @State private var emptySelectionTab: Tab = .proxies
+    @State private var listSearchQuery = ""
 
     /// 供视图与单元测试共用的分页解析逻辑：用户手动切到空分页（`.networkResources`）时忠实保持所选分页，不强行弹回。
     static func resolvedTab(selection: ManagerModel.Selection?, emptyTab: Tab) -> Tab {
@@ -51,8 +52,25 @@ struct NetworkResourcesView: View {
                 .fill(palette.borderColor)
                 .frame(height: 1)
             if model.hostVPNBannerPresentation.isVisible {
-                HostVPNStatusBannerView(presentation: model.hostVPNBannerPresentation) { nextPolicy in
-                    model.setHostVPNPolicy(nextPolicy)
+                VStack(alignment: .leading, spacing: 6) {
+                    HostVPNStatusBannerView(presentation: model.hostVPNBannerPresentation) { nextPolicy in
+                        model.setHostVPNPolicy(nextPolicy)
+                    }
+                    if activeTab == .proxies,
+                       let proxy = activeProxy,
+                       proxy.upstream == nil,
+                       isLoopbackHost(proxy.host) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "info.circle")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(L10n.text("当前选中的本地回环代理（%@）直接连接本机端口，不受自动绕过物理网卡策略影响。", proxy.host))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.horizontal, 6)
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 10)
@@ -67,6 +85,7 @@ struct NetworkResourcesView: View {
         .navigationSubtitle(L10n.text("%lld 个代理 · %lld 个订阅", model.proxies.count, model.subscriptions.count))
         .onAppear { syncEmptySelectionTab(with: model.selection) }
         .onChange(of: model.selection) { _, next in syncEmptySelectionTab(with: next) }
+        .onChange(of: activeTab) { listSearchQuery = "" }
     }
 
     private func syncEmptySelectionTab(with selection: ManagerModel.Selection?) {
@@ -97,7 +116,7 @@ struct NetworkResourcesView: View {
             .pickerStyle(.segmented)
             .controlSize(.regular)
             .labelsHidden()
-            .frame(maxWidth: 260)
+            .frame(minWidth: 220, maxWidth: 420)
 
             Spacer(minLength: 8)
 
@@ -186,14 +205,14 @@ struct NetworkResourcesView: View {
         }
     }
 
-    /// 统一的左右分栏骨架（228pt 列表 + 1pt 分割线 + 详情区）。
+    /// 统一的左右分栏骨架（260pt 列表 + 1pt 分割线 + 详情区，兼顾长主机地址与四语文案不截断）。
     private func splitPane<ListContent: View, DetailContent: View>(
         @ViewBuilder list: () -> ListContent,
         @ViewBuilder detail: () -> DetailContent
     ) -> some View {
         HStack(spacing: 0) {
             list()
-                .frame(width: 228)
+                .frame(width: 260)
             Rectangle()
                 .fill(palette.borderColor)
                 .frame(width: 1)
@@ -202,90 +221,300 @@ struct NetworkResourcesView: View {
         }
     }
 
+    private var filteredProxies: [ProxySettings] {
+        let query = listSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return model.proxies }
+        return model.proxies.filter { proxy in
+            proxy.name.localizedCaseInsensitiveContains(query)
+                || proxy.host.localizedCaseInsensitiveContains(query)
+                || "\(proxy.port)".contains(query)
+        }
+    }
+
+    private var filteredSubscriptions: [Subscription] {
+        let query = listSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return model.subscriptions }
+        return model.subscriptions.filter { sub in
+            sub.name.localizedCaseInsensitiveContains(query)
+                || sub.url.absoluteString.localizedCaseInsensitiveContains(query)
+                || sub.nodes.contains(where: { $0.name.localizedCaseInsensitiveContains(query) })
+        }
+    }
+
+    private func isLoopbackHost(_ host: String) -> Bool {
+        let lowered = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lowered == "127.0.0.1" || lowered == "localhost" || lowered == "::1" || lowered == "[::1]"
+    }
+
+    private var listSearchBar: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11.5))
+                .foregroundStyle(palette.tertiaryText)
+            TextField(activeTab == .proxies ? L10n.text("搜索代理…") : L10n.text("搜索订阅或节点…"), text: $listSearchQuery)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+            if !listSearchQuery.isEmpty {
+                Button { listSearchQuery = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.tertiaryText)
+                }
+                .buttonStyle(.plain)
+                .help(L10n.text("清空搜索"))
+                .accessibilityLabel(L10n.text("清空搜索"))
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 28)
+        .background(RoundedRectangle(cornerRadius: 7).fill(palette.cardBackground))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(palette.borderColor, lineWidth: 1))
+        .padding(.horizontal, 10)
+        .padding(.top, 10)
+        .padding(.bottom, 6)
+    }
+
     private var proxyList: some View {
-        ScrollView {
-            LazyVStack(spacing: 4) {
-                ForEach(model.proxies) { proxy in
-                    let isSelected = activeProxy?.id == proxy.id
-                    SelectableSidebarRow(isSelected: isSelected, verticalPadding: 7) {
-                        model.selection = .proxy(proxy.id)
-                    } content: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "network")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(isSelected ? palette.selectedRowText : palette.accentColor)
-                                .frame(width: 28, height: 28)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 7)
-                                        .fill(isSelected ? Color.white.opacity(0.18) : palette.accentColor.opacity(0.12))
-                                )
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(proxy.name)
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(isSelected ? palette.selectedRowText : palette.primaryText)
-                                    .lineLimit(1)
-                                Text(verbatim: "\(DisplayText.proxyKind(proxy.kind)) · \(proxy.host):\(proxy.port)")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(isSelected ? palette.selectedRowSubtitle : palette.secondaryText)
-                                    .lineLimit(1)
-                                ProxySidebarLatencyBadge(probeState: model.probeState, proxyID: proxy.id)
+        VStack(spacing: 0) {
+            listSearchBar
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    LazyVStack(spacing: 4) {
+                        if filteredProxies.isEmpty {
+                            Text("无匹配代理")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 24)
+                        }
+                        ForEach(filteredProxies) { proxy in
+                            let isSelected = activeProxy?.id == proxy.id
+                            let usageCount = model.profiles(using: proxy).count
+                            SelectableSidebarRow(isSelected: isSelected, verticalPadding: 7) {
+                                model.selection = .proxy(proxy.id)
+                            } content: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: proxy.upstream == nil ? "network" : "link.circle")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(isSelected ? palette.selectedRowText : palette.accentColor)
+                                        .frame(width: 28, height: 28)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 7)
+                                                .fill(isSelected ? Color.white.opacity(0.18) : palette.accentColor.opacity(0.12))
+                                        )
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 4) {
+                                            Text(proxy.name)
+                                                .font(.system(size: 12.5, weight: .medium))
+                                                .foregroundStyle(isSelected ? palette.selectedRowText : palette.primaryText)
+                                                .lineLimit(1)
+                                                .layoutPriority(1)
+                                            if proxy.upstream != nil {
+                                                Text("两跳")
+                                                    .font(.system(size: 9.5, weight: .semibold))
+                                                    .foregroundStyle(isSelected ? palette.selectedPillText : palette.secondaryText)
+                                                    .padding(.horizontal, 4)
+                                                    .padding(.vertical, 1)
+                                                    .background(Capsule().fill(isSelected ? palette.selectedPillBackground : palette.cardSecondaryBackground))
+                                                    .fixedSize()
+                                            }
+                                        }
+                                        HStack(spacing: 4) {
+                                            Text(DisplayText.proxyKind(proxy.kind))
+                                                .font(.system(size: 9.5, weight: .medium))
+                                                .foregroundStyle(isSelected ? palette.selectedPillText : palette.secondaryText)
+                                                .padding(.horizontal, 4)
+                                                .padding(.vertical, 0.5)
+                                                .background(
+                                                    RoundedRectangle(cornerRadius: 3.5)
+                                                        .fill(isSelected ? palette.selectedPillBackground : palette.cardSecondaryBackground)
+                                                )
+                                                .fixedSize()
+                                            Text(verbatim: "\(proxy.host):\(proxy.port)")
+                                                .font(.system(size: 11))
+                                                .monospacedDigit()
+                                                .foregroundStyle(isSelected ? palette.selectedRowSubtitle : palette.secondaryText)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                                .layoutPriority(1)
+                                        }
+                                        HStack(spacing: 6) {
+                                            ProxySidebarLatencyBadge(
+                                                probeState: model.probeState,
+                                                proxyID: proxy.id,
+                                                isSelected: isSelected
+                                            )
+                                            if usageCount > 0 {
+                                                Text(L10n.text("%lld 环境", usageCount))
+                                                    .font(.system(size: 10, weight: .medium))
+                                                    .foregroundStyle(isSelected ? palette.selectedRowSubtitle : palette.tertiaryText)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                    }
+                                    Spacer(minLength: 0)
+                                }
                             }
-                            Spacer(minLength: 0)
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                            .id(proxy.id)
+                            .contextMenu {
+                                Button("编辑代理…") { model.sheet = .editProxy(proxy) }
+                                Button("删除代理…", role: .destructive) { model.requestDeleteProxy(proxy) }
+                            }
                         }
                     }
-                    .contextMenu {
-                        Button("编辑代理…") { model.sheet = .editProxy(proxy) }
-                        Button("删除代理…", role: .destructive) { model.requestDeleteProxy(proxy) }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 10)
+                }
+                .onAppear {
+                    if let selectedID = activeProxy?.id {
+                        scrollProxy.scrollTo(selectedID, anchor: .center)
+                    }
+                }
+                .onChange(of: activeProxy?.id) { _, nextID in
+                    guard let nextID else { return }
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        scrollProxy.scrollTo(nextID, anchor: .center)
                     }
                 }
             }
-            .padding(10)
+            .focusable()
+            .focusEffectDisabled()
+            .onMoveCommand { direction in
+                stepSelectProxy(direction: direction == .up ? -1 : (direction == .down ? 1 : 0))
+            }
         }
         .background(palette.usesSystemChrome ? Color.clear : palette.sidebarBackground)
     }
 
+    static func steppedSelectionIndex(currentIndex: Int?, count: Int, direction: Int) -> Int? {
+        guard direction != 0, count > 0 else { return nil }
+        if let currentIndex {
+            return min(max(currentIndex + direction, 0), count - 1)
+        }
+        return direction > 0 ? 0 : count - 1
+    }
+
+    private func stepSelectProxy(direction: Int) {
+        let currentIndex = activeProxy.flatMap { current in filteredProxies.firstIndex { $0.id == current.id } }
+        guard let nextIndex = Self.steppedSelectionIndex(
+            currentIndex: currentIndex,
+            count: filteredProxies.count,
+            direction: direction
+        ) else { return }
+        model.selection = .proxy(filteredProxies[nextIndex].id)
+    }
+
     private var subscriptionList: some View {
-        ScrollView {
-            LazyVStack(spacing: 4) {
-                ForEach(model.subscriptions) { subscription in
-                    let isSelected = activeSubscription?.id == subscription.id
-                    let refreshing = model.refreshing.contains(subscription.id)
-                    SelectableSidebarRow(isSelected: isSelected, verticalPadding: 7) {
-                        model.selection = .subscription(subscription.id)
-                    } content: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "antenna.radiowaves.left.and.right")
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 28, height: 28)
-                                .background(RoundedRectangle(cornerRadius: 7).fill(Color.indigo.gradient))
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(subscription.name)
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(isSelected ? palette.selectedRowText : palette.primaryText)
-                                    .lineLimit(1)
-                                Text(L10n.text("%lld 个节点", subscription.nodes.count))
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(isSelected ? palette.selectedRowSubtitle : palette.secondaryText)
-                                    .lineLimit(1)
+        VStack(spacing: 0) {
+            listSearchBar
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    LazyVStack(spacing: 4) {
+                        if filteredSubscriptions.isEmpty {
+                            Text("无匹配订阅")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 24)
+                        }
+                        ForEach(filteredSubscriptions) { subscription in
+                            let isSelected = activeSubscription?.id == subscription.id
+                            let refreshing = model.refreshing.contains(subscription.id)
+                            let isInline = model.isInline(subscription)
+                            let isFile = !isInline && subscription.url.isFileURL
+                            let usageCount = model.directProfiles(using: subscription).count + model.proxies(using: subscription).count
+                            SelectableSidebarRow(isSelected: isSelected, verticalPadding: 7) {
+                                model.selection = .subscription(subscription.id)
+                            } content: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: isInline ? "doc.on.clipboard" : "antenna.radiowaves.left.and.right")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 28, height: 28)
+                                        .background(RoundedRectangle(cornerRadius: 7).fill(Color.indigo.gradient))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(subscription.name)
+                                            .font(.system(size: 12.5, weight: .medium))
+                                            .foregroundStyle(isSelected ? palette.selectedRowText : palette.primaryText)
+                                            .lineLimit(1)
+                                        HStack(spacing: 5) {
+                                            Text(L10n.text("%lld 个节点", subscription.nodes.count))
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(isSelected ? palette.selectedRowSubtitle : palette.secondaryText)
+                                                .lineLimit(1)
+                                                .layoutPriority(1)
+                                            Text(isInline ? L10n.text("粘贴") : (isFile ? L10n.text("文件") : L10n.text("远程")))
+                                                .font(.system(size: 9.5, weight: .medium))
+                                                .foregroundStyle(isSelected ? palette.selectedPillText : palette.secondaryText)
+                                                .padding(.horizontal, 4)
+                                                .padding(.vertical, 1)
+                                                .background(Capsule().fill(isSelected ? palette.selectedPillBackground : palette.cardSecondaryBackground))
+                                                .fixedSize()
+                                            if usageCount > 0 {
+                                                Text(L10n.text("%lld 占用", usageCount))
+                                                    .font(.system(size: 10, weight: .medium))
+                                                    .foregroundStyle(isSelected ? palette.selectedRowSubtitle : palette.tertiaryText)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                    }
+                                    Spacer(minLength: 0)
+                                    if refreshing {
+                                        ProgressView().controlSize(.small)
+                                    }
+                                }
                             }
-                            Spacer(minLength: 0)
-                            if refreshing {
-                                ProgressView().controlSize(.small)
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                            .id(subscription.id)
+                            .contextMenu {
+                                if isInline {
+                                    Button("编辑节点内容…") { model.sheet = .editSubscriptionSource(subscription) }
+                                } else {
+                                    Button("刷新订阅") { model.refresh(subscription) }
+                                        .disabled(refreshing)
+                                    Button(isFile ? L10n.text("更改文件…") : L10n.text("编辑链接…")) {
+                                        model.sheet = .editSubscriptionSource(subscription)
+                                    }
+                                    .disabled(refreshing)
+                                }
+                                Button("重命名订阅…") { model.sheet = .renameSubscription(subscription) }
+                                Divider()
+                                Button("删除订阅…", role: .destructive) { model.requestDeleteSubscription(subscription) }
+                                    .disabled(refreshing)
                             }
                         }
                     }
-                    .contextMenu {
-                        Button("刷新订阅") { model.refresh(subscription) }
-                        Button("重命名订阅…") { model.sheet = .renameSubscription(subscription) }
-                        Divider()
-                        Button("删除订阅…", role: .destructive) { model.confirmation = .deleteSubscription(subscription) }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 10)
+                }
+                .onAppear {
+                    if let selectedID = activeSubscription?.id {
+                        scrollProxy.scrollTo(selectedID, anchor: .center)
+                    }
+                }
+                .onChange(of: activeSubscription?.id) { _, nextID in
+                    guard let nextID else { return }
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        scrollProxy.scrollTo(nextID, anchor: .center)
                     }
                 }
             }
-            .padding(10)
+            .focusable()
+            .focusEffectDisabled()
+            .onMoveCommand { direction in
+                stepSelectSubscription(direction: direction == .up ? -1 : (direction == .down ? 1 : 0))
+            }
         }
         .background(palette.usesSystemChrome ? Color.clear : palette.sidebarBackground)
+    }
+
+    private func stepSelectSubscription(direction: Int) {
+        let currentIndex = activeSubscription.flatMap { current in filteredSubscriptions.firstIndex { $0.id == current.id } }
+        guard let nextIndex = Self.steppedSelectionIndex(
+            currentIndex: currentIndex,
+            count: filteredSubscriptions.count,
+            direction: direction
+        ) else { return }
+        model.selection = .subscription(filteredSubscriptions[nextIndex].id)
     }
 
     private var activeProxy: ProxySettings? {
@@ -304,14 +533,65 @@ struct NetworkResourcesView: View {
 }
 
 /// 仅订阅 `probeState` 的独立代理侧栏延迟徽章，避免测速期间整张列表重绘。
+/// 高亮蓝底选中行切换为高对比白字胶囊，确保 WCAG AA（>= 4.5:1）可读性。
 private struct ProxySidebarLatencyBadge: View {
     @ObservedObject var probeState: ManagerProbeState
     let proxyID: UUID
+    let isSelected: Bool
+
+    @Environment(\.controlActiveState) private var controlActiveState
+    @Environment(\.managerAppearancePalette) private var palette
 
     var body: some View {
         if let testState = probeState.proxyTests[proxyID] {
-            ProxyLatencyView(state: testState)
-                .font(.caption2)
+            if isSelected && controlActiveState == .key {
+                selectedLatencyBadge(for: testState)
+                    .font(.caption2)
+            } else {
+                ProxyLatencyView(state: testState)
+                    .font(.caption2)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func selectedLatencyBadge(for state: ManagerModel.ProxyTestState) -> some View {
+        switch state {
+        case .queued:
+            Text("等待测试")
+                .foregroundStyle(palette.selectedRowSubtitle)
+        case .running:
+            ProgressView()
+                .controlSize(.mini)
+                .colorScheme(.dark)
+                .help(L10n.text("正在测试延迟…"))
+        case .success(let result):
+            let indicatorColor: Color = result.duration < 0.5
+                ? Color(red: 0.45, green: 0.96, blue: 0.62)
+                : (result.duration < 1.5
+                   ? Color(red: 1.0, green: 0.82, blue: 0.35)
+                   : Color(red: 1.0, green: 0.55, blue: 0.55))
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(indicatorColor)
+                    .frame(width: 5, height: 5)
+                Text(L10n.text("%lld ms", Int((result.duration * 1000).rounded())))
+                    .monospacedDigit()
+                    .fontWeight(.medium)
+                    .foregroundStyle(.white)
+            }
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(Capsule().fill(Color.black.opacity(0.32)))
+            .help(L10n.text("HTTPS 请求耗时 · %@", result.testedAt.formatted(date: .omitted, time: .standard)))
+        case .failure(let message):
+            Label("失败", systemImage: "exclamationmark.circle.fill")
+                .fontWeight(.medium)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(Color(red: 0.72, green: 0.10, blue: 0.10)))
+                .help(message)
         }
     }
 }

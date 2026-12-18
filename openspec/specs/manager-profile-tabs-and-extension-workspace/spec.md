@@ -6,7 +6,7 @@
 ## Requirements
 
 ### Requirement: Single-Page Native Profile Detail Preserving Drafts
-管理器环境详情页 SHALL 采用上游原生 macOS 单页 `Form.formStyle(.grouped)` 纵向分组表单（头部 → 所属分组 → 网络 → 区域与语言 → 机型模拟 → 隐私与指纹保护 → 沙盒 → 启动页签 → Safari 扩展 → 其他），移除分段标签页切换，同时保留顶栏去重、自定义语言与时区菜单单图标呈现以及底部栏与左侧边栏底栏 0pt 齐平。
+管理器环境详情页 SHALL 采用上游原生 macOS 单页 `Form.formStyle(.grouped)` 纵向分组表单（头部 → 所属分组 → 网络 → 区域与语言 → 机型模拟 → 隐私与指纹保护 → 沙盒 → 启动页签 → Safari 扩展 → 其他），移除分段标签页切换，同时保留顶栏去重、自定义语言与时区菜单单图标呈现以及底部栏与左侧边栏底栏 0pt 齐平；当外部即时操作（包括分组变更、代理删除迁移或订阅删除迁移）更新当前环境的持久化引用字段时，系统 MUST 保留用户未保存的其他表单草稿并同步出站基准，且在环境保存前 MUST 严格 Fail-Closed 校验目标 `proxyID` 与 `subscriptionID` 仍然存在，绝不落盘悬空引用。
 
 #### Scenario: 单页原生分组表单免切换与底栏齐平（S1）
 - **WHEN** 用户在侧边栏选中任意环境查看详情页
@@ -15,6 +15,14 @@
 #### Scenario: 草稿保留、联动校验与即时生效项互不打断（S2、S3）
 - **WHEN** 用户在单页内修改名称、出站（含直连切代理自动联动关闭 WebRTC）、区域/时区、机型、隐私、启动页签或备注，并同时调整「所属分组」或开关「Safari 扩展 / Userscripts 脚本」
 - **THEN** 草稿类字段 MUST 保留未保存状态、在名称为空或自定义区域缺失时拦截保存并禁用「启动浏览器」与「复制环境」；即时生效项（所属分组、Safari 扩展开关、Userscripts 脚本启停）MUST 立即生效并同步侧边栏计数，且绝不清空或覆盖未保存的表单草稿
+
+#### Scenario: 存在未保存草稿时外部迁移代理或订阅引用
+- **WHEN** 用户正在编辑某环境的名称或备注（尚未保存），期间在代理与订阅工作台删除了该环境原绑定的代理或订阅并选择迁移到新出站
+- **THEN** 环境编辑器 MUST 保留用户未保存的草稿字段，同时将对应出站基准同步至迁移后的有效目标，不弹出误报冲突也不清空未保存输入
+
+#### Scenario: 保存环境时目标代理或订阅已被删除
+- **WHEN** 用户环境草稿仍指向已被外部删除的 `proxyID` 或 `subscriptionID` 并点击保存
+- **THEN** 系统 MUST 在落盘前以 Fail-Closed 拦截并提示所选代理或订阅已不存在，绝不写入悬空引用
 
 ### Requirement: Dedicated Extension Workspace Symmetric with Network Resources
 管理器 SHALL 在侧边栏底部以单行 4 图标分组停靠栏提供独立「Safari 扩展中心」入口（与「代理与订阅」并排），并在「已安装」分页采用宽屏（`>= 800pt`）双栏 Master-Detail Inspector 布局（窄屏平滑折叠）承载 Safari 原生扩展筛选、全局启用、权限摘要、无嵌套滚动的 Userscripts 三层全局策略面板、按环境分组批量编排、原地升级与安全卸载，不再展示 Chromium 兼容体检或受限告警。

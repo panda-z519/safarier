@@ -130,6 +130,57 @@ struct ProfileEditorValues: Equatable {
         return profile
     }
 
+    /// 当前表单草稿对应的强类型出站（尚未选完代理或节点时返回 `nil`）。
+    var draftOutbound: Profile.Outbound? {
+        switch outboundKind {
+        case .custom:
+            return .customSingbox(customJSON)
+        case .direct:
+            return .direct(
+                bypassSystemProxy: bypassSystemProxy,
+                localInterface: bypassSystemProxy ? localNetworkInterface?.normalized : nil
+            )
+        case .proxy:
+            return proxyID.map(Profile.Outbound.proxy)
+        case .node:
+            guard let subscriptionID, let nodeName else { return nil }
+            return .subscriptionNode(subscriptionID: subscriptionID, nodeName: nodeName)
+        }
+    }
+
+    /// 仅同步外部迁移后的出站字段（及解绑切回直连时伴随清零的跟随代理语言/时区），保留用户草稿里的其余未保存字段。
+    mutating func applyOutbound(from profile: Profile, syncClearedFollowRegionFrom old: Profile) {
+        switch profile.outbound {
+        case .customSingbox(let json):
+            outboundKind = .custom
+            customJSON = json
+            bypassSystemProxy = false
+            localNetworkInterface = nil
+        case .subscriptionNode:
+            outboundKind = .node
+            bypassSystemProxy = false
+            localNetworkInterface = nil
+        case .proxy:
+            outboundKind = .proxy
+            bypassSystemProxy = false
+            localNetworkInterface = nil
+        case .direct(let bypass, let localInterface):
+            outboundKind = .direct
+            bypassSystemProxy = bypass
+            localNetworkInterface = bypass ? localInterface : nil
+        }
+        proxyID = profile.proxyID
+        subscriptionID = profile.subscriptionID
+        nodeName = profile.nodeName
+
+        if old.followProxyLanguages, !profile.followProxyLanguages, languageSource == .proxy {
+            languageSource = languages.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .system : .custom
+        }
+        if old.followProxyTimeZone, !profile.followProxyTimeZone, timeZoneSource == .proxy {
+            timeZoneSource = timeZone.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .system : .custom
+        }
+    }
+
     /// 套用强风控注册 / 支付验证兼容配置（如甲骨文云注册、3DS 绑卡验证）：
     /// - 新建环境时将临时无痕自动切为洁净持久环境以避开无痕存储检测（编辑已有环境保持原模式不变）；
     /// - 关闭高级隐私保护（afp）与智能防跟踪（ITP），保留 Safari 专有接口、引擎时区与字体白名单；
@@ -208,19 +259,69 @@ final class ProfileEditorState: ObservableObject {
     func receive(_ profile: Profile) {
         guard !isSaving, profile != original else { return }
         if hasChanges {
-            // 若外部仅修改了 groupID（例如在侧边栏拖拽换组或详情页快捷切换分组），同步基准而不打断未保存草稿。
-            if var currentOriginal = original {
-                var compared = profile
-                compared.groupID = currentOriginal.groupID
-                if compared == currentOriginal {
-                    currentOriginal.groupID = profile.groupID
-                    original = currentOriginal
-                    values.groupID = profile.groupID
+            guard var currentOriginal = original else { return }
+            // 1) 若外部仅修改了 groupID（例如在侧边栏拖拽换组或详情页快捷切换分组），同步基准而不打断未保存草稿。
+            var groupCompared = profile
+            groupCompared.groupID = currentOriginal.groupID
+            if groupCompared == currentOriginal {
+                currentOriginal.groupID = profile.groupID
+                original = currentOriginal
+                values.groupID = profile.groupID
+                return
+            }
+
+            // 2) 若外部仅修改了出站配置（例如在代理/订阅工作台删除资源后自动迁移或切回直连），
+            //    保留用户未保存的非出站草稿（名称、备注、语言、时区等），并按草稿出站状态精确同步。
+            if Self.onlyOutboundChanged(from: currentOriginal, to: profile) {
+                let draftMatchesOriginalOutbound = (values.draftOutbound == currentOriginal.outbound)
+                let draftStillReferencesRemovedOutbound = Self.draftReferencesRemovedOutbound(
+                    values: values,
+                    oldOriginal: currentOriginal,
+                    migratedProfile: profile
+                )
+                original = profile
+                if draftMatchesOriginalOutbound || draftStillReferencesRemovedOutbound {
+                    values.applyOutbound(from: profile, syncClearedFollowRegionFrom: currentOriginal)
                 }
             }
             return
         }
         reset(to: profile)
+    }
+
+    private static func onlyOutboundChanged(from old: Profile, to new: Profile) -> Bool {
+        guard new.outbound != old.outbound else { return false }
+        var compared = new
+        compared.setOutbound(old.outbound)
+        // 解绑切回直连时会同时关闭「跟随代理」语言和时区，视为同一次外部迁移的连带字段。
+        if case .direct(bypassSystemProxy: false, localInterface: nil) = new.outbound {
+            if old.followProxyLanguages && !new.followProxyLanguages {
+                compared.followProxyLanguages = old.followProxyLanguages
+            }
+            if old.followProxyTimeZone && !new.followProxyTimeZone {
+                compared.followProxyTimeZone = old.followProxyTimeZone
+            }
+        }
+        return compared == old
+    }
+
+    private static func draftReferencesRemovedOutbound(
+        values: ProfileEditorValues,
+        oldOriginal: Profile,
+        migratedProfile: Profile
+    ) -> Bool {
+        switch oldOriginal.outbound {
+        case .proxy(let oldProxyID):
+            return migratedProfile.proxyID != oldProxyID
+                && values.outboundKind == .proxy
+                && values.proxyID == oldProxyID
+        case .subscriptionNode(let oldSubscriptionID, _):
+            return migratedProfile.subscriptionID != oldSubscriptionID
+                && values.outboundKind == .node
+                && values.subscriptionID == oldSubscriptionID
+        case .direct, .customSingbox:
+            return false
+        }
     }
 
     func reset(to profile: Profile) {
