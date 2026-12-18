@@ -4,7 +4,7 @@
   <p><strong>The Native Safari Multi-Environment Browser for macOS</strong></p>
   <p>Run dozens of isolated accounts side-by-side — powered by Apple's real Safari engine, Safari Private Browsing protection, 34 authentic Mac hardware presets, and built-in global proxy routing.</p>
   <p>
-    <a href="https://github.com/panda-z519/safarier/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.23-0A84FF?style=flat-square" alt="Release v1.5.23" /></a>
+    <a href="https://github.com/panda-z519/safarier/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.24-0A84FF?style=flat-square" alt="Release v1.5.24" /></a>
     <a href="https://github.com/panda-z519/safarier/releases"><img src="https://img.shields.io/badge/Beta-v1.5.24--beta.1-FF9F0A?style=flat-square" alt="Beta v1.5.24-beta.1" /></a>
     <img src="https://img.shields.io/badge/macOS-14.0%2B-1d1d1f?style=flat-square&logo=apple" alt="macOS 14.0+" />
     <img src="https://img.shields.io/badge/Apple%20Silicon%20%26%20Intel-Universal-34C759?style=flat-square" alt="Universal" />
@@ -35,7 +35,7 @@ This fork tracks upstream [Cd1s/safarier](https://github.com/Cd1s/safarier), syn
 | **Pure Safari WebExtensions & 3-Layer Userscripts Sync** | Keeps extensions purely native to Safari without cross-browser compatibility issues: `WKWebExtension` offline import/upgrade, local Safari discovery, Extensions Hub, `safarier ext` CLI, and 3-layer Userscripts syncing (native Safari / global / per-profile). | Fork feature (not yet submitted) |
 | **Sidebar Profile Reordering & Grouping** | Keeps large profile lists organized: drag/context-menu reordering, collapsible color-tagged groups (ungrouping retains profiles), live group switching without draft loss, and CLI group display. | Fork feature (not yet submitted) |
 | **Window Undo (`⌘Z`) & Navigation Performance** | Prevents losing closed multi-tab windows and removes navigation stalls: restores full windows via `⌘Z` / `⇧⌘T` (keeping text undo priority), plus async history writes, lazy start page, differential address bar updates, and cached signature checks. | Open PR: [Cd1s/safarier#55](https://github.com/Cd1s/safarier/pull/55) |
-| **Consolidated Proxy Keychain & One-Click Unbind Delete** | Cuts repeated Keychain prompts across upgrades/proxies and eases deleting referenced proxies: consolidates standalone proxy credentials, lists referencing profiles/chains with one-click unbind & delete, and keeps adjacent focus. | Fork fix & enhancement |
+| **Consolidated Proxy Keychain & Proxy/Subscription Management Overhaul** | Cuts repeated Keychain prompts across upgrades/proxies and hardens proxy/subscription workflows: consolidates standalone proxy credentials, adds multi-line batch proxy import with preview-consistent atomic saving, safe deletion with default profile migration, searchable keyboard-navigable proxy/node pickers, credential redaction, and concurrency mutex/rollback protection. | Fork fix & enhancement |
 | **Native Manager Polish & Fork Update Channel** | Reduces tab-hopping and custom-skin overhead: restores single-page grouped forms and classic 3-way appearance (System / Light / Dark) with 4 sidebar styles, live search, dedicated workbenches, full-row startup-tab drag, and fork updates/Cask. | Fork enhancement |
 | **Reliable In-App Update & Language Relaunch** | Prevents duplicate processes when sheets block exit: dismisses modals before quitting, waits for old PID exit before relaunching, forwards `SAFARIER_HOME` & language, and fixes startup lock races. | Fork fix |
 | **GitHub Actions Tag-Based Releases** | Automatically builds and publishes Apple Silicon, Intel, and Universal zips with SHA-256 checksums on `vX.Y.Z` Stable or `vX.Y.Z-(beta|rc).N` Pre-release tags (or manual dispatch), marking previews as Pre-release and skipping Homebrew Cask updates. | Fork release automation |
@@ -89,9 +89,9 @@ Choose the package for your Mac from [GitHub Releases](https://github.com/panda-
 
 | Edition | Recommended For | Download Package |
 |---|---|---|
-| **Apple Silicon** | Mac with **Apple Silicon** chip | [**`Safarier-v1.5.23-macOS-arm64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
-| **Intel** | Intel-based Mac | [**`Safarier-v1.5.23-macOS-x86_64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
-| **Universal** | Works on both Apple Silicon & Intel Macs | [**`Safarier-v1.5.23-macOS-universal.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Apple Silicon** | Mac with **Apple Silicon** chip | [**`Safarier-v1.5.24-macOS-arm64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Intel** | Intel-based Mac | [**`Safarier-v1.5.24-macOS-x86_64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Universal** | Works on both Apple Silicon & Intel Macs | [**`Safarier-v1.5.24-macOS-universal.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
 
 1. Unzip the downloaded file and drag **`Safarier.app`** into your **`Applications`** folder.
 2. If macOS prompts that the app cannot be verified on first launch, run this single command in Terminal:

@@ -4,7 +4,7 @@
   <p><strong>专为 macOS 打造的原生 Safari 多环境指纹浏览器</strong></p>
   <p>基于 Apple 真 Safari 内核与 Safari 无痕隐私护盾构建 — 支持多账号独立沙盒、34 款真实 Mac 机型模拟、语言时区自动跟随代理、内置全协议订阅引擎。</p>
   <p>
-    <a href="https://github.com/panda-z519/safarier/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.23-0A84FF?style=flat-square" alt="Release v1.5.23" /></a>
+    <a href="https://github.com/panda-z519/safarier/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.24-0A84FF?style=flat-square" alt="Release v1.5.24" /></a>
     <a href="https://github.com/panda-z519/safarier/releases"><img src="https://img.shields.io/badge/Beta-v1.5.24--beta.1-FF9F0A?style=flat-square" alt="Beta v1.5.24-beta.1" /></a>
     <img src="https://img.shields.io/badge/macOS-14.0%2B-1d1d1f?style=flat-square&logo=apple" alt="macOS 14.0+" />
     <img src="https://img.shields.io/badge/Apple%20Silicon%20%26%20Intel-Universal-34C759?style=flat-square" alt="Universal" />
@@ -35,7 +35,7 @@
 | **纯 Safari 原生扩展与 Userscripts 同步** | 坚持克制的原生 Safari 体验并避开跨浏览器兼容坑：基于公开 `WKWebExtension` 支持离线导入/升级、本机 Safari 扩展发现、双栏扩展中心与 `safarier ext` CLI；内置 Userscripts 三层同步（原生 Safari / 全局 / 单环境）。 | 本 Fork 新增（暂未提 PR） |
 | **侧边栏环境拖拽排序与分组管理** | 方便多账号归类与查找：支持拖拽或右键排序，新建/折叠/解散带色标分组（解散保留环境），详情页无冲突即时换组，CLI 同步展示分组列。 | 本 Fork 新增（暂未提 PR） |
 | **多窗口 `⌘Z` 整窗还原与性能优化** | 防止误关整窗丢标签并消除打开网页卡顿：支持 `⌘Z` / `⇧⌘T` 按原序整窗还原（优先保留文本撤销），并优化历史异步落盘、起始页懒加载、地址栏差分刷新与签名核验缓存。 | 已提交：[Cd1s/safarier#55](https://github.com/Cd1s/safarier/pull/55)（待合并） |
-| **代理钥匙串聚合与一键解绑删除** | 减少多代理/升级时的钥匙串反复弹窗，解决被引用代理难删除的问题：聚合独立代理凭据；删除占用代理时列出全部占用方并支持一键解绑，删后停驻相邻项。 | 本 Fork 修复与优化 |
+| **代理钥匙串聚合与代理/订阅管理重构加固** | 减少多代理/升级时的钥匙串反复弹窗并全面重构代理与订阅管理：支持多行代理批量导入（预览编号一致与原子落盘）、删除时默认迁移关联环境、带搜索筛选与键盘导航的代理/节点选择器、全链路凭据/诊断脱敏及订阅并发互斥回滚。 | 本 Fork 修复与优化 |
 | **管理器原生体验精修与自有更新源** | 减少切页与皮肤维护负担：回归单页纵向分组表单与 macOS 三档外观（跟随系统/浅色/深色），保留 4 种侧边栏风格、实时搜索、独立代理/扩展工作台与启动页签整行拖拽；更新源与 Cask 指向本仓库。 | 本 Fork 增量优化 |
 | **应用内更新与语言重启稳定化** | 避免弹窗拦截退出导致旧进程双开：重启前摘除阻塞弹窗并等待旧进程退出后再拉起新版，透传工作目录与界面语言，修复启动期抢锁竞态。 | 本 Fork 修复 |
 | **GitHub Actions 自动打包发布** | 推送 `vX.Y.Z` 正式版或 `vX.Y.Z-beta.N` / `vX.Y.Z-rc.N` 预发布标签（或手动触发）自动构建 Apple Silicon / Intel / Universal 安装包与 SHA-256 校验，预发布自动标记 Pre-release 并跳过 Homebrew Cask 更新。 | 仅本 Fork 发版使用 |
@@ -89,9 +89,9 @@ Cask 会自动选择 Apple Silicon 或 Intel 版本，后续用 `brew upgrade --
 
 | 版本 | 适用电脑 | 下载安装包 |
 |---|---|---|
-| **Apple Silicon 版** | 搭载 **Apple Silicon** 芯片的 Mac | [**`Safarier-v1.5.23-macOS-arm64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
-| **Intel 版** | 搭载 **Intel** 处理器的 Mac | [**`Safarier-v1.5.23-macOS-x86_64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
-| **Universal 通用版** | 双架构合一（Apple Silicon 与 Intel 通用） | [**`Safarier-v1.5.23-macOS-universal.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Apple Silicon 版** | 搭载 **Apple Silicon** 芯片的 Mac | [**`Safarier-v1.5.24-macOS-arm64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Intel 版** | 搭载 **Intel** 处理器的 Mac | [**`Safarier-v1.5.24-macOS-x86_64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Universal 通用版** | 双架构合一（Apple Silicon 与 Intel 通用） | [**`Safarier-v1.5.24-macOS-universal.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
 
 1. 解压下载的压缩包，将 **`Safarier.app`** 拖入「**应用程序**」（`/Applications`）文件夹。
 2. 首次打开如果系统弹出安全提示，在「终端」粘贴运行这一行命令即可正常打开：
