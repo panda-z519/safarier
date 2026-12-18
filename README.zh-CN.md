@@ -30,7 +30,7 @@
 |---|---|---|
 | **外部应用自定义协议确认跳转** | 解决网页通过 `claude://`、`mailto:`、`zoommtg://` 等外部协议回调本机桌面端报错的问题：拦截主框架/iframe/新窗口及扩展弹窗的外部协议跳转，弹出含环境隔离提示的原生确认 Sheet，经确认后交由系统打开对应应用。 | 已提交：[Cd1s/safarier#64](https://github.com/Cd1s/safarier/pull/64)（待合并） |
 | **双更新通道（正式版 / 测试版）与自动转正** | 同一 `Safarier.app` 内置「正式版（推荐）」与「包含测试版（Beta）」双通道切换，遵循 SemVer 2.0.0 预发布排序：首次从正式版切入测试版前自动创建 `0700`/`0600` 配置快照，测试功能合入主干发布正式版后自动无缝升级转正；Homebrew Cask 始终仅跟随正式版。 | 已整理 PR 分支（`feat/update-channel-prerelease`） |
-| **外接扩展市场（Beta 测试版通道）** | 在独立测试版 `v1.5.25-beta.1` 提供外接扩展市场与在线源抢先体验；正式版保持克制的纯 Safari 原生扩展体验，待测试版稳定后再合入正式版。 | Beta 测试版通道（Pre-release） |
+| **外接扩展市场（Beta 测试版通道）** | 在独立测试版 `v1.5.25-beta.2` 提供外接扩展市场与在线源抢先体验；正式版保持克制的纯 Safari 原生扩展体验，待测试版稳定后再合入正式版。 | Beta 测试版通道（Pre-release） |
 | **直连指定物理网卡、DNS 探活与公网 IP** | 为申请甲骨文云等强风控场景隔离电脑主网与手机热点：支持按网卡锁定副网卡直连、启动前 DNS 探活与 `localhost` 放行、公网出口 IP 展示、Clash TUN WebRTC 提醒与 `--local-interface`（离线 Fail-Closed）。 | 已提交：[Cd1s/safarier#58](https://github.com/Cd1s/safarier/pull/58)（待合并） |
 | **纯 Safari 原生扩展与 Userscripts 同步** | 坚持克制的原生 Safari 体验并避开跨浏览器兼容坑：基于公开 `WKWebExtension` 支持离线导入/升级、本机 Safari 扩展发现、双栏扩展中心与 `safarier ext` CLI；内置 Userscripts 三层同步（原生 Safari / 全局 / 单环境）。 | 本 Fork 新增（暂未提 PR） |
 | **侧边栏环境拖拽排序与分组管理** | 方便多账号归类与查找：支持拖拽或右键排序，新建/折叠/解散带色标分组（解散保留环境），详情页无冲突即时换组，CLI 同步展示分组列。 | 本 Fork 新增（暂未提 PR） |
@@ -106,7 +106,7 @@ Cask 会自动选择 Apple Silicon 或 Intel 版本，后续用 `brew upgrade --
 从 `v1.5.21` 起，同一个 `Safarier.app` 支持应用内切换双更新通道，无需安装两套独立软件：
 
 - **切换入口**：菜单栏 **Safarier → 更新通道**，或管理器右上角菜单 → **更新通道**，可在 **正式版（推荐）** 与 **包含测试版（Beta）** 之间随时切换。
-- **测试版抢先功能**：当前测试版 [**`v1.5.25-beta.1`**](https://github.com/panda-z519/safarier/releases/tag/v1.5.25-beta.1) 额外提供 **外接扩展市场** 抢先体验；正式版保持纯 Safari 原生扩展体验。
+- **测试版抢先功能**：当前测试版 [**`v1.5.25-beta.2`**](https://github.com/panda-z519/safarier/releases/tag/v1.5.25-beta.1) 额外提供 **外接扩展市场** 抢先体验；正式版保持纯 Safari 原生扩展体验。
 - **自动备份与稳定转正**：首次从正式版升级到测试版前，应用会自动对当前工作区配置文件创建 `0700`/`0600` 权限快照；后续即使切回「正式版」也不会强行降级，待对应正式版（如 `v1.5.25`）发布后将自动原地升级转正。Homebrew Cask 始终只跟踪正式版。
 
 ---
