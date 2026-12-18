@@ -580,6 +580,13 @@ struct StrictSignupAuditSheet: View {
         StrictSignupPreflightAuditor.audit(auditInput)
     }
 
+    private var selectedSubscriptionNode: SubscriptionNode? {
+        guard let subID = editor.values.subscriptionID,
+              let name = editor.values.nodeName,
+              let sub = model.subscription(subID) else { return nil }
+        return sub.nodes.first { $0.name == name }
+    }
+
     private var canProbeLiveGeo: Bool {
         switch editor.values.outboundKind {
         case .direct:
@@ -589,9 +596,11 @@ struct StrictSignupAuditSheet: View {
                 pinned: editor.values.localNetworkInterface
             ).onlineService != nil
         case .proxy:
-            guard let proxy = editor.values.proxyID.flatMap(model.proxy) else { return false }
-            return proxy.upstream == nil
-        case .node, .custom:
+            return editor.values.proxyID.flatMap(model.proxy) != nil
+        case .node:
+            guard let node = selectedSubscriptionNode else { return false }
+            return (try? node.validateForRuntime()) != nil
+        case .custom:
             return false
         }
     }
@@ -608,15 +617,22 @@ struct StrictSignupAuditSheet: View {
             }
             return nil
         case .proxy:
-            guard let proxy = editor.values.proxyID.flatMap(model.proxy) else {
+            guard editor.values.proxyID.flatMap(model.proxy) != nil else {
                 return L10n.text("请先选择一个独立代理后再实测出口地理。")
             }
-            if proxy.upstream != nil {
-                return L10n.text("含前置链路的两跳代理需启动 sing-box；建议直接将语言和时区设为「跟随出口」，启动时会自动探测对齐。")
-            }
             return nil
-        case .node, .custom:
-            return L10n.text("订阅节点与高级 JSON 出站需启动 sing-box；建议直接将语言和时区设为「跟随出口」，启动时会自动探测对齐。")
+        case .node:
+            guard let node = selectedSubscriptionNode else {
+                return L10n.text("请先选择一个订阅节点后再实测出口地理。")
+            }
+            do {
+                try node.validateForRuntime()
+                return nil
+            } catch {
+                return DisplayText.describe(error)
+            }
+        case .custom:
+            return L10n.text("高级 JSON 出站暂不支持体检内直测；建议将语言和时区设为「跟随出口」，启动时会自动探测对齐。")
         }
     }
 
@@ -719,7 +735,7 @@ struct StrictSignupAuditSheet: View {
                             .foregroundStyle(palette.secondaryText)
                             .fixedSize(horizontal: false, vertical: true)
                     } else {
-                        Text("按需通过当前物理网卡或独立代理实测真实出口国家与时区，验证是否与浏览器语言、时区一致。")
+                        Text("按需通过当前物理网卡、独立代理（含两跳）或订阅节点实测真实出口国家与时区，验证是否与浏览器语言、时区一致。")
                             .font(.caption)
                             .foregroundStyle(palette.secondaryText)
                             .fixedSize(horizontal: false, vertical: true)
@@ -881,34 +897,229 @@ struct StrictSignupAuditSheet: View {
             return
         }
 
-        if values.outboundKind == .proxy, let proxy = values.proxyID.flatMap(model.proxy), proxy.upstream == nil {
-            let password = (try? model.credentials.password(forKey: proxy.credentialKey)) ?? nil
+        if values.outboundKind == .proxy, let proxy = values.proxyID.flatMap(model.proxy) {
+            if proxy.upstream == nil {
+                // 单跳独立代理：遵循宿主机 VPN 策略；需绕过活跃 TUN 时走临时沙盒 sing-box 绑定物理网卡，无物理网卡时 Fail-Closed。
+                let credentials = model.credentials
+                let policy = model.hostVPNPolicy
+                let snapshotProvider = model.localNetworkSnapshotProvider
+                probeTask = Task {
+                    let outcome: Result<ProxyGeoResult?, Error> = await CooperativePoolOffloader.run(
+                        on: CooperativePoolOffloader.userInitiatedQueue
+                    ) { isCancelled in
+                        do {
+                            guard !isCancelled() else { return .success(nil) }
+                            let plan = try HostVPNUnderlayPlanner.plan(
+                                forSingleHopProxy: proxy,
+                                policy: policy,
+                                snapshotProvider: snapshotProvider
+                            )
+                            guard !isCancelled() else { return .success(nil) }
+                            // 无认证代理绝不触碰 macOS 钥匙串，避免 ad-hoc 构建弹窗。
+                            let password: String?
+                            if proxy.username?.isEmpty == false {
+                                password = try credentials.password(forKey: proxy.credentialKey)
+                                if password == nil { throw ProxyConnectionError.missingPassword }
+                            } else {
+                                password = nil
+                            }
+                            guard !isCancelled() else { return .success(nil) }
+                            if let underlay = plan.underlay {
+                                let dir = FileManager.default.temporaryDirectory
+                                    .appendingPathComponent("safarier-audit-single-geo-\(UUID().uuidString)", isDirectory: true)
+                                try FileManager.default.createDirectory(
+                                    at: dir,
+                                    withIntermediateDirectories: true,
+                                    attributes: [.posixPermissions: 0o700]
+                                )
+                                let manager = SingboxProcessManager(stateDirectory: dir)
+                                let probeID = UUID()
+                                defer {
+                                    try? manager.stop(profileID: probeID)
+                                    manager.stopAll()
+                                    try? FileManager.default.removeItem(at: dir)
+                                }
+                                guard !isCancelled() else { return .success(nil) }
+                                try manager.start(profileID: probeID, proxy: proxy, password: password, underlay: underlay)
+                                let localPort = try manager.waitUntilReady(profileID: probeID, isCancelled: isCancelled)
+                                let localProxy = ProxySettings(name: proxy.name, kind: .socks5, host: "127.0.0.1", port: localPort)
+                                return .success(ProxyGeoResolver.resolve(
+                                    proxy: localProxy,
+                                    password: nil,
+                                    nodeHint: nil,
+                                    timeout: 6,
+                                    isCancelled: isCancelled
+                                ))
+                            } else {
+                                return .success(ProxyGeoResolver.resolve(
+                                    proxy: proxy,
+                                    password: password,
+                                    nodeHint: nil,
+                                    timeout: 5,
+                                    isCancelled: isCancelled
+                                ))
+                            }
+                        } catch {
+                            return .failure(error)
+                        }
+                    }
+                    guard !Task.isCancelled else { return }
+                    isProbingGeo = false
+                    switch outcome {
+                    case .success(let result?):
+                        // 仅采信真实经代理联网查到的 .lookup 结果，绝不把离线代理回退的 .nameHint 名称猜测当成实测通过。
+                        if case .lookup = result.source {
+                            liveGeo = LiveExitGeoSnapshot(
+                                exitIP: nil,
+                                countryCode: result.countryCode,
+                                languages: result.languages,
+                                timeZoneIdentifier: result.timeZoneIdentifier,
+                                sourceLabel: proxy.name
+                            )
+                        } else {
+                            probeMessage = L10n.text("经代理「%@」探测出口地理失败，请先确认代理连通性。", proxy.name)
+                        }
+                    case .success(nil):
+                        probeMessage = L10n.text("经代理「%@」探测出口地理失败，请先确认代理连通性。", proxy.name)
+                    case .failure(let error):
+                        probeMessage = DisplayText.describe(error)
+                    }
+                }
+                return
+            }
+
+            // 两跳独立代理：经临时沙盒 sing-box 实测真实出口国家与时区，结束后立即销毁。
+            let workspace = model.workspace
+            let credentials = model.credentials
+            let policy = model.hostVPNPolicy
+            let snapshotProvider = model.localNetworkSnapshotProvider
             probeTask = Task {
-                let result = await CooperativePoolOffloader.run(
+                let outcome: Result<ProxyGeoResult?, Error> = await CooperativePoolOffloader.run(
                     on: CooperativePoolOffloader.userInitiatedQueue
-                ) { isCancelled -> ProxyGeoResult? in
-                    guard !isCancelled() else { return nil }
-                    return ProxyGeoResolver.resolve(
-                        proxy: proxy,
-                        password: password,
-                        nodeHint: nil,
-                        timeout: 5,
-                        isCancelled: isCancelled
-                    )
+                ) { isCancelled in
+                    do {
+                        guard !isCancelled(),
+                              let chain = try ProxyChainBuilder.resolve(proxy, in: workspace, credentials: credentials) else {
+                            return .success(nil)
+                        }
+                        let plan = try HostVPNUnderlayPlanner.plan(
+                            forChain: chain,
+                            policy: policy,
+                            snapshotProvider: snapshotProvider
+                        )
+                        let dir = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("safarier-audit-geo-\(UUID().uuidString)", isDirectory: true)
+                        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                        let manager = SingboxProcessManager(stateDirectory: dir)
+                        let probeID = UUID()
+                        defer {
+                            try? manager.stop(profileID: probeID)
+                            manager.stopAll()
+                            try? FileManager.default.removeItem(at: dir)
+                        }
+                        guard !isCancelled() else { return .success(nil) }
+                        try manager.start(
+                            profileID: probeID,
+                            chain: chain,
+                            underlay: plan.underlay,
+                            isCancelled: isCancelled
+                        )
+                        let localPort = try manager.waitUntilReady(profileID: probeID, isCancelled: isCancelled)
+                        let localProxy = ProxySettings(name: proxy.name, kind: .socks5, host: "127.0.0.1", port: localPort)
+                        return .success(ProxyGeoResolver.resolve(
+                            proxy: localProxy,
+                            password: nil,
+                            nodeHint: nil,
+                            timeout: 6,
+                            isCancelled: isCancelled
+                        ))
+                    } catch {
+                        return .failure(error)
+                    }
                 }
                 guard !Task.isCancelled else { return }
                 isProbingGeo = false
-                // 仅采信真实经代理联网查到的 .lookup 结果，绝不把离线代理回退的 .nameHint 名称猜测当成实测通过。
-                if let result, case .lookup = result.source {
-                    liveGeo = LiveExitGeoSnapshot(
-                        exitIP: nil,
-                        countryCode: result.countryCode,
-                        languages: result.languages,
-                        timeZoneIdentifier: result.timeZoneIdentifier,
-                        sourceLabel: proxy.name
-                    )
-                } else {
-                    probeMessage = L10n.text("经代理「%@」探测出口地理失败，请先确认代理连通性。", proxy.name)
+                switch outcome {
+                case .success(let result?):
+                    if case .lookup = result.source {
+                        liveGeo = LiveExitGeoSnapshot(
+                            exitIP: nil,
+                            countryCode: result.countryCode,
+                            languages: result.languages,
+                            timeZoneIdentifier: result.timeZoneIdentifier,
+                            sourceLabel: proxy.name
+                        )
+                    } else {
+                        probeMessage = L10n.text("经两跳代理「%@」探测出口地理失败，请先确认链路连通性。", proxy.name)
+                    }
+                case .success(nil):
+                    probeMessage = L10n.text("经两跳代理「%@」探测出口地理失败，请先确认链路连通性。", proxy.name)
+                case .failure(let error):
+                    probeMessage = DisplayText.describe(error)
+                }
+            }
+            return
+        }
+
+        if values.outboundKind == .node, let node = selectedSubscriptionNode {
+            let policy = model.hostVPNPolicy
+            let snapshotProvider = model.localNetworkSnapshotProvider
+            probeTask = Task {
+                let outcome: Result<ProxyGeoResult?, Error> = await CooperativePoolOffloader.run(
+                    on: CooperativePoolOffloader.userInitiatedQueue
+                ) { isCancelled in
+                    do {
+                        guard !isCancelled() else { return .success(nil) }
+                        try node.validateForRuntime()
+                        let plan = try HostVPNUnderlayPlanner.plan(
+                            forNode: node,
+                            policy: policy,
+                            snapshotProvider: snapshotProvider
+                        )
+                        let dir = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("safarier-audit-node-geo-\(UUID().uuidString)", isDirectory: true)
+                        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                        let manager = SingboxProcessManager(stateDirectory: dir)
+                        let probeID = UUID()
+                        defer {
+                            try? manager.stop(profileID: probeID)
+                            manager.stopAll()
+                            try? FileManager.default.removeItem(at: dir)
+                        }
+                        guard !isCancelled() else { return .success(nil) }
+                        try manager.start(profileID: probeID, node: node, underlay: plan.underlay)
+                        let localPort = try manager.waitUntilReady(profileID: probeID, isCancelled: isCancelled)
+                        let localProxy = ProxySettings(name: node.name, kind: .socks5, host: "127.0.0.1", port: localPort)
+                        return .success(ProxyGeoResolver.resolve(
+                            proxy: localProxy,
+                            password: nil,
+                            nodeHint: nil,
+                            timeout: 6,
+                            isCancelled: isCancelled
+                        ))
+                    } catch {
+                        return .failure(error)
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                isProbingGeo = false
+                switch outcome {
+                case .success(let result?):
+                    if case .lookup = result.source {
+                        liveGeo = LiveExitGeoSnapshot(
+                            exitIP: nil,
+                            countryCode: result.countryCode,
+                            languages: result.languages,
+                            timeZoneIdentifier: result.timeZoneIdentifier,
+                            sourceLabel: node.name
+                        )
+                    } else {
+                        probeMessage = L10n.text("经节点「%@」探测出口地理失败，请先确认节点连通性。", node.name)
+                    }
+                case .success(nil):
+                    probeMessage = L10n.text("经节点「%@」探测出口地理失败，请先确认节点连通性。", node.name)
+                case .failure(let error):
+                    probeMessage = DisplayText.describe(error)
                 }
             }
             return

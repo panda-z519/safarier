@@ -46,6 +46,8 @@ struct SafarierAppView: View {
                     case .editGroup(let group): ProfileGroupEditorSheet(model: model, original: group)
                     case .newSubscription: SubscriptionEditorView(model: model)
                     case .renameSubscription(let subscription): SubscriptionRenameView(model: model, subscription: subscription)
+                    case .editSubscriptionSource(let subscription): SubscriptionSourceEditorView(model: model, subscription: subscription)
+                    case .deleteSubscription(let subscription): SubscriptionDeletionSheet(model: model, subscription: subscription)
                     case .newProxy: ProxyEditorView(model: model, original: nil)
                     case .editProxy(let proxy): ProxyEditorView(model: model, original: proxy)
                     case .deleteProxy(let proxy): ProxyDeletionSheet(model: model, proxy: proxy)
@@ -155,7 +157,6 @@ struct SafarierAppView: View {
         case .deleteProfile(let profile): return L10n.text("删除环境「%@」？", profile.name)
         case .purgeProfile(let profile): return L10n.text("清理「%@」的沙盒数据？", profile.name)
         case .dissolveGroup(let group): return L10n.text("解散分组「%@」？", group.name)
-        case .deleteSubscription(let subscription): return L10n.text("删除订阅「%@」？", subscription.name)
         case nil: return ""
         }
     }
@@ -174,8 +175,6 @@ struct SafarierAppView: View {
             Button("清理", role: .destructive) { model.purgeData(profile) }
         case .dissolveGroup(let group):
             Button("解散分组", role: .destructive) { model.dissolveGroup(group) }
-        case .deleteSubscription(let subscription):
-            Button("删除", role: .destructive) { model.delete(subscription) }
         }
         Button("取消", role: .cancel) {}
     }
@@ -190,8 +189,6 @@ struct SafarierAppView: View {
             return Text("会删除这个环境的 Cookie、登录状态、本地存储和缓存，环境配置保留。此操作不能撤销。")
         case .dissolveGroup:
             return Text("仅删除分组本身，组内所有环境及网站数据都会安全保留并移回「未分组」。")
-        case .deleteSubscription:
-            return Text("只删除本地保存的订阅链接和节点缓存。")
         }
     }
 }
@@ -405,6 +402,8 @@ struct ProtocolBadge: View {
         let color = DisplayText.nodeColor(type)
         Text(DisplayText.nodeType(type))
             .font(.caption.weight(.semibold))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 6)
             .padding(.vertical, 1)
             .foregroundStyle(color)

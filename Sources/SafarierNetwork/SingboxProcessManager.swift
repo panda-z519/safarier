@@ -217,17 +217,15 @@ public final class SingboxProcessManager: @unchecked Sendable {
     }
 
     @discardableResult
-    public func start(profileID: UUID, chain: ResolvedProxyChain, underlay: SingboxUnderlay? = nil) throws -> Int32 {
-        try start(profileID: profileID, chain: chain, underlay: underlay, isCancelled: { Task.isCancelled })
-    }
-
-    @discardableResult
-    func start(
+    public func start(
         profileID: UUID,
         chain: ResolvedProxyChain,
         underlay: SingboxUnderlay? = nil,
-        isCancelled: () -> Bool
+        isCancelled: () -> Bool = { Task.isCancelled }
     ) throws -> Int32 {
+        if isCancelled() || Task.isCancelled {
+            throw CancellationError()
+        }
         if case .node(let node) = chain.upstream, node.type == .mieru {
             guard !isRunning(profileID: profileID) else { throw SingboxProcessError.alreadyRunning(profileID) }
             stopPreviousBridge(profileID: profileID)
@@ -238,6 +236,9 @@ public final class SingboxProcessManager: @unchecked Sendable {
             do {
                 try bridge.startMieru(profileID: profileID, node: node)
                 let bridgePort = try bridge.waitUntilReady(profileID: profileID, isCancelled: isCancelled)
+                if isCancelled() || Task.isCancelled {
+                    throw CancellationError()
+                }
                 let pid = try start(profileID: profileID, reapMieru: false) {
                     try SingboxConfigBuilder.makeConfiguration(inboundPort: port(for: profileID), outbound: chain.exit,
                         upstream: ["type": .string("socks"), "server": .string("127.0.0.1"),

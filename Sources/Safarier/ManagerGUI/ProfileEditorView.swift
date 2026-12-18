@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import SafarierCore
 import SafarierNetwork
 
@@ -21,6 +22,7 @@ struct ProfileEditorView: View {
 
     @ObservedObject var model: ManagerModel
     private let inline: Bool
+    @State private var initialModalValues: ProfileEditorValues
     @StateObject private var editor: ProfileEditorState
     private var original: Profile? { editor.original }
 
@@ -28,9 +30,15 @@ struct ProfileEditorView: View {
     @Environment(\.managerAppearancePalette) private var palette
     @AppStorage(ManagerSidebarStyle.defaultsKey) private var sidebarStyleRaw = ManagerSidebarStyle.defaultStyle.rawValue
     @AppStorage(ManagerColorTheme.defaultsKey) private var colorThemeRaw = ManagerColorTheme.defaultTheme.rawValue
+    @State private var showProxyPicker = false
     @State private var showNodePicker = false
+    @State private var showInlineNewProxy = false
+    @State private var showInlineNewSubscription = false
     @State private var showStrictSignupAudit = false
     @State private var strictSignupFeedback: String?
+    /// 仅记录新建环境因切换出站被自动设为 `.proxy` 的标记，便于切回直连时对称还原。
+    @State private var autoEnabledFollowProxyLanguage = false
+    @State private var autoEnabledFollowProxyTimeZone = false
 
     private static let languagePresets: [(title: String, value: String)] = [
         ("英语（美国）", "en-US, en"),
@@ -49,11 +57,17 @@ struct ProfileEditorView: View {
     init(model: ManagerModel, original: Profile?, inline: Bool = false, defaultGroupID: UUID? = nil) {
         self.model = model
         self.inline = inline
+        _initialModalValues = State(initialValue: ProfileEditorValues(original: original, defaultGroupID: defaultGroupID))
         if inline, let original {
             _editor = StateObject(wrappedValue: model.editor(for: original))
         } else {
             _editor = StateObject(wrappedValue: ProfileEditorState(original: original, defaultGroupID: defaultGroupID))
         }
+    }
+
+    private var hasUnsavedModalInput: Bool {
+        guard !inline else { return false }
+        return editor.values != initialModalValues
     }
 
     var body: some View {
@@ -71,6 +85,35 @@ struct ProfileEditorView: View {
                         .dismissOnOutsideClick()
                 }
             }
+            .sheet(isPresented: $showInlineNewProxy) {
+                ManagerAppearanceProvider(
+                    sidebarStyle: ManagerSidebarStyle.resolve(sidebarStyleRaw),
+                    colorTheme: ManagerColorTheme.resolve(colorThemeRaw)
+                ) {
+                    ProxyEditorView(
+                        model: model,
+                        original: nil,
+                        allowUpstream: true,
+                        selectSavedProxy: false
+                    ) { saved in
+                        editor.values.proxyID = saved.id
+                    }
+                    .dismissOnOutsideClick()
+                }
+            }
+            .sheet(isPresented: $showInlineNewSubscription) {
+                ManagerAppearanceProvider(
+                    sidebarStyle: ManagerSidebarStyle.resolve(sidebarStyleRaw),
+                    colorTheme: ManagerColorTheme.resolve(colorThemeRaw)
+                ) {
+                    SubscriptionEditorView(model: model, selectSavedSubscription: false) { saved in
+                        editor.values.subscriptionID = saved.id
+                        let runnableNodes = saved.nodes.filter { (try? $0.validateForRuntime()) != nil }
+                        editor.values.nodeName = runnableNodes.first?.name
+                    }
+                    .dismissOnOutsideClick()
+                }
+            }
     }
 
     private var baseContent: some View {
@@ -79,10 +122,10 @@ struct ProfileEditorView: View {
             Divider()
             footerBar
         }
-        .frame(width: inline ? nil : 580, height: inline ? nil : 600)
+        .frame(width: inline ? nil : 620, height: inline ? nil : 600)
         .disabled(editor.isSaving)
-        .interactiveDismissDisabled(editor.isSaving)
-        .outsideClickDismissDisabled(editor.isSaving)
+        .interactiveDismissDisabled(editor.isSaving || hasUnsavedModalInput)
+        .outsideClickDismissDisabled(editor.isSaving || hasUnsavedModalInput)
         .onChange(of: editor.values.subscriptionID) { handleSubscriptionChange() }
         .onChange(of: editor.values.outboundKind) { handleOutboundKindChange() }
         .onChange(of: editor.values.bypassSystemProxy) { handleBypassSystemProxyChange() }
@@ -150,27 +193,30 @@ struct ProfileEditorView: View {
             Spacer(minLength: 0)
             if editor.isSaving { ProgressView().controlSize(.small) }
             if inline, let original {
-                if editor.hasChanges { Text("未保存的修改").foregroundStyle(.secondary) }
+                if editor.hasChanges { Text("未保存的修改").foregroundStyle(.secondary).lineLimit(1) }
                 Button("还原") {
                     strictSignupFeedback = nil
                     editor.reset(to: model.profile(original.id) ?? original)
                 }
+                .fixedSize(horizontal: true, vertical: false)
                 .disabled(!editor.hasChanges && editor.errorText == nil)
             } else {
                 Button("取消", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             Button(original == nil ? L10n.text("创建") : L10n.text("保存")) { save() }
                 .keyboardShortcut(.defaultAction)
+                .fixedSize(horizontal: true, vertical: false)
                 .disabled(editor.values.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (inline && !editor.hasChanges))
         }
         .padding(16)
     }
 
     private func handleSubscriptionChange() {
-        // 单节点订阅直接选中；多节点订阅保留仍然有效的原选择。
+        // 单节点订阅仅在该节点可运行时自动选中，否则保持未选中；多节点订阅保留仍然有效的原选择。
         if let nodes = selectedSubscription?.nodes, nodes.count == 1 {
-            editor.values.nodeName = nodes[0].name
+            editor.values.nodeName = (try? nodes[0].validateForRuntime()) != nil ? nodes[0].name : nil
         } else if let nodeName = editor.values.nodeName, selectedSubscription?.nodes.contains(where: { $0.name == nodeName }) != true {
             editor.values.nodeName = nil
         }
@@ -185,10 +231,27 @@ struct ProfileEditorView: View {
             editor.values.localNetworkInterface = nil
         }
         syncAutomaticWebRTCState()
-        // 新环境：选了代理或节点就默认跟随代理出口（自定义的不动）。
-        guard original == nil, editor.values.outboundKind != .direct else { return }
-        if editor.values.languageSource == .system { editor.values.languageSource = .proxy }
-        if editor.values.timeZoneSource == .system { editor.values.timeZoneSource = .proxy }
+        // 新环境：选了代理或节点就默认跟随代理出口；若随后又切回直连，对称还原自动开启的跟随项。
+        guard original == nil else { return }
+        if editor.values.outboundKind == .direct {
+            if autoEnabledFollowProxyLanguage && editor.values.languageSource == .proxy {
+                editor.values.languageSource = .system
+            }
+            if autoEnabledFollowProxyTimeZone && editor.values.timeZoneSource == .proxy {
+                editor.values.timeZoneSource = .system
+            }
+            autoEnabledFollowProxyLanguage = false
+            autoEnabledFollowProxyTimeZone = false
+            return
+        }
+        if editor.values.languageSource == .system {
+            editor.values.languageSource = .proxy
+            autoEnabledFollowProxyLanguage = true
+        }
+        if editor.values.timeZoneSource == .system {
+            editor.values.timeZoneSource = .proxy
+            autoEnabledFollowProxyTimeZone = true
+        }
     }
 
     private func handleBypassSystemProxyChange() {
@@ -255,7 +318,10 @@ struct ProfileEditorView: View {
             if inline {
                 outboundPicker.pickerStyle(.menu)
             } else {
-                outboundPicker.pickerStyle(.segmented)
+                outboundPicker
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .accessibilityLabel(L10n.text("出站"))
             }
             switch editor.values.outboundKind {
             case .direct:
@@ -269,40 +335,149 @@ struct ProfileEditorView: View {
             case .custom:
                 CustomOutboundJSONEditor(json: $editor.values.customJSON)
             case .proxy:
-                Picker("代理", selection: $editor.values.proxyID) {
-                    Text("选择代理").tag(UUID?.none)
-                    ForEach(model.proxies) { proxy in
-                        Text(verbatim: "\(proxy.name) — \(DisplayText.proxyKind(proxy.kind)) \(proxy.host):\(proxy.port)")
-                            .tag(UUID?.some(proxy.id))
-                    }
-                    if let proxyID = editor.values.proxyID, !model.proxies.contains(where: { $0.id == proxyID }) {
-                        Text(L10n.text("已被删除的代理（%@）", String(proxyID.uuidString.prefix(8)))).tag(UUID?.some(proxyID))
+                LabeledContent("代理") {
+                    HStack(spacing: 6) {
+                        Button { showProxyPicker = true } label: {
+                            HStack(spacing: 6) {
+                                if let proxy = editor.values.proxyID.flatMap(model.proxy) {
+                                    Text(proxy.name)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .help("\(proxy.name) · \(DisplayText.proxyKind(proxy.kind)) · \(proxy.host):\(proxy.port)")
+                                    Text(DisplayText.proxyKind(proxy.kind))
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                    if proxy.upstream != nil {
+                                        Text("两跳")
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(palette.persistentPillText)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(palette.persistentPillBackground))
+                                            .fixedSize(horizontal: true, vertical: false)
+                                    }
+                                } else if let missingID = editor.values.proxyID {
+                                    Text(L10n.text("已被删除的代理（%@）", String(missingID.uuidString.prefix(8))))
+                                        .foregroundStyle(palette.dangerBadgeText)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                } else {
+                                    Text("选择代理…")
+                                        .lineLimit(1)
+                                }
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.caption)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        .popover(isPresented: $showProxyPicker, arrowEdge: .trailing) {
+                            ProxyPickerPopover(
+                                model: model,
+                                probeState: model.probeState,
+                                selection: editor.values.proxyID,
+                                currentProfileID: original?.id
+                            ) { chosenID in
+                                editor.values.proxyID = chosenID
+                                showProxyPicker = false
+                            } onAddNew: {
+                                showProxyPicker = false
+                                showInlineNewProxy = true
+                            }
+                        }
+
+                        Button {
+                            showInlineNewProxy = true
+                        } label: {
+                            Image(systemName: "plus")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("就地新增代理并自动选中")
+                        .accessibilityLabel(L10n.text("就地新增代理并自动选中"))
                     }
                 }
                 if model.proxies.isEmpty {
-                    Text("还没有独立代理。请先在管理窗口左侧的「代理」中添加 HTTP 或 SOCKS5 代理。")
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        Text("还没有独立代理。可直接点击右侧「+」新增，或在左下角「代理与订阅」工作台批量导入。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("新增代理…") { showInlineNewProxy = true }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
                 }
-                if let proxy = editor.values.proxyID.flatMap(model.proxy), proxy.upstream != nil {
-                    Text(model.connectionPath(proxy)).font(.caption).foregroundStyle(.secondary)
+                if let proxy = editor.values.proxyID.flatMap(model.proxy) {
+                    ProfileSelectedProxyStatusRow(model: model, probeState: model.probeState, proxy: proxy)
                 }
             case .node:
-                Picker("订阅", selection: $editor.values.subscriptionID) {
-                    Text("选择订阅").tag(UUID?.none)
-                    ForEach(model.subscriptions) { subscription in
-                        Text(L10n.text("%@（%lld 个节点）", subscription.name, subscription.nodes.count)).tag(UUID?.some(subscription.id))
+                HStack(spacing: 6) {
+                    Picker("订阅", selection: $editor.values.subscriptionID) {
+                        Text("选择订阅").tag(UUID?.none)
+                        ForEach(model.subscriptions) { subscription in
+                            Text(L10n.text("%@（%lld 个节点）", subscription.name, subscription.nodes.count)).tag(UUID?.some(subscription.id))
+                        }
+                        if let subID = editor.values.subscriptionID, model.subscription(subID) == nil {
+                            Text(L10n.text("已删除的订阅（%@）", String(subID.uuidString.prefix(8)))).tag(UUID?.some(subID))
+                        }
+                    }
+                    Button {
+                        showInlineNewSubscription = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("就地添加订阅并自动选中")
+                    .accessibilityLabel(L10n.text("就地添加订阅并自动选中"))
+                }
+                if model.subscriptions.isEmpty {
+                    HStack(spacing: 8) {
+                        Text("还没有订阅。可直接点击右侧「+」添加订阅链接、节点或 Clash 文件。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("添加订阅…") { showInlineNewSubscription = true }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
                 LabeledContent("节点") {
+                    let hasDuplicateSelectedName = selectedNode.map { node in
+                        (selectedSubscription?.nodes.filter { $0.name == node.name }.count ?? 0) > 1
+                    } ?? false
                     Button { showNodePicker = true } label: {
                         HStack(spacing: 6) {
                             if let node = selectedNode {
-                                Text(node.name).lineLimit(1)
+                                let endpoint = "\(node.server):\(node.serverPort)"
+                                Text(node.name)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help("\(node.name) · \(DisplayText.nodeType(node.type)) · \(endpoint)")
+                                if hasDuplicateSelectedName {
+                                    Text(verbatim: endpoint)
+                                        .font(.caption2)
+                                        .monospaced()
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
                                 ProtocolBadge(type: node.type)
+                                    .fixedSize(horizontal: true, vertical: false)
                             } else {
                                 Text(editor.values.nodeName.map { L10n.text("「%@」已不在订阅里", $0) } ?? L10n.text("选择节点…"))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
                             }
-                            Image(systemName: "chevron.up.chevron.down").font(.caption)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption)
+                                .accessibilityHidden(true)
                         }
                     }
                     .disabled(selectedSubscription == nil)
@@ -312,12 +487,16 @@ struct ProfileEditorView: View {
                             probeState: model.probeState,
                             subscriptionID: selectedSubscription?.id,
                             nodes: selectedSubscription?.nodes ?? [],
-                            selection: editor.values.nodeName
+                            selection: editor.values.nodeName,
+                            currentProfileID: editor.original?.id
                         ) { name in
                             editor.values.nodeName = name
                             showNodePicker = false
                         }
                     }
+                }
+                if let subID = selectedSubscription?.id, let node = selectedNode {
+                    ProfileSelectedNodeStatusRow(model: model, probeState: model.probeState, subscriptionID: subID, node: node)
                 }
             }
         } header: {
@@ -351,6 +530,7 @@ struct ProfileEditorView: View {
                         .menuStyle(.borderlessButton)
                         .fixedSize()
                         .help("常用语言")
+                        .accessibilityLabel(L10n.text("常用语言"))
                     }
                 }
             }
@@ -539,7 +719,7 @@ struct ProfileEditorView: View {
             }
             Toggle(isOn: $editor.values.allowsLocalNetworkAccess) {
                 Text("允许网页访问本地网络")
-                Text("默认阻止公网网页和扩展探测本机端口与局域网设备（不影响直接打开本地网址）。仅在需要本机应用 OAuth 回调到 127.0.0.1 等场景时开启，修改后重启环境生效。")
+                Text("默认阻止公网网页和扩展探测本机端口与局域网设备（不影响直接打开本地网址，也不影响浏览器通过本机 127.0.0.1 代理出网）。仅在需要本机应用 OAuth 回调到 127.0.0.1 等场景时开启，修改后重启环境生效。")
             }
         } header: {
             Text("隐私与指纹保护")
@@ -591,7 +771,7 @@ struct ProfileEditorView: View {
             }
             return L10n.text("支持启动前实时 DNS 探活兜底并自动放行本机 localhost。若目标网络断开，窗口将严格停止加载，绝不回退到代理软件；切网后重启环境生效。")
         case .custom: return L10n.text("保存前使用 sing-box 校验，校验成功不代表节点可达。配置随环境保存，修改在下次启动时生效；本地入站和默认路由由应用管理。")
-        case .proxy: return L10n.text("在左侧「代理」中统一管理 HTTP / SOCKS5 代理和前置连接，供多个环境复用。已配置前置时使用完整两跳链路，修改后需重启环境。")
+        case .proxy: return L10n.text("可在左下角「代理与订阅」工作台或直接点击上方「+」管理 HTTP / SOCKS5 代理和前置连接，供多个环境复用。已配置前置时使用完整两跳链路，修改后需重启环境。")
         case .node: return L10n.text("启动时为这个环境单独起一个 sing-box，把节点转成本地 SOCKS5 交给 WebKit；节点连不上时页面加载失败，不会退回直连。节点按名字匹配，订阅刷新后仍然有效。")
         }
     }
@@ -697,98 +877,916 @@ struct TimeZoneMenu: View {
         .menuStyle(.borderlessButton)
         .fixedSize()
         .help("选择时区")
+        .accessibilityLabel(L10n.text("选择时区"))
     }
 }
 
-/// 订阅节点选择：按名称或服务器搜索。
+/// 环境页已选独立代理的紧凑状态行：展示地址/两跳路径、最新延迟与快捷测速、编辑入口（不离开当前环境页）。
+private struct ProfileSelectedProxyStatusRow: View {
+    let model: ManagerModel
+    @ObservedObject var probeState: ManagerProbeState
+    let proxy: ProxySettings
+    @AppStorage(ManagerSidebarStyle.defaultsKey) private var sidebarStyleRaw = ManagerSidebarStyle.defaultStyle.rawValue
+    @AppStorage(ManagerColorTheme.defaultsKey) private var colorThemeRaw = ManagerColorTheme.defaultTheme.rawValue
+    @State private var editingProxy: ProxySettings?
+
+    var body: some View {
+        let state = probeState.proxyTests[proxy.id]
+        let endpoint = "\(proxy.host):\(proxy.port)"
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: endpoint)
+                    .font(.caption)
+                    .monospaced()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(endpoint)
+                if proxy.upstream != nil {
+                    let path = model.connectionPath(proxy)
+                    Text(path)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(path)
+                }
+            }
+            Spacer(minLength: 6)
+            ProxyLatencyView(state: state)
+                .font(.caption)
+                .fixedSize(horizontal: true, vertical: false)
+            if state == .running {
+                Button("取消") { model.cancelProxyTest(proxy.id) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .fixedSize(horizontal: true, vertical: false)
+            } else {
+                Button("测速") { model.testProxy(proxy) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            Button("编辑…") { editingProxy = proxy }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .sheet(item: $editingProxy) { current in
+            ManagerAppearanceProvider(
+                sidebarStyle: ManagerSidebarStyle.resolve(sidebarStyleRaw),
+                colorTheme: ManagerColorTheme.resolve(colorThemeRaw)
+            ) {
+                ProxyEditorView(
+                    model: model,
+                    original: current,
+                    allowUpstream: true,
+                    selectSavedProxy: false
+                )
+                .dismissOnOutsideClick()
+            }
+        }
+    }
+}
+
+/// 环境页已选订阅节点的紧凑状态行：展示延迟、单点测速以及 `SOCKS5+TLS` 不可运行拦截提醒。
+private struct ProfileSelectedNodeStatusRow: View {
+    let model: ManagerModel
+    @ObservedObject var probeState: ManagerProbeState
+    let subscriptionID: UUID
+    let node: SubscriptionNode
+    @Environment(\.managerAppearancePalette) private var palette
+
+    private var runtimeError: String? {
+        do {
+            try node.validateForRuntime()
+            return nil
+        } catch {
+            return DisplayText.describe(error)
+        }
+    }
+
+    var body: some View {
+        let state = probeState.nodeTestState(subscriptionID: subscriptionID, node: node)
+        let endpoint = "\(node.server):\(node.serverPort)"
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text(verbatim: endpoint)
+                    .font(.caption)
+                    .monospaced()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(endpoint)
+                if node.type == .mieru {
+                    MieruTunnelLimitationBadgeView(
+                        policy: model.hostVPNPolicy,
+                        hasActiveTunnel: model.localNetworkSnapshot.hasActiveTunnel,
+                        nodeType: node.type,
+                        style: .compactBadge
+                    )
+                }
+                Spacer(minLength: 6)
+                if runtimeError == nil {
+                    ProxyLatencyView(state: state)
+                        .font(.caption)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Button("测速") { model.testNodes([node], subscriptionID: subscriptionID) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .disabled(state == .running || state == .queued)
+                }
+            }
+            if let runtimeError {
+                Label(runtimeError, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(palette.dangerBadgeText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+/// 带搜索、协议筛选、键盘导航、延迟与占用人数透出的独立代理弹出选择器。
+struct ProxyPickerPopover: View {
+    let model: ManagerModel
+    @ObservedObject var probeState: ManagerProbeState
+    let selection: UUID?
+    let currentProfileID: UUID?
+    let onSelect: (UUID) -> Void
+    let onAddNew: () -> Void
+
+    @Environment(\.managerAppearancePalette) private var palette
+    @FocusState private var focus: PickerFocus?
+    @State private var query = ""
+    @State private var kindFilter: ProxyKind?
+
+    private enum PickerFocus: Hashable {
+        case search
+        case list
+    }
+    @State private var highlightedProxyID: UUID?
+
+    private var filteredProxies: [ProxySettings] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return model.proxies.filter { proxy in
+            if let kindFilter, proxy.kind != kindFilter { return false }
+            guard !trimmed.isEmpty else { return true }
+            return proxy.name.localizedCaseInsensitiveContains(trimmed)
+                || proxy.host.localizedCaseInsensitiveContains(trimmed)
+                || "\(proxy.port)".contains(trimmed)
+        }
+    }
+
+    var body: some View {
+        let currentProxies = filteredProxies
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                TextField("搜索代理名称、主机或端口", text: $query)
+                    .multilineTextAlignment(.leading)
+                    .autocorrectionDisabled()
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focus, equals: .search)
+                    .onSubmit {
+                        guard !isCurrentTextInputComposing() else { return }
+                        _ = confirmHighlightedOrFirst(in: currentProxies)
+                    }
+                Button {
+                    onAddNew()
+                } label: {
+                    Label("新增", systemImage: "plus")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(10)
+
+            HStack(spacing: 6) {
+                filterPill(title: L10n.text("全部"), kind: nil)
+                filterPill(title: "SOCKS5", kind: .socks5)
+                filterPill(title: "HTTP CONNECT", kind: .httpConnect)
+                Spacer()
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 8)
+
+            Divider()
+
+            if currentProxies.isEmpty {
+                ContentUnavailableView {
+                    Label(model.proxies.isEmpty ? L10n.text("还没有独立代理") : L10n.text("没有匹配的代理"), systemImage: "network")
+                } description: {
+                    Text(model.proxies.isEmpty ? L10n.text("点击上方「新增」创建一个代理。") : L10n.text("调整关键词或协议筛选后重试。"))
+                } actions: {
+                    if model.proxies.isEmpty {
+                        Button("新增代理…") { onAddNew() }.buttonStyle(.borderedProminent)
+                    } else {
+                        Button("重置筛选") { query = ""; kindFilter = nil }.buttonStyle(.bordered)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollViewReader { scrollProxy in
+                    List(currentProxies) { proxy in
+                        let users = model.directProfiles(using: proxy).filter { $0.id != currentProfileID }
+                        let testState = probeState.proxyTests[proxy.id]
+                        let isSelected = proxy.id == selection
+                        let isHighlighted = highlightedProxyID == proxy.id
+                        HStack(spacing: 8) {
+                            Button { onSelect(proxy.id) } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "checkmark")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(isHighlighted ? palette.selectedRowText : palette.primaryText)
+                                        .opacity(isSelected ? 1 : 0)
+                                        .accessibilityHidden(true)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(proxy.name)
+                                                .font(.callout.weight(.medium))
+                                                .foregroundStyle(isHighlighted ? palette.selectedRowText : palette.primaryText)
+                                                .lineLimit(1)
+                                                .truncationMode(.tail)
+                                            if proxy.upstream != nil {
+                                                Text("两跳")
+                                                    .font(.caption2.weight(.medium))
+                                                    .foregroundStyle(isHighlighted ? palette.selectedPillText : palette.persistentPillText)
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(Capsule().fill(isHighlighted ? palette.selectedPillBackground : palette.persistentPillBackground))
+                                                    .fixedSize(horizontal: true, vertical: false)
+                                            }
+                                            if !users.isEmpty {
+                                                Text(L10n.text("%lld 个环境在用", users.count))
+                                                    .font(.caption2.weight(.medium))
+                                                    .foregroundStyle(isHighlighted ? Color.white : palette.warningBadgeText)
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(
+                                                        Capsule().fill(
+                                                            isHighlighted
+                                                                ? Color.black.opacity(0.45)
+                                                                : palette.warningBadgeBackground
+                                                        )
+                                                    )
+                                                    .fixedSize(horizontal: true, vertical: false)
+                                                    .help(users.map(\.name).joined(separator: L10n.text("、")))
+                                            }
+                                        }
+                                        Text(verbatim: "\(DisplayText.proxyKind(proxy.kind)) · \(proxy.host):\(proxy.port)")
+                                            .font(.caption)
+                                            .monospaced()
+                                            .foregroundStyle(isHighlighted ? palette.selectedRowSubtitle : palette.secondaryText)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                    Spacer(minLength: 6)
+                                    ContrastAwareLatencyView(state: testState, isHighlighted: isHighlighted)
+                                        .font(.caption)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                .padding(.vertical, 3)
+                                .padding(.horizontal, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(isHighlighted ? palette.selectedRowBackground : Color.clear)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+
+                            Button {
+                                if testState == .running {
+                                    model.cancelProxyTest(proxy.id)
+                                } else {
+                                    model.testProxy(proxy)
+                                }
+                            } label: {
+                                Image(systemName: testState == .running ? "stop.circle" : "speedometer")
+                            }
+                            .buttonStyle(.borderless)
+                            .help(testState == .running ? L10n.text("取消测试") : L10n.text("测试延迟"))
+                            .accessibilityLabel(testState == .running ? L10n.text("取消测试") : L10n.text("测试延迟"))
+                        }
+                        .id(proxy.id)
+                    }
+                    .listStyle(.plain)
+                    .focused($focus, equals: .list)
+                    .onAppear {
+                        if let currentID = selection, currentProxies.contains(where: { $0.id == currentID }) {
+                            highlightedProxyID = currentID
+                            scrollProxy.scrollTo(currentID, anchor: .center)
+                        } else {
+                            highlightedProxyID = currentProxies.first?.id
+                        }
+                    }
+                    .onChange(of: highlightedProxyID) { _, nextID in
+                        if let nextID {
+                            scrollProxy.scrollTo(nextID)
+                        }
+                    }
+                    .onChange(of: currentProxies.map(\.id)) { _, ids in
+                        if let current = highlightedProxyID, ids.contains(current) {
+                            return
+                        }
+                        highlightedProxyID = selection.flatMap { ids.contains($0) ? $0 : nil } ?? ids.first
+                    }
+                }
+            }
+
+            Divider()
+            Text(L10n.text("共 %lld 个代理", currentProxies.count))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(6)
+        }
+        .frame(width: 520, height: 430)
+        .onKeyPress(.downArrow) {
+            guard !isCurrentTextInputComposing() else { return .ignored }
+            if focus != .search {
+                focus = .list
+            }
+            moveHighlight(by: 1, in: currentProxies)
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            guard !isCurrentTextInputComposing() else { return .ignored }
+            if focus != .search {
+                focus = .list
+            }
+            moveHighlight(by: -1, in: currentProxies)
+            return .handled
+        }
+        .onKeyPress(.return) {
+            guard !isCurrentTextInputComposing() else { return .ignored }
+            guard focus == .list else { return .ignored }
+            _ = confirmHighlightedOrFirst(in: currentProxies)
+            return .handled
+        }
+        .task {
+            await Task.yield()
+            focus = .search
+        }
+    }
+
+    private func filterPill(title: String, kind: ProxyKind?) -> some View {
+        let active = kindFilter == kind
+        return Button {
+            kindFilter = kind
+        } label: {
+            Text(title)
+                .font(.caption2.weight(.medium))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(active ? palette.accentForeground : palette.secondaryText)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(active ? palette.accentColor : palette.cardBackground))
+                .overlay(Capsule().strokeBorder(active ? palette.accentColor : palette.borderColor, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private func moveHighlight(by delta: Int, in currentProxies: [ProxySettings]) {
+        guard !currentProxies.isEmpty else { return }
+        if let current = highlightedProxyID, let index = currentProxies.firstIndex(where: { $0.id == current }) {
+            let nextIndex = min(max(index + delta, 0), currentProxies.count - 1)
+            highlightedProxyID = currentProxies[nextIndex].id
+        } else {
+            highlightedProxyID = delta > 0 ? currentProxies.first?.id : currentProxies.last?.id
+        }
+    }
+
+    @discardableResult
+    private func confirmHighlightedOrFirst(in currentProxies: [ProxySettings]) -> Bool {
+        guard let target = currentProxies.first(where: { $0.id == highlightedProxyID }) ?? currentProxies.first else {
+            return false
+        }
+        onSelect(target.id)
+        return true
+    }
+}
+
+/// 订阅节点选择：支持自动聚焦搜索、稳定容器方向键/回车导航（兼容中文输入法）、预计算百节点缓存、重名区分、协议筛选、仅看可用、选最快与占用数透出。
 struct NodePickerView: View {
     let model: ManagerModel
     @ObservedObject var probeState: ManagerProbeState
     let subscriptionID: UUID?
     let nodes: [SubscriptionNode]
     let selection: String?
+    var currentProfileID: UUID? = nil
     let onSelect: (String) -> Void
 
+    @Environment(\.managerAppearancePalette) private var palette
+    @FocusState private var focus: PickerFocus?
     @State private var query = ""
     @State private var latencyOrder = SortOrder.forward
 
-    private var rows: [SubscriptionNodeTableRow] {
-        SubscriptionNodeTableRow.makeRows(nodes, query: query) { node in
+    private enum PickerFocus: Hashable {
+        case search
+        case list
+    }
+    @State private var selectedProtocol: SubscriptionNodeType?
+    @State private var onlyAvailable = false
+    @State private var highlightedNodeID: UUID?
+    @State private var nodeIndex: SubscriptionNodeIndex
+    @State private var cachedRows: [SubscriptionNodeTableRow]
+    @State private var cachedRunnableFiltered: [SubscriptionNode]
+    @State private var cachedFastestRunnable: SubscriptionNodeTableRow?
+
+    init(
+        model: ManagerModel,
+        probeState: ManagerProbeState,
+        subscriptionID: UUID?,
+        nodes: [SubscriptionNode],
+        selection: String?,
+        currentProfileID: UUID? = nil,
+        onSelect: @escaping (String) -> Void
+    ) {
+        self.model = model
+        self.probeState = probeState
+        self.subscriptionID = subscriptionID
+        self.nodes = nodes
+        self.selection = selection
+        self.currentProfileID = currentProfileID
+        self.onSelect = onSelect
+
+        let initialIndex = SubscriptionNodeIndex(nodes: nodes)
+        let initialResult = initialIndex.makeSortedRows(
+            query: "",
+            protocolFilter: nil,
+            onlyAvailable: false,
+            sortOrder: [SubscriptionLatencyComparator(order: .forward)]
+        ) { node in
             subscriptionID.flatMap { probeState.nodeTestState(subscriptionID: $0, node: node) }
-        }.sorted(using: SubscriptionLatencyComparator(order: latencyOrder))
+        }
+        _nodeIndex = State(initialValue: initialIndex)
+        _cachedRows = State(initialValue: initialResult.rows)
+        _cachedRunnableFiltered = State(initialValue: initialResult.runnableFiltered)
+        _cachedFastestRunnable = State(initialValue: initialResult.fastestRunnable)
+    }
+
+    private var subscription: Subscription? {
+        subscriptionID.flatMap(model.subscription)
+    }
+
+    private var usageByNodeName: [String: [Profile]] {
+        guard let subscriptionID else { return [:] }
+        return Dictionary(
+            grouping: model.profiles.filter { $0.subscriptionID == subscriptionID && $0.id != currentProfileID },
+            by: { $0.nodeName ?? "" }
+        )
+    }
+
+    private var tunnelEscapePresentation: SubscriptionAllTimeoutEscapePresentation {
+        guard let subscriptionID else {
+            return SubscriptionAllTimeoutEscapePresentation.resolve(
+                policy: model.hostVPNPolicy,
+                hasActiveTunnel: false,
+                testedNodeCount: 0,
+                succeededNodeCount: 0,
+                isTesting: false
+            )
+        }
+        var tested = 0
+        var succeeded = 0
+        for node in nodes {
+            switch probeState.nodeTestState(subscriptionID: subscriptionID, node: node) {
+            case .success:
+                tested += 1
+                succeeded += 1
+            case .failure:
+                tested += 1
+            case .queued, .running, nil:
+                break
+            }
+        }
+        return SubscriptionAllTimeoutEscapePresentation.resolve(
+            policy: model.hostVPNPolicy,
+            hasActiveTunnel: model.localNetworkSnapshot.hasActiveTunnel,
+            testedNodeCount: tested,
+            succeededNodeCount: succeeded,
+            isTesting: probeState.isTestingNodes(subscriptionID: subscriptionID)
+        )
+    }
+
+    private func rebuildIndexAndRows() {
+        let updatedIndex = SubscriptionNodeIndex(nodes: nodes)
+        nodeIndex = updatedIndex
+        if let selectedProtocol, !updatedIndex.availableProtocols.contains(selectedProtocol) {
+            self.selectedProtocol = nil
+        }
+        recomputeRows(using: updatedIndex)
+    }
+
+    private func recomputeRows(using index: SubscriptionNodeIndex? = nil) {
+        let activeIndex = index ?? nodeIndex
+        let computed = activeIndex.makeSortedRows(
+            query: query,
+            protocolFilter: selectedProtocol,
+            onlyAvailable: onlyAvailable,
+            sortOrder: [SubscriptionLatencyComparator(order: latencyOrder)]
+        ) { node in
+            subscriptionID.flatMap { probeState.nodeTestState(subscriptionID: $0, node: node) }
+        }
+        cachedRows = computed.rows
+        cachedRunnableFiltered = computed.runnableFiltered
+        cachedFastestRunnable = computed.fastestRunnable
+        if let current = highlightedNodeID, computed.rows.contains(where: { $0.id == current }) {
+            return
+        }
+        highlightedNodeID = computed.rows.first(where: { $0.node.name == selection })?.id ?? computed.rows.first?.id
     }
 
     var body: some View {
-        let rows = rows
+        let currentRows = cachedRows
+        let runnableFilteredNodes = cachedRunnableFiltered
+        let fastestRunnableRow = cachedFastestRunnable
+        let usage = usageByNodeName
+        let escape = tunnelEscapePresentation
         VStack(spacing: 0) {
-            TextField("搜索名称或服务器", text: $query)
-                .autocorrectionDisabled()
-                .textFieldStyle(.roundedBorder)
-                .padding(10)
-            Divider()
-            if let subscriptionID {
-                HStack {
+            HStack(spacing: 8) {
+                TextField("搜索名称或服务器（↑↓ 选择，回车确认）", text: $query)
+                    .multilineTextAlignment(.leading)
+                    .autocorrectionDisabled()
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focus, equals: .search)
+                    .onSubmit {
+                        guard !isCurrentTextInputComposing() else { return }
+                        _ = confirmHighlightedOrFirst(in: currentRows)
+                    }
+                if let sub = subscription, !model.isInline(sub) {
+                    let isRefreshing = model.refreshing.contains(sub.id)
                     Button {
-                        latencyOrder = latencyOrder == .forward ? .reverse : .forward
+                        model.refresh(sub)
                     } label: {
-                        Label("HTTPS 延迟", systemImage: latencyOrder == .forward ? "arrow.up" : "arrow.down")
-                            .font(.caption)
+                        if isRefreshing {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
                     }
-                    .buttonStyle(.borderless)
-                    .help("切换延迟升序或降序，失败节点始终置底。")
-                    .accessibilityValue(latencyOrder == .forward ? L10n.text("延迟从低到高") : L10n.text("延迟从高到低"))
-                    Spacer()
-                    if probeState.isTestingNodes(subscriptionID: subscriptionID) {
-                        Button("取消测试") { model.cancelNodeTests(subscriptionID: subscriptionID) }
-                    } else {
-                        Button("测试当前列表") { model.testNodes(rows.map(\.node), subscriptionID: subscriptionID) }
-                            .disabled(rows.isEmpty)
-                    }
-                }.padding(.horizontal, 10).padding(.vertical, 6)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isRefreshing)
+                    .help("刷新此订阅节点列表")
+                    .accessibilityLabel(L10n.text("刷新此订阅节点列表"))
+                }
             }
-            List(rows) { row in
-                let node = row.node
-                HStack(spacing: 8) {
-                    Button { onSelect(node.name) } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "checkmark")
-                                .font(.caption.weight(.bold))
-                                .opacity(node.name == selection ? 1 : 0)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(node.name).lineLimit(1)
-                                Text(verbatim: "\(node.server):\(node.serverPort)")
-                                    .font(.caption)
-                                    .monospaced()
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer(minLength: 8)
-                            ProtocolBadge(type: node.type)
-                            if subscriptionID != nil {
-                                ProxyLatencyView(state: row.testState)
-                                    .font(.caption)
-                            }
+            .padding(10)
+
+            if nodeIndex.availableProtocols.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        protocolPill(title: L10n.text("全部"), type: nil)
+                        ForEach(nodeIndex.availableProtocols, id: \.self) { type in
+                            protocolPill(title: DisplayText.nodeType(type), type: type)
                         }
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    if let subscriptionID {
-                        Button { model.testNodes([node], subscriptionID: subscriptionID) } label: {
-                            Image(systemName: "speedometer")
+                    .padding(.horizontal, 10)
+                }
+                .padding(.bottom, 8)
+            }
+
+            if escape.isVisible, let sub = subscription {
+                SubscriptionAllTimeoutEscapeBannerView(presentation: escape) {
+                    model.switchToHostVPNRelayAndRetest(subscription: sub)
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 8)
+            }
+
+            Divider()
+
+            if let subscriptionID {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        latencySortButton
+                        onlyAvailableToggle
+                        Spacer(minLength: 6)
+                        if let fastest = fastestRunnableRow {
+                            fastestButton(for: fastest)
                         }
-                        .buttonStyle(.borderless)
-                        .help("测试延迟")
-                        .disabled(row.testState == .running || row.testState == .queued)
+                        batchTestButton(subscriptionID: subscriptionID, runnableNodes: runnableFilteredNodes)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 10) {
+                            latencySortButton
+                            onlyAvailableToggle
+                            Spacer(minLength: 0)
+                        }
+                        HStack(spacing: 8) {
+                            Spacer(minLength: 0)
+                            if let fastest = fastestRunnableRow {
+                                fastestButton(for: fastest)
+                            }
+                            batchTestButton(subscriptionID: subscriptionID, runnableNodes: runnableFilteredNodes)
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                Divider()
+            }
+
+            if currentRows.isEmpty {
+                ContentUnavailableView {
+                    Label("没有匹配的节点", systemImage: "magnifyingglass")
+                } description: {
+                    Text(onlyAvailable
+                         ? L10n.text("尚未有测速成功的节点，请先点击「测试当前列表」或关闭「仅看可用」。")
+                         : L10n.text("没有找到符合当前关键词或协议筛选条件的节点。"))
+                } actions: {
+                    Button("重置筛选") {
+                        query = ""
+                        selectedProtocol = nil
+                        onlyAvailable = false
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollViewReader { scrollProxy in
+                    List(currentRows) { row in
+                        let node = row.node
+                        let entry = nodeIndex.entryByID[row.id]
+                        let blockedReason = entry?.runtimeBlockReason
+                        let endpoint = entry?.endpoint ?? "\(node.server):\(node.serverPort)"
+                        let duplicateTag = entry?.duplicateTag
+                        let usedProfiles = usage[node.name] ?? []
+                        let isSelected = node.name == selection
+                        let isHighlighted = highlightedNodeID == node.id
+                        HStack(spacing: 8) {
+                            Button {
+                                guard blockedReason == nil else { return }
+                                onSelect(node.name)
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "checkmark")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(isHighlighted ? palette.selectedRowText : palette.primaryText)
+                                        .opacity(isSelected ? 1 : 0)
+                                        .accessibilityHidden(true)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 5) {
+                                            Text(node.name)
+                                                .lineLimit(1)
+                                                .truncationMode(.tail)
+                                                .foregroundStyle(
+                                                    isHighlighted
+                                                        ? palette.selectedRowText
+                                                        : (blockedReason == nil ? palette.primaryText : palette.secondaryText)
+                                                )
+                                                .help(duplicateTag.map { "\(node.name) · \($0)" } ?? node.name)
+                                            if let blockedReason {
+                                                Text(node.type == .socks && node.tls ? L10n.text("暂不支持 TLS") : L10n.text("不可运行"))
+                                                    .font(.caption2.weight(.medium))
+                                                    .foregroundStyle(isHighlighted ? Color.white : palette.dangerBadgeText)
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(
+                                                        Capsule().fill(
+                                                            isHighlighted
+                                                                ? Color(red: 0.62, green: 0.06, blue: 0.06).opacity(0.92)
+                                                                : palette.dangerBadgeFill
+                                                        )
+                                                    )
+                                                    .fixedSize(horizontal: true, vertical: false)
+                                                    .help(blockedReason)
+                                            }
+                                            if !usedProfiles.isEmpty {
+                                                Text(L10n.text("%lld 环境", usedProfiles.count))
+                                                    .font(.caption2.weight(.medium))
+                                                    .foregroundStyle(isHighlighted ? Color.white : palette.warningBadgeText)
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(
+                                                        Capsule().fill(
+                                                            isHighlighted
+                                                                ? Color.black.opacity(0.45)
+                                                                : palette.warningBadgeBackground
+                                                        )
+                                                    )
+                                                    .fixedSize(horizontal: true, vertical: false)
+                                                    .help(usedProfiles.map(\.name).joined(separator: L10n.text("、")))
+                                            }
+                                        }
+                                        Text(verbatim: duplicateTag ?? endpoint)
+                                            .font(.caption)
+                                            .monospaced()
+                                            .foregroundStyle(isHighlighted ? palette.selectedRowSubtitle : palette.secondaryText)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                            .help(duplicateTag ?? endpoint)
+                                    }
+                                    Spacer(minLength: 8)
+                                    ProtocolBadge(type: node.type)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                    if node.type == .mieru {
+                                        MieruTunnelLimitationBadgeView(
+                                            policy: model.hostVPNPolicy,
+                                            hasActiveTunnel: model.localNetworkSnapshot.hasActiveTunnel,
+                                            nodeType: node.type,
+                                            style: .compactBadge
+                                        )
+                                    }
+                                    if subscriptionID != nil && blockedReason == nil {
+                                        ContrastAwareLatencyView(state: row.testState, isHighlighted: isHighlighted)
+                                            .font(.caption)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                    }
+                                }
+                                .padding(.vertical, 3)
+                                .padding(.horizontal, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(isHighlighted ? palette.selectedRowBackground : Color.clear)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(blockedReason != nil)
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+
+                            if let subscriptionID {
+                                Button { model.testNodes([node], subscriptionID: subscriptionID) } label: {
+                                    Image(systemName: "speedometer")
+                                }
+                                .buttonStyle(.borderless)
+                                .help(blockedReason ?? L10n.text("测试延迟"))
+                                .accessibilityLabel(L10n.text("测试延迟"))
+                                .disabled(blockedReason != nil || row.testState == .running || row.testState == .queued)
+                            }
+                        }
+                        .id(node.id)
+                    }
+                    .listStyle(.plain)
+                    .focused($focus, equals: .list)
+                    .onAppear {
+                        if let selected = currentRows.first(where: { $0.node.name == selection }) {
+                            highlightedNodeID = selected.node.id
+                            scrollProxy.scrollTo(selected.node.id, anchor: .center)
+                        } else if highlightedNodeID == nil {
+                            highlightedNodeID = currentRows.first?.node.id
+                        }
+                    }
+                    .onChange(of: highlightedNodeID) { _, nextID in
+                        if let nextID {
+                            scrollProxy.scrollTo(nextID)
+                        }
                     }
                 }
             }
-            .listStyle(.plain)
+
             Divider()
-            Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                 ? L10n.text("共 %lld 个节点", nodes.count) : L10n.text("%lld / %lld 个节点", rows.count, nodes.count))
+            Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && selectedProtocol == nil && !onlyAvailable
+                 ? L10n.text("共 %lld 个节点", nodes.count)
+                 : L10n.text("%lld / %lld 个节点", currentRows.count, nodes.count))
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .padding(6)
         }
-        .frame(width: 520, height: 480)
+        .frame(width: 600, height: 520)
+        .onKeyPress(.downArrow) {
+            guard !isCurrentTextInputComposing() else { return .ignored }
+            if focus != .search {
+                focus = .list
+            }
+            moveHighlight(by: 1, in: currentRows)
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            guard !isCurrentTextInputComposing() else { return .ignored }
+            if focus != .search {
+                focus = .list
+            }
+            moveHighlight(by: -1, in: currentRows)
+            return .handled
+        }
+        .onKeyPress(.return) {
+            guard !isCurrentTextInputComposing() else { return .ignored }
+            guard focus == .list else { return .ignored }
+            _ = confirmHighlightedOrFirst(in: currentRows)
+            return .handled
+        }
+        .onChange(of: nodes) { rebuildIndexAndRows() }
+        .onChange(of: query) { recomputeRows() }
+        .onChange(of: selectedProtocol) { recomputeRows() }
+        .onChange(of: onlyAvailable) { recomputeRows() }
+        .onChange(of: latencyOrder) { recomputeRows() }
+        .onChange(of: probeState.nodeTests) { recomputeRows() }
+        .task {
+            await Task.yield()
+            focus = .search
+        }
     }
+
+    private var latencySortButton: some View {
+        Button {
+            latencyOrder = latencyOrder == .forward ? .reverse : .forward
+        } label: {
+            Label("HTTPS 延迟", systemImage: latencyOrder == .forward ? "arrow.up" : "arrow.down")
+                .font(.caption)
+                .lineLimit(1)
+        }
+        .buttonStyle(.borderless)
+        .fixedSize(horizontal: true, vertical: false)
+        .help("切换延迟升序或降序，失败节点始终置底。")
+        .accessibilityValue(latencyOrder == .forward ? L10n.text("延迟从低到高") : L10n.text("延迟从高到低"))
+    }
+
+    private var onlyAvailableToggle: some View {
+        Toggle("仅看可用", isOn: $onlyAvailable)
+            .toggleStyle(.checkbox)
+            .font(.caption)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func fastestButton(for fastest: SubscriptionNodeTableRow) -> some View {
+        Button {
+            onSelect(fastest.node.name)
+        } label: {
+            Label("选最快", systemImage: "hare")
+                .font(.caption)
+                .lineLimit(1)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.mini)
+        .fixedSize(horizontal: true, vertical: false)
+        .help(L10n.text("直接选择当前延迟最低的节点「%@」", fastest.node.name))
+    }
+
+    @ViewBuilder
+    private func batchTestButton(subscriptionID: UUID, runnableNodes: [SubscriptionNode]) -> some View {
+        if probeState.isTestingNodes(subscriptionID: subscriptionID) {
+            Button("取消测试") { model.cancelNodeTests(subscriptionID: subscriptionID) }
+                .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
+        } else {
+            Button("测试当前列表") {
+                model.testNodes(runnableNodes, subscriptionID: subscriptionID)
+            }
+            .controlSize(.small)
+            .fixedSize(horizontal: true, vertical: false)
+            .disabled(runnableNodes.isEmpty)
+        }
+    }
+
+    private func protocolPill(title: String, type: SubscriptionNodeType?) -> some View {
+        let active = selectedProtocol == type
+        return Button {
+            selectedProtocol = type
+        } label: {
+            Text(title)
+                .font(.caption2.weight(.medium))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(active ? palette.accentForeground : palette.secondaryText)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(active ? palette.accentColor : palette.cardBackground))
+                .overlay(Capsule().strokeBorder(active ? palette.accentColor : palette.borderColor, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private func moveHighlight(by delta: Int, in currentRows: [SubscriptionNodeTableRow]) {
+        guard !currentRows.isEmpty else { return }
+        if let current = highlightedNodeID, let index = currentRows.firstIndex(where: { $0.node.id == current }) {
+            let nextIndex = min(max(index + delta, 0), currentRows.count - 1)
+            highlightedNodeID = currentRows[nextIndex].node.id
+        } else {
+            highlightedNodeID = delta > 0 ? currentRows.first?.node.id : currentRows.last?.node.id
+        }
+    }
+
+    @discardableResult
+    private func confirmHighlightedOrFirst(in currentRows: [SubscriptionNodeTableRow]) -> Bool {
+        let target = currentRows.first(where: { $0.node.id == highlightedNodeID }) ?? currentRows.first
+        guard let node = target?.node,
+              nodeIndex.entryByID[node.id]?.isRunnable ?? ((try? node.validateForRuntime()) != nil) else {
+            return false
+        }
+        onSelect(node.name)
+        return true
+    }
+}
+
+/// 使用公开 AppKit 文本输入接口检测当前第一响应者是否处于输入法组合态（如拼音候选未上屏），
+/// 避免选择器键盘快捷键在中文/日文/韩文输入期间误截获方向键或回车。
+@MainActor
+private func isCurrentTextInputComposing() -> Bool {
+    guard let responder = NSApp.keyWindow?.firstResponder else { return false }
+    if let textInput = responder as? any NSTextInputClient {
+        return textInput.hasMarkedText()
+    }
+    return false
 }

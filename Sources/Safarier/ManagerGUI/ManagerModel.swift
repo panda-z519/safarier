@@ -41,6 +41,8 @@ final class ManagerModel: ObservableObject {
         case editGroup(ProfileGroup)
         case newSubscription, newProxy
         case renameSubscription(Subscription)
+        case editSubscriptionSource(Subscription)
+        case deleteSubscription(Subscription)
         case editProxy(ProxySettings)
         case deleteProxy(ProxySettings)
         case importCookies(Profile)
@@ -52,6 +54,8 @@ final class ManagerModel: ObservableObject {
             case .editGroup(let group): return "edit-group-\(group.id.uuidString)"
             case .newSubscription: return "new-subscription"
             case .renameSubscription(let subscription): return "rename-subscription-\(subscription.id.uuidString)"
+            case .editSubscriptionSource(let subscription): return "edit-subscription-source-\(subscription.id.uuidString)"
+            case .deleteSubscription(let subscription): return "delete-subscription-\(subscription.id.uuidString)"
             case .newProxy: return "new-proxy"
             case .editProxy(let proxy): return "edit-proxy-\(proxy.id.uuidString)"
             case .deleteProxy(let proxy): return "delete-proxy-\(proxy.id.uuidString)"
@@ -62,7 +66,6 @@ final class ManagerModel: ObservableObject {
 
     enum Confirmation {
         case deleteProfile(Profile), purgeProfile(Profile), dissolveGroup(ProfileGroup)
-        case deleteSubscription(Subscription)
     }
 
     struct Message: Identifiable { let id = UUID(); var title: String; var detail: String }
@@ -728,9 +731,42 @@ final class ManagerModel: ObservableObject {
         proxies.filter { $0.upstream?.proxyID == proxy.id }
     }
 
+    /// 返回通过下游出口代理间接经过当前代理的环境（不含直接绑定当前代理的环境）。
+    func indirectProfiles(using proxy: ProxySettings) -> [(exit: ProxySettings, profile: Profile)] {
+        let downstreamByID = Dictionary(uniqueKeysWithValues: proxies(using: proxy).map { ($0.id, $0) })
+        guard !downstreamByID.isEmpty else { return [] }
+        return profiles.compactMap { profile in
+            guard let exitID = profile.proxyID, let exit = downstreamByID[exitID] else { return nil }
+            return (exit: exit, profile: profile)
+        }
+    }
+
+    /// 返回直接绑定某订阅的环境列表。
+    func directProfiles(using subscription: Subscription) -> [Profile] {
+        profiles.filter { $0.subscriptionID == subscription.id }
+    }
+
+    /// 返回通过下游出口代理间接经过某订阅节点的环境列表。
+    func indirectProfiles(using subscription: Subscription) -> [(exit: ProxySettings, profile: Profile)] {
+        let downstreamByID = Dictionary(uniqueKeysWithValues: proxies(using: subscription).map { ($0.id, $0) })
+        guard !downstreamByID.isEmpty else { return [] }
+        return profiles.compactMap { profile in
+            guard let exitID = profile.proxyID, let exit = downstreamByID[exitID] else { return nil }
+            return (exit: exit, profile: profile)
+        }
+    }
+
+    /// 独立代理删除策略：默认可一键替换为其他代理，或兜底解除引用切回直连。
+    enum ProxyDeletionStrategy: Equatable {
+        case forbidIfReferenced
+        case detachToDirect
+        case replaceWithProxy(UUID)
+    }
+
     struct ProxyDeletionPlan: Equatable {
         let directProfileNames: [String]
         let downstreamProxyNames: [String]
+        let indirectProfileNames: [String]
         let hasRunningAffectedProfiles: Bool
         let clearsFollowProxyRegion: Bool
 
@@ -752,13 +788,62 @@ final class ManagerModel: ObservableObject {
     func proxyDeletionPlan(for proxy: ProxySettings) -> ProxyDeletionPlan {
         let direct = directProfiles(using: proxy)
         let downstream = proxies(using: proxy)
+        let indirect = indirectProfiles(using: proxy)
         let affected = profiles(using: proxy)
         return ProxyDeletionPlan(
             directProfileNames: direct.map(\.name),
             downstreamProxyNames: downstream.map(\.name),
+            indirectProfileNames: indirect.map(\.profile.name),
             hasRunningAffectedProfiles: affected.contains { runState($0.id) != .stopped },
             clearsFollowProxyRegion: direct.contains { $0.followProxyLanguages || $0.followProxyTimeZone }
         )
+    }
+
+    /// 可用于替换被删代理的候选独立代理（排除自身）。
+    func replacementProxies(excluding proxy: ProxySettings) -> [ProxySettings] {
+        proxies.filter { $0.id != proxy.id }
+    }
+
+    /// 订阅删除策略：支持迁移到其他订阅/独立代理或解绑切回直连。
+    enum SubscriptionDeletionStrategy: Equatable {
+        case forbidIfReferenced
+        case detachToDirect
+        case migrateToSubscription(UUID)
+        case migrateToProxy(UUID)
+    }
+
+    struct SubscriptionDeletionPlan: Equatable {
+        let boundProfileNames: [String]
+        let downstreamProxyNames: [String]
+        let indirectProfileNames: [String]
+        let hasRunningAffectedProfiles: Bool
+        let clearsFollowProxyRegion: Bool
+
+        var hasReferences: Bool {
+            !boundProfileNames.isEmpty || !downstreamProxyNames.isEmpty
+        }
+    }
+
+    func subscriptionDeletionPlan(for subscription: Subscription) -> SubscriptionDeletionPlan {
+        let bound = directProfiles(using: subscription)
+        let downstream = proxies(using: subscription)
+        let indirect = indirectProfiles(using: subscription)
+        let affectedIDs = Set(bound.map(\.id) + indirect.map(\.profile.id))
+        return SubscriptionDeletionPlan(
+            boundProfileNames: bound.map(\.name),
+            downstreamProxyNames: downstream.map(\.name),
+            indirectProfileNames: indirect.map(\.profile.name),
+            hasRunningAffectedProfiles: affectedIDs.contains { runState($0) != .stopped },
+            clearsFollowProxyRegion: bound.contains { $0.followProxyLanguages || $0.followProxyTimeZone }
+        )
+    }
+
+    /// 可作为迁移目标的其他订阅（排除自身且至少有 1 个可运行节点）。
+    func migrationSubscriptions(excluding subscription: Subscription) -> [Subscription] {
+        subscriptions.filter { candidate in
+            candidate.id != subscription.id
+                && candidate.nodes.contains { (try? $0.validateForRuntime()) != nil }
+        }
     }
 
     /// 弹出代理删除确认框前刷新一次最新引用，避免展示过期的占用环境名单。
@@ -766,6 +851,14 @@ final class ManagerModel: ObservableObject {
         reload()
         guard let latest = self.proxy(proxy.id) else { return }
         sheet = .deleteProxy(latest)
+    }
+
+    /// 弹出订阅删除确认框前刷新最新引用；正在刷新中的订阅禁止删除。
+    func requestDeleteSubscription(_ subscription: Subscription) {
+        guard !refreshing.contains(subscription.id) else { return }
+        reload()
+        guard let latest = self.subscription(subscription.id) else { return }
+        sheet = .deleteSubscription(latest)
     }
 
     /// 测试用并发注入钩子：在非解绑删除的环境引用初检通过后、加锁删除代理前执行。
@@ -966,7 +1059,38 @@ final class ManagerModel: ObservableObject {
         if let expectedProfile, try workspace.profiles.record(id: profile.id) != expectedProfile {
             throw ProfileEditorError.changedExternally
         }
+        try validateOutboundReferences(for: checkedProfile)
         try save(checkedProfile, isNew: isNew, selectSavedProfile: selectSavedProfile)
+    }
+
+    /// 落盘前 Fail-Closed 校验出站引用：绝不把已删除的独立代理、订阅或失效节点写回环境配置。
+    private func validateOutboundReferences(for profile: Profile) throws {
+        switch profile.outbound {
+        case .proxy(let proxyID):
+            guard let proxy = try workspace.proxies.record(id: proxyID) else {
+                throw ProfileEditorError.invalid(L10n.text("所选独立代理已不存在，请重新选择出站配置。"))
+            }
+            if proxy.upstream != nil {
+                do {
+                    if case .custom(let json) = try workspace.validateProxyChain(proxy) {
+                        _ = try CustomOutbound.parse(json)
+                    }
+                } catch {
+                    throw ProfileEditorError.invalid(DisplayText.describe(error))
+                }
+            }
+        case .subscriptionNode(let subscriptionID, let nodeName):
+            guard let subscription = try workspace.subscriptions.record(id: subscriptionID) else {
+                throw ProfileEditorError.invalid(L10n.text("所选订阅已不存在，请重新选择出站配置。"))
+            }
+            guard subscription.nodes.contains(where: { $0.name == nodeName }) else {
+                throw ProfileEditorError.invalid(
+                    L10n.text("所选节点「%@」已不在订阅「%@」中，请重新选择节点。", nodeName, subscription.name)
+                )
+            }
+        case .direct, .customSingbox:
+            break
+        }
     }
 
     func save(_ profile: Profile, isNew: Bool, selectSavedProfile: Bool = true) throws {

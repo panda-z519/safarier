@@ -173,6 +173,14 @@ struct ManagerSidebar: View {
             return L10n.text("扩展中心（%lld 个已安装）", model.extensions.count)
         }()
 
+        let totalNetworkResources = model.proxies.count + model.subscriptions.count
+        let networkResourcesHelpText: String = {
+            if totalNetworkResources == 0 {
+                return L10n.text("代理与订阅")
+            }
+            return L10n.text("代理与订阅（%lld 个代理 · %lld 个订阅）", model.proxies.count, model.subscriptions.count)
+        }()
+
         return ZStack {
             // 与右侧原生详情页底栏（中文原生 Button + 16pt 边距）保持同源高度，确保左右底部分割线 0pt 齐平。
             Button("保存") {}
@@ -221,17 +229,49 @@ struct ManagerSidebar: View {
             HStack(spacing: 4) {
                 SidebarDockIconButton(
                     isActive: model.isViewingNetworkResources,
-                    helpText: L10n.text("代理与订阅"),
+                    helpText: networkResourcesHelpText,
                     accessibilityText: L10n.text("代理与订阅"),
                     action: { model.toggleNetworkResources() }
                 ) { hovered in
-                    Image(systemName: "network")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(
-                            model.isViewingNetworkResources
-                                ? palette.selectedRowText
-                                : (hovered ? palette.primaryText : palette.secondaryText)
-                        )
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "network")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(
+                                model.isViewingNetworkResources
+                                    ? palette.selectedRowText
+                                    : (hovered ? palette.primaryText : palette.secondaryText)
+                            )
+                        if totalNetworkResources > 0 {
+                            let badgeText = totalNetworkResources > 99 ? "99+" : "\(totalNetworkResources)"
+                            Text(verbatim: badgeText)
+                                .font(.system(size: 8.5, weight: .bold))
+                                .monospacedDigit()
+                                .foregroundStyle(
+                                    model.isViewingNetworkResources
+                                        ? palette.selectedPillText
+                                        : palette.accentForeground
+                                )
+                                .padding(.horizontal, 3.5)
+                                .frame(minWidth: 13, minHeight: 12)
+                                .background(
+                                    Capsule().fill(
+                                        model.isViewingNetworkResources
+                                            ? palette.selectedPillBackground
+                                            : palette.accentColor
+                                    )
+                                )
+                                .overlay(
+                                    Capsule().strokeBorder(
+                                        model.isViewingNetworkResources
+                                            ? palette.selectedPillBorder
+                                            : Color.clear,
+                                        lineWidth: 0.75
+                                    )
+                                )
+                                .offset(x: 9, y: -7)
+                                .allowsHitTesting(false)
+                        }
+                    }
                 }
 
                 SidebarDockIconButton(
