@@ -38,13 +38,17 @@ jobs:
   release:
     runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 60
+    outputs:
+      is_prerelease: ${{ steps.validate.outputs.is_prerelease }}
+      release_tag: ${{ steps.validate.outputs.release_tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.RELEASE_TAG }}
           fetch-depth: 0
 
       - name: Validate release tag
+        id: validate
         shell: bash
         run: |
           set -euo pipefail
@@ -86,6 +90,8 @@ jobs:
           echo "SAFARIER_VERSION=${RELEASE_TAG#v}" >> "$GITHUB_ENV"
           echo "IS_PRERELEASE=$is_prerelease" >> "$GITHUB_ENV"
           echo "STAGE_LABEL=$stage_label" >> "$GITHUB_ENV"
+          echo "is_prerelease=$is_prerelease" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
 
       - uses: maxim-lobanov/setup-xcode@v1
         with:
@@ -108,12 +114,12 @@ jobs:
             }
           done
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.25.x'
           cache: false
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/Library/Caches/go-build
@@ -154,7 +160,7 @@ jobs:
           (cd dist && shasum -a 256 -c ./*.zip.sha256)
 
       - name: Retain installation packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Safarier-${{ env.RELEASE_TAG }}
           path: |
@@ -191,3 +197,54 @@ jobs:
                 --notes '提供 Apple Silicon（arm64）、Intel（x86_64）及 Universal 通用版。解压 ZIP 后将 Safarier.app 拖入应用程序目录。每个安装包附有 SHA-256 校验文件。应用使用 ad-hoc 签名。'
             fi
           fi
+
+  update-cask:
+    needs: release
+    if: ${{ needs.release.outputs.is_prerelease == 'false' && github.repository == 'panda-z519/safarier' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: Skip non-latest release
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.release.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+          if [ "$latest" != "$TAG" ]; then
+            echo "$TAG is not the latest release ($latest), skipping"
+            echo "should_update=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "should_update=true" >> "$GITHUB_OUTPUT"
+
+      - name: Update cask from release assets
+        if: steps.check.outputs.should_update == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.release.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          scripts/update-cask.sh "$TAG" || { sleep 30; scripts/update-cask.sh "$TAG"; }
+
+      - name: Commit and push Cask update
+        if: steps.check.outputs.should_update == 'true'
+        env:
+          TAG: ${{ needs.release.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet Casks/safarier.rb; then
+            echo "Cask already up to date, nothing to commit"
+            exit 0
+          fi
+          git add Casks/safarier.rb
+          git commit -m "chore(cask): bump to ${TAG}"
+          git push origin HEAD:main

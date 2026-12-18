@@ -3,6 +3,12 @@ name: Update Homebrew Cask
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '可选：指定要同步到 Cask 的正式版标签（留空则使用 latest）'
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -12,7 +18,7 @@ jobs:
     if: github.repository == 'panda-z519/safarier'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: main
 
@@ -20,34 +26,37 @@ jobs:
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.event.release.tag_name }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
           PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
+          set -euo pipefail
           if [ "$PRERELEASE" = "true" ]; then
             echo "Pre-release $TAG, skipping"
             echo "should_update=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
-          if [ "$latest" != "$TAG" ]; then
-            echo "$TAG is not the latest release ($latest), skipping"
+          target="${TAG:-$latest}"
+          if [ "$latest" != "$target" ]; then
+            echo "$target is not the latest release ($latest), skipping"
             echo "should_update=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          echo "tag=$target" >> "$GITHUB_OUTPUT"
           echo "should_update=true" >> "$GITHUB_OUTPUT"
 
       - name: Update cask from release assets
         if: steps.check.outputs.should_update == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.event.release.tag_name }}
+          TAG: ${{ steps.check.outputs.tag }}
         run: |
           scripts/update-cask.sh "$TAG" || { sleep 60; scripts/update-cask.sh "$TAG"; }
 
       - name: Commit and push
         if: steps.check.outputs.should_update == 'true'
         env:
-          TAG: ${{ github.event.release.tag_name }}
+          TAG: ${{ steps.check.outputs.tag }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
