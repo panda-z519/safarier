@@ -2816,4 +2816,142 @@ final class BrowserExtensionTests: XCTestCase {
         try await session.uninstallExtension(id: record.id)
         XCTAssertFalse(session.unpinnedExtensionIDs.contains(record.id), "彻底卸载扩展后应清理 unpinnedExtensionIDs 中的孤儿 UUID")
     }
+
+    func testOpenOrDeduplicateExtensionTabCollapsesRapidReplayAndAllowsBlankOrExpired() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let source = try makeExtensionSource(
+            folderName: "dedupe-ext",
+            manifest: #"{"manifest_version":3,"name":"Dedupe Ext","version":"1.0","permissions":["tabs"]}"#
+        )
+        let record = try workspace.importExtension(from: source)
+        let session = try makeSession(mode: .ephemeral, name: "标签防重测试")
+        try workspace.enableExtension(record.id, for: session.profile.id)
+
+        let runtime = try XCTUnwrap(session.extensionRuntime as? WebExtensionRuntime)
+        await runtime.load(record)
+        let context = try XCTUnwrap(runtime.context(for: record.id))
+        let bridge = try XCTUnwrap(session.extensionBridge)
+
+        let host = session.openWindow(url: nil, background: true)
+        let targetURL = try XCTUnwrap(URL(string: "https://dedupe.example.com/welcome"))
+        let baseTime = Date(timeIntervalSince1970: 1_700_000_000)
+
+        var createCalls = 0
+        func request(url: URL?, active: Bool, at time: Date) -> BrowserExtensionTab? {
+            bridge.openOrDeduplicateExtensionTab(
+                url: url,
+                shouldBeActive: active,
+                in: host,
+                for: context,
+                now: time
+            ) {
+                createCalls += 1
+                guard let opened = bridge.openTabForExtension(in: host, url: url, background: !active) else {
+                    return nil
+                }
+                return bridge.tab(for: opened)
+            }
+        }
+
+        // 1. 同一扩展在 5 秒防重窗口内重放相同后台 tabs.create，应只新建 1 张并返回同一句柄
+        let first = try XCTUnwrap(request(url: targetURL, active: false, at: baseTime))
+        let replayed = try XCTUnwrap(request(url: targetURL, active: false, at: baseTime.addingTimeInterval(1.5)))
+        XCTAssertEqual(createCalls, 1)
+        XCTAssertTrue(first === replayed)
+        XCTAssertEqual(session.openControllers.count, 2)
+
+        // 2. 原标签在防重窗口内关闭后再次请求同 URL，应失效缓存并新建标签，绝不误返宿主标签
+        first.controller?.window.close()
+        await settle(0.05)
+        let recreated = try XCTUnwrap(request(url: targetURL, active: false, at: baseTime.addingTimeInterval(2.0)))
+        XCTAssertEqual(createCalls, 2)
+        XCTAssertFalse(recreated === bridge.tab(for: host), "原标签已关闭时不得回退返回无关宿主标签")
+        XCTAssertEqual(session.openControllers.count, 2)
+
+        // 3. 前台新建（shouldBeActive: true）激活新标签后，即使以新激活标签作为 host 重放，仍属同一逻辑窗口应命中防重
+        let activeURL = try XCTUnwrap(URL(string: "https://dedupe.example.com/active"))
+        let activeFirst = try XCTUnwrap(
+            bridge.openOrDeduplicateExtensionTab(
+                url: activeURL,
+                shouldBeActive: true,
+                in: host,
+                for: context,
+                now: baseTime.addingTimeInterval(3.0)
+            ) {
+                createCalls += 1
+                guard let opened = bridge.openTabForExtension(in: host, url: activeURL, background: false) else { return nil }
+                return bridge.tab(for: opened)
+            }
+        )
+        let activeController = try XCTUnwrap(activeFirst.controller)
+        let activeReplayed = try XCTUnwrap(
+            bridge.openOrDeduplicateExtensionTab(
+                url: activeURL,
+                shouldBeActive: true,
+                in: activeController,
+                for: context,
+                now: baseTime.addingTimeInterval(3.5)
+            ) {
+                createCalls += 1
+                guard let opened = bridge.openTabForExtension(in: activeController, url: activeURL, background: false) else { return nil }
+                return bridge.tab(for: opened)
+            }
+        )
+        XCTAssertEqual(createCalls, 3)
+        XCTAssertTrue(activeFirst === activeReplayed)
+
+        // 4. 超过 5 秒窗口后再次请求同一 URL，应允许重新创建
+        let afterWindow = try XCTUnwrap(request(url: targetURL, active: false, at: baseTime.addingTimeInterval(8.0)))
+        XCTAssertEqual(createCalls, 4)
+        XCTAssertFalse(afterWindow === recreated)
+
+        // 5. 空白标签（url == nil）不做防重合并，连续两次应各自创建新标签
+        let blank1 = try XCTUnwrap(request(url: nil, active: false, at: baseTime.addingTimeInterval(8.1)))
+        let blank2 = try XCTUnwrap(request(url: nil, active: false, at: baseTime.addingTimeInterval(8.2)))
+        XCTAssertEqual(createCalls, 6)
+        XCTAssertFalse(blank1 === blank2)
+
+        // 6. 冷启动无打开窗口（host == nil）首次建窗后，重放解析到新窗口 frontmostController 时仍应命中防重
+        let coldSession = try makeSession(mode: .ephemeral, name: "冷启动无窗口防重测试")
+        try workspace.enableExtension(record.id, for: coldSession.profile.id)
+        let coldRuntime = try XCTUnwrap(coldSession.extensionRuntime as? WebExtensionRuntime)
+        await coldRuntime.load(record)
+        let coldContext = try XCTUnwrap(coldRuntime.context(for: record.id))
+        let coldBridge = try XCTUnwrap(coldSession.extensionBridge)
+        XCTAssertTrue(coldSession.openControllers.isEmpty)
+
+        let coldURL = try XCTUnwrap(URL(string: "https://dedupe.example.com/cold-start"))
+        var coldCreateCalls = 0
+        let coldFirst = try XCTUnwrap(
+            coldBridge.openOrDeduplicateExtensionTab(
+                url: coldURL,
+                shouldBeActive: false,
+                in: nil,
+                for: coldContext,
+                now: baseTime
+            ) {
+                coldCreateCalls += 1
+                guard let opened = coldBridge.openTabForExtension(in: nil, url: coldURL, background: true) else { return nil }
+                return coldBridge.tab(for: opened)
+            }
+        )
+        let coldOpenedController = try XCTUnwrap(coldFirst.controller)
+        let coldReplayed = try XCTUnwrap(
+            coldBridge.openOrDeduplicateExtensionTab(
+                url: coldURL,
+                shouldBeActive: false,
+                in: coldOpenedController,
+                for: coldContext,
+                now: baseTime.addingTimeInterval(1.0)
+            ) {
+                coldCreateCalls += 1
+                guard let opened = coldBridge.openTabForExtension(in: coldOpenedController, url: coldURL, background: true) else { return nil }
+                return coldBridge.tab(for: opened)
+            }
+        )
+        XCTAssertEqual(coldCreateCalls, 1, "冷启动无窗口新建标签后，按新窗口重放必须命中防重")
+        XCTAssertTrue(coldFirst === coldReplayed)
+        XCTAssertEqual(coldSession.openControllers.count, 1)
+    }
 }

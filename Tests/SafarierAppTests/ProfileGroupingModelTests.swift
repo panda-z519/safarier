@@ -96,4 +96,84 @@ final class ProfileGroupingModelTests: XCTestCase {
         XCTAssertNil(SidebarDragPayload.decode("普通拖入文本"))
         XCTAssertNil(SidebarDragPayload.decode("safarier-profile:not-a-uuid"))
     }
+
+    func testMatchesSearchCoversNotesSubscriptionNodeStartupURLAndGroup() throws {
+        let (model, workspace) = try makeModel()
+        let proxy = ProxySettings(name: "东京住宅代理", kind: .socks5, host: "127.0.0.1", port: 1080)
+        try workspace.proxies.insert(proxy)
+        let sub = Subscription(
+            name: "高速机场订阅",
+            url: try XCTUnwrap(URL(string: "https://sub.example.com/list")),
+            nodes: [
+                SubscriptionNode(
+                    name: "新加坡 IEPL-01",
+                    type: .vless,
+                    server: "sg.example.com",
+                    serverPort: 443,
+                    uuid: UUID().uuidString
+                )
+            ]
+        )
+        try workspace.subscriptions.insert(sub)
+
+        let p1 = Profile(
+            name: "美区商店",
+            mode: .persistent,
+            proxyID: proxy.id,
+            timeZoneIdentifier: "America/Los_Angeles",
+            notes: "主力 Apple 账号 alice@example.com",
+            startupTabs: [
+                StartupTab(url: try XCTUnwrap(URL(string: "https://console.cloud.example.com/billing"))),
+                StartupTab(url: try XCTUnwrap(URL(string: "https://paused.internal.example.org/dashboard")), isEnabled: false),
+            ]
+        )
+        let p2 = Profile(
+            name: "出海广告",
+            mode: .persistent,
+            subscriptionID: sub.id,
+            nodeName: "新加坡 IEPL-01"
+        )
+        let p3 = Profile(
+            name: "失效节点测试",
+            mode: .ephemeral,
+            subscriptionID: sub.id,
+            nodeName: "已下线日本节点"
+        )
+        try workspace.profiles.insert(p1)
+        try workspace.profiles.insert(p2)
+        try workspace.profiles.insert(p3)
+        model.reload()
+
+        let group = try model.createGroup(name: "跨境业务组", color: .blue, assigningProfileID: p1.id)
+        let updatedP1 = try XCTUnwrap(model.profile(p1.id))
+        XCTAssertEqual(model.effectiveGroupID(for: updatedP1), group.id)
+
+        // 备注、代理名、启动页签（含暂停项）、时区（短名与 IANA 原值）、分组名均应命中 updatedP1
+        XCTAssertTrue(model.matchesSearch(updatedP1, query: "alice@example.com"))
+        XCTAssertTrue(model.matchesSearch(updatedP1, query: "东京住宅"))
+        XCTAssertTrue(model.matchesSearch(updatedP1, query: "console.cloud.example.com"))
+        XCTAssertTrue(model.matchesSearch(updatedP1, query: "paused.internal.example.org"))
+        XCTAssertTrue(model.matchesSearch(updatedP1, query: "los_angeles"))
+        XCTAssertTrue(model.matchesSearch(updatedP1, query: "los angeles"))
+        XCTAssertTrue(model.matchesSearch(updatedP1, query: "跨境业务"))
+        XCTAssertFalse(model.matchesSearch(updatedP1, query: "无关关键词"))
+
+        // 订阅名称与节点名称应命中 p2
+        XCTAssertTrue(model.matchesSearch(p2, query: "高速机场"))
+        XCTAssertTrue(model.matchesSearch(p2, query: "IEPL-01"))
+        XCTAssertFalse(model.matchesSearch(p2, query: "alice@example.com"))
+
+        // 缺失节点也应支持按原订阅名或原节点名搜出
+        XCTAssertTrue(model.matchesSearch(p3, query: "高速机场"))
+        XCTAssertTrue(model.matchesSearch(p3, query: "已下线日本"))
+
+        // 启用「时区跟随代理」时不应误命中历史遗留的手动 timeZoneIdentifier
+        let p4 = Profile(
+            name: "跟随代理时区环境",
+            mode: .persistent,
+            timeZoneIdentifier: "Asia/Tokyo",
+            followProxyTimeZone: true
+        )
+        XCTAssertFalse(model.matchesSearch(p4, query: "tokyo"))
+    }
 }

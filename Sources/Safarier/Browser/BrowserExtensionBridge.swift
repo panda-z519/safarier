@@ -36,12 +36,27 @@ final class BrowserExtensionBridge: NSObject, WKWebExtensionControllerDelegate {
     var activePopoverHostController: BrowserWindowController? { popupController.activePopoverHostController }
     var popoverRetainer: PopoverBehaviorRetainer { popupController.popoverRetainer }
 
+    struct TabCreateDedupeKey: Hashable {
+        let extensionContextID: ObjectIdentifier
+        let windowID: ObjectIdentifier?
+        let url: URL
+        let shouldBeActive: Bool
+    }
+
+    struct RecentTabCreateEntry {
+        let timestamp: Date
+        weak var controller: BrowserWindowController?
+    }
+
     var tabsByControllerID: [ObjectIdentifier: BrowserExtensionTab] = [:]
     var windowByControllerID: [ObjectIdentifier: BrowserExtensionWindow] = [:]
     var trackedWindows: [BrowserExtensionWindow] = []
     private var lastFocusedWindowID: ObjectIdentifier?
     var lastActiveTabIDByWindow: [ObjectIdentifier: ObjectIdentifier] = [:]
     var lastKnownTabPlacement: [ObjectIdentifier: (window: BrowserExtensionWindow, index: Int)] = [:]
+    /// 短窗口防重记录：合并 Service Worker 重启期间 WebKit 重放的相同 `tabs.create` 请求。
+    var recentTabCreateRequests: [TabCreateDedupeKey: RecentTabCreateEntry] = [:]
+    var duplicateTabCreateWindow: TimeInterval = 5
     var nativeMessagingHandlers: [any ExtensionNativeMessagingHandler]
     /// 当前正在展示的扩展 Action Popup 所属扩展记录 ID，用于扩展卸载/重载时精准关闭失效弹窗。
     private(set) var activePopupRecordID: UUID?
@@ -88,6 +103,7 @@ final class BrowserExtensionBridge: NSObject, WKWebExtensionControllerDelegate {
         trackedWindows.removeAll()
         lastActiveTabIDByWindow.removeAll()
         lastKnownTabPlacement.removeAll()
+        recentTabCreateRequests.removeAll()
         lastFocusedWindowID = nil
     }
 
@@ -221,6 +237,9 @@ final class BrowserExtensionBridge: NSObject, WKWebExtensionControllerDelegate {
         let extTab = tabsByControllerID.removeValue(forKey: id)
         let extWindow = windowByControllerID.removeValue(forKey: id)
         lastKnownTabPlacement.removeValue(forKey: id)
+        recentTabCreateRequests = recentTabCreateRequests.filter {
+            $0.value.controller != nil && $0.value.controller !== controller
+        }
 
         let remainingInWindow: [BrowserWindowController]
         if let extWindow, let session {

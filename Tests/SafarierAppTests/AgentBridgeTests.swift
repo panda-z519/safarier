@@ -402,4 +402,29 @@ final class AgentBridgeTests: XCTestCase {
         XCTAssertTrue(snapshot.elements.contains { $0.tag == "button" && $0.label == "Wake" })
     }
 
+    func testStatusPreservesRequestedAboutURLAcrossWebKitNormalization() throws {
+        let host = try XCTUnwrap(session.openControllers.first)
+        let aboutURL = try XCTUnwrap(URL(string: "about:blank#startup-marker"))
+        let tab = session.openTab(in: host, url: aboutURL, background: false)
+        spin(0.25)
+        XCTAssertEqual(tab.requestedURL, aboutURL)
+
+        let statusResponse = try send(AgentRequest(action: .status))
+        let reportedAbout = try XCTUnwrap(statusResponse.tabs?.first { $0.index == 2 })
+        XCTAssertEqual(reportedAbout.url, aboutURL.absoluteString, "WebKit 归一化 about: URL 时 Agent 应保留原始请求地址")
+
+        let dataURL = try XCTUnwrap(URL(string: "data:text/html;charset=utf-8,%3Ctitle%3ERegular%20Page%3C%2Ftitle%3E%3Cp%3Eok%3C%2Fp%3E"))
+        tab.openURL(dataURL)
+        spin(0.3)
+        let afterNavigate = try send(AgentRequest(action: .status))
+        let updatedTab = try XCTUnwrap(afterNavigate.tabs?.first { $0.index == 2 })
+        XCTAssertEqual(updatedTab.url, dataURL.absoluteString)
+
+        tab.goHome(nil)
+        spin(0.25)
+        let afterGoHome = try send(AgentRequest(action: .status))
+        let homeTab = try XCTUnwrap(afterGoHome.tabs?.first { $0.index == 2 })
+        XCTAssertEqual(homeTab.url, "about:blank", "回到空白主页后不得残留旧 about: 请求网址")
+    }
+
 }

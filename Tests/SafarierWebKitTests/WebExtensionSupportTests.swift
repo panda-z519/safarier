@@ -1021,6 +1021,58 @@ final class WebExtensionSupportTests: XCTestCase {
         )
         XCTAssertEqual(stateChangeCount, countAfterCleanUnload, "真正卸载成功后应移除错误观察者")
     }
+
+    func testExternallyConnectableExcludedFromRequiredMatchPatterns() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let root = try makeTempDirectory("webextension-least-priv")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        try writeExtensionSource(
+            at: source,
+            manifest: """
+            {
+              "manifest_version": 3,
+              "name": "Least Privilege Ext",
+              "version": "1.0.0",
+              "permissions": ["storage"],
+              "host_permissions": ["https://allowed.example.com/*"],
+              "externally_connectable": {
+                "matches": ["https://external-site.example.org/*"]
+              }
+            }
+            """
+        )
+
+        let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
+        let record = try workspace.importExtension(from: source)
+        let profile = Profile(name: "persistent-least-priv", mode: .persistent)
+        try workspace.enableExtension(record.id, for: profile.id)
+
+        let factory = WebViewConfigurationFactory(
+            credentials: InMemoryCredentialStore(),
+            safariApplicationName: "Version/27.0 Safari/605.1.15",
+            extensionWorkspace: workspace
+        )
+        let output = try factory.make(profile: profile, proxy: nil, processLanguages: [])
+        let runtime = try XCTUnwrap(output.extensionRuntime as? WebExtensionRuntime)
+        await runtime.waitUntilSettled()
+
+        XCTAssertEqual(runtime.states[record.id], .loaded)
+        let context = try XCTUnwrap(runtime.context(for: record.id))
+        XCTAssertFalse(context.hasAccessToPrivateData)
+
+        let allowedPattern = try WKWebExtension.MatchPattern(string: "https://allowed.example.com/*")
+        let externalPattern = try WKWebExtension.MatchPattern(string: "https://external-site.example.org/*")
+        let computedRequired = WebExtensionRuntime.requiredMatchPatterns(for: context.webExtension)
+        XCTAssertTrue(computedRequired.contains(allowedPattern))
+        XCTAssertFalse(
+            computedRequired.contains(externalPattern),
+            "externally_connectable.matches 不得混入默认显式授予的必需宿主规则"
+        )
+        XCTAssertEqual(context.permissionStatus(for: allowedPattern), .grantedExplicitly)
+        XCTAssertNotEqual(context.permissionStatus(for: externalPattern), .grantedExplicitly)
+    }
 }
 
 @MainActor

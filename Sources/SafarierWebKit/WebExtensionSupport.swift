@@ -511,9 +511,10 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
 
             let context = WKWebExtensionContext(for: extensionObject)
             context.uniqueIdentifier = record.id.uuidString
-            if profileMode == .ephemeral {
-                context.hasAccessToPrivateData = true
-            }
+            // 本仓以「按环境显式启用 + ignoreGlobalExtensions」作为临时环境的扩展授权边界；
+            // 临时环境底层使用 nonPersistent 数据存储，必须开启 hasAccessToPrivateData，
+            // 否则未声明 tabs 权限的扩展（如 nativeMessaging / Userscripts）其内容脚本无法与后台页通信。
+            context.hasAccessToPrivateData = (profileMode == .ephemeral)
             context.isInspectable = isInspectable
             context.inspectionName = record.name
             context.unsupportedAPIs = Self.defaultUnsupportedAPIs
@@ -817,17 +818,13 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
     }
 
     /// 计算扩展在加载时应默认显式授予的必需匹配规则集合：
-    /// 完整保留 `requestedPermissionMatchPatterns` 与 `content_scripts[].matches`，仅排除纯可选且非必需的规则。
+    /// 仅保留 manifest 声明的 `requestedPermissionMatchPatterns` 与 `content_scripts[].matches`，
+    /// 严禁并入 `allRequestedMatchPatterns`（其包含 `externally_connectable` 与纯可选权限）。
     static func requiredMatchPatterns(
         for extensionObject: WKWebExtension
     ) -> Set<WKWebExtension.MatchPattern> {
-        let contentScriptPatterns = contentScriptMatchPatterns(from: extensionObject.manifest)
-        let protectedRequiredPatterns = extensionObject.requestedPermissionMatchPatterns
-            .union(contentScriptPatterns)
-        let optionalOnlyPatterns = extensionObject.optionalPermissionMatchPatterns
-            .subtracting(protectedRequiredPatterns)
-        return protectedRequiredPatterns
-            .union(extensionObject.allRequestedMatchPatterns.subtracting(optionalOnlyPatterns))
+        extensionObject.requestedPermissionMatchPatterns
+            .union(contentScriptMatchPatterns(from: extensionObject.manifest))
     }
 
     /// 显式授予扩展声明的必需权限与非可选匹配规则，使内容脚本和宿主权限在加载后立即可用。

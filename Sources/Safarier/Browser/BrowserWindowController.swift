@@ -74,6 +74,8 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     var extensionsPuzzlePopover: NSPopover?
     /// 后台恢复标签尚未加载时的待载入网址：切换激活或刷新时才真正触发 webView.load。
     private(set) var deferredURL: URL?
+    /// 浏览器实际请求的原始网址：用于在 WebKit 归一化特殊 `about:` URL 时保留原始启动目标。
+    private(set) var requestedURL: URL?
     /// 记录最近已知的多标签 tabGroup（由 BrowserSession 统一维护），避免 AppKit 在 windowWillClose 前拆离造成误判。
     private(set) weak var knownTabGroup: NSWindowTabGroup?
     /// 当前显示的是我们自己的出错页时，记下原本要打开的网址（重新载入时重试它）。
@@ -426,6 +428,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     func load(_ url: URL?, initiator: NavigationInitiator = .browser) -> Bool {
         clearPendingPageState()
         guard let url else {
+            requestedURL = nil
             updateState()
             wantsAddressFocus = true
             if window.isKeyWindow { focusAddressIfWanted() }
@@ -436,6 +439,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
 
     /// 为整窗恢复中的后台标签预置目标网址：暂不发起网络加载，但立刻显示域名与地址栏，也不构建起始页。
     func prepareDeferredLoad(_ url: URL) {
+        requestedURL = url
         deferredURL = url
         failedURL = nil
         showingHome = false
@@ -511,6 +515,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
             return false
         }
         _ = swapWebViewIfNeeded(for: url)
+        requestedURL = url
         pendingLoad = PendingLoad(navigation: webView.load(request), url: url, initiator: initiator)
         return true
     }
@@ -817,11 +822,13 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     @objc func goBack(_ sender: Any?) {
         hideHistory()
         failedURL = nil
+        requestedURL = nil
         webView.goBack()
     }
     @objc func goForward(_ sender: Any?) {
         hideHistory()
         failedURL = nil
+        requestedURL = nil
         webView.goForward()
     }
     /// ⌘D：弹出原生 Safari 风格下拉表单，把当前网页（或手动编辑的网址）加入本环境的启动页签。
@@ -932,6 +939,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
             open(start)
         } else {
             let blankURL = URL(string: "about:blank")!
+            requestedURL = nil
             _ = swapWebViewIfNeeded(for: blankURL)
             inspectorDismissedStartPage = false
             showingHome = true
@@ -1858,8 +1866,10 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
 
     /// 真正打开了别的网页（点链接、手势后退等）：出错页记下的网址作废，⌘R 重新载入的是当前页。
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        let isPendingNavigationCommit = pendingLoad?.navigation === navigation
         // 别的导航先提交了也说明我们那次已经结束；还没对上决策的载入只认自己的提交。
-        if pendingLoad?.navigation === navigation || pendingLoad?.matched == true { pendingLoad = nil }
+        if isPendingNavigationCommit || pendingLoad?.matched == true { pendingLoad = nil }
+        if !isPendingNavigationCommit { requestedURL = nil }
         if let failedURL, webView.url != failedURL { self.failedURL = nil }
         committedURL = webView.url
         pendingNavigationURL = nil
