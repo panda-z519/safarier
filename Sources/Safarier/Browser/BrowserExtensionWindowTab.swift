@@ -533,6 +533,59 @@ extension BrowserExtensionBridge {
         return openedTab
     }
 
+    /// WebKit 在扩展 Service Worker 重启期间可能重放同一条 `tabs.create` 请求；
+    /// 对带明确 URL 的重复请求在短窗口内按目标逻辑窗口合并，避免单次动作连开多张相同标签。
+    func openOrDeduplicateExtensionTab(
+        url: URL?,
+        shouldBeActive: Bool,
+        in host: BrowserWindowController?,
+        for extensionContext: WKWebExtensionContext,
+        now: Date = Date(),
+        create: () -> BrowserExtensionTab?
+    ) -> BrowserExtensionTab? {
+        guard let session else { return nil }
+        var dedupeKey: TabCreateDedupeKey?
+        if duplicateTabCreateWindow > 0, let targetURL = url {
+            let targetWindowID = host.map { ObjectIdentifier(window(for: $0)) }
+            let key = TabCreateDedupeKey(
+                extensionContextID: ObjectIdentifier(extensionContext),
+                windowID: targetWindowID,
+                url: targetURL,
+                shouldBeActive: shouldBeActive
+            )
+            recentTabCreateRequests = recentTabCreateRequests.filter { _, entry in
+                let elapsed = now.timeIntervalSince(entry.timestamp)
+                return elapsed >= 0 && elapsed < duplicateTabCreateWindow && entry.controller != nil
+            }
+            if let existing = recentTabCreateRequests[key] {
+                if let existingController = existing.controller,
+                   session.openControllers.contains(where: { $0 === existingController }) {
+                    return tab(for: existingController)
+                }
+                // 原标签已关闭时不能误返无关宿主标签，直接失效缓存并放行重建。
+                recentTabCreateRequests.removeValue(forKey: key)
+            }
+            dedupeKey = key
+        }
+        let openedTab = create()
+        if let dedupeKey, let openedTab {
+            let entry = RecentTabCreateEntry(timestamp: now, controller: openedTab.controller)
+            recentTabCreateRequests[dedupeKey] = entry
+            // 冷启动尚无打开窗口时首次请求的 windowID 为 nil；新窗口建好后重放会解析到该窗口，
+            // 同步登记实际归属的逻辑窗口键，确保冷启动重放同样命中防重。
+            if dedupeKey.windowID == nil, let openedController = openedTab.controller {
+                let resolvedKey = TabCreateDedupeKey(
+                    extensionContextID: dedupeKey.extensionContextID,
+                    windowID: ObjectIdentifier(window(for: openedController)),
+                    url: dedupeKey.url,
+                    shouldBeActive: dedupeKey.shouldBeActive
+                )
+                recentTabCreateRequests[resolvedKey] = entry
+            }
+        }
+        return openedTab
+    }
+
     func webExtensionController(
         _ controller: WKWebExtensionController,
         openNewTabUsing configuration: WKWebExtension.TabConfiguration,
@@ -556,7 +609,14 @@ extension BrowserExtensionBridge {
             completionHandler(nil, Self.localNetworkBlockedError)
             return
         }
-        let openedTab = openConfiguredTab(url: configuration.url, in: host, configuration: configuration)
+        let openedTab = openOrDeduplicateExtensionTab(
+            url: configuration.url,
+            shouldBeActive: configuration.shouldBeActive,
+            in: host,
+            for: extensionContext
+        ) {
+            openConfiguredTab(url: configuration.url, in: host, configuration: configuration)
+        }
         completionHandler(openedTab, nil)
     }
 

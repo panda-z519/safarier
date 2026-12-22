@@ -190,15 +190,38 @@ extension ManagerModel {
         }
     }
 
-    /// 侧边栏搜索匹配：按环境名、代理/节点名或时区不区分大小写过滤。
+    /// 侧边栏搜索匹配：按环境名、备注、代理/订阅/节点名、启动页签网址、时区或所属分组名不区分大小写过滤。
     func matchesSearch(_ profile: Profile, query: String) -> Bool {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
-        let proxyName = DisplayText.proxyName(proxyBinding(for: profile)).lowercased()
-        let timeZone = DisplayText.shortTimeZone(of: profile).lowercased()
-        return profile.name.lowercased().contains(trimmed)
-            || proxyName.contains(trimmed)
-            || timeZone.contains(trimmed)
+        if profile.name.localizedCaseInsensitiveContains(trimmed) { return true }
+        if profile.notes.localizedCaseInsensitiveContains(trimmed) { return true }
+        let binding = proxyBinding(for: profile)
+        if DisplayText.proxyName(binding).localizedCaseInsensitiveContains(trimmed) { return true }
+        switch binding {
+        case .node(let subscription, _):
+            if subscription.name.localizedCaseInsensitiveContains(trimmed) { return true }
+        case .missingNode(let subscription, let node):
+            if subscription?.localizedCaseInsensitiveContains(trimmed) == true
+                || node.localizedCaseInsensitiveContains(trimmed) {
+                return true
+            }
+        default:
+            break
+        }
+        if profile.startupTabs.contains(where: { $0.url.absoluteString.localizedCaseInsensitiveContains(trimmed) }) {
+            return true
+        }
+        if DisplayText.shortTimeZone(of: profile).localizedCaseInsensitiveContains(trimmed)
+            || (!profile.followProxyTimeZone && profile.timeZoneIdentifier?.localizedCaseInsensitiveContains(trimmed) == true) {
+            return true
+        }
+        if let groupID = profile.groupID,
+           let groupName = profileGroups.first(where: { $0.id == groupID })?.name,
+           groupName.localizedCaseInsensitiveContains(trimmed) {
+            return true
+        }
+        return false
     }
 
     /// 侧边栏当前可见环境的单一数据源（同时供列表渲染与键盘 ↑/↓ 导航复用，确保所见即所选）。
