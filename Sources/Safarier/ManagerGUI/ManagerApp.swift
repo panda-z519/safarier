@@ -189,6 +189,7 @@ struct ManagerApp: App {
                 }
         }
         .defaultSize(width: 1080, height: 700)
+        .windowResizability(.contentMinSize)
         .commands {
             SidebarCommands()
             CommandGroup(replacing: .appInfo) {

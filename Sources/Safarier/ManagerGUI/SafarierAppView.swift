@@ -28,7 +28,10 @@ struct SafarierAppView: View {
                         Divider()
                     }
                     detail
+                        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
                 }
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
+                .navigationSplitViewColumnWidth(min: 500, ideal: 590)
             }
         }
         .tint(currentColorTheme.accentColor)
@@ -142,19 +145,24 @@ struct SafarierAppView: View {
 
     @ViewBuilder
     private var placeholder: some View {
-        if model.profiles.isEmpty {
-            ContentUnavailableView {
-                Label("还没有环境", systemImage: "square.stack.3d.up")
-            } description: {
-                Text("每个环境有独立的 Cookie、存储、语言、时区和代理，在自己的窗口里运行。")
-            } actions: {
-                Button("新建环境…") { model.sheet = .newProfile() }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
+        Group {
+            if model.profiles.isEmpty {
+                ContentUnavailableView {
+                    Label("还没有环境", systemImage: "square.stack.3d.up")
+                } description: {
+                    Text("每个环境有独立的 Cookie、存储、语言、时区和代理，在自己的窗口里运行。")
+                } actions: {
+                    Button("新建环境…") { model.sheet = .newProfile() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                }
+            } else {
+                ContentUnavailableView("选择环境、代理或订阅", systemImage: "sidebar.left", description: Text("在左侧列表里选择要查看的项目。"))
             }
-        } else {
-            ContentUnavailableView("选择环境、代理或订阅", systemImage: "sidebar.left", description: Text("在左侧列表里选择要查看的项目。"))
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .navigationTitle("Safarier")
+        .navigationSubtitle("")
     }
 
     // MARK: - 确认框
@@ -227,7 +235,7 @@ struct UpdateBannerView: View {
 
     var body: some View {
         let copy = UpdateNoticeCopy.banner(currentVersion: AboutAndUpdateController.currentVersion, release: release)
-        HStack(spacing: 12) {
+        let infoBlock = HStack(spacing: 12) {
             Image(systemName: copy.showsPreviewBadge ? "flask.fill" : "arrow.down.circle.fill")
                 .font(.title2)
                 .foregroundStyle(copy.showsPreviewBadge ? palette.warningBadgeText : palette.accentColor)
@@ -253,7 +261,9 @@ struct UpdateBannerView: View {
                 }
             }
             .layoutPriority(1)
-            Spacer(minLength: 8)
+        }
+
+        let actionButtons = HStack(spacing: 8) {
             if model.isInstallingUpdate {
                 ProgressView().controlSize(.small)
             }
@@ -266,13 +276,34 @@ struct UpdateBannerView: View {
                 .disabled(model.isInstallingUpdate)
             Button("查看 GitHub 项目") { AboutAndUpdateController.openGitHub() }
                 .fixedSize()
-            Button { model.isUpdateBannerDismissed = true } label: {
-                Image(systemName: "xmark")
+        }
+
+        let dismissButton = Button { model.isUpdateBannerDismissed = true } label: {
+            Image(systemName: "xmark")
+        }
+        .buttonStyle(.borderless)
+        .help(L10n.text("隐藏本次提醒"))
+        .accessibilityLabel(L10n.text("隐藏本次提醒"))
+        .disabled(model.isInstallingUpdate)
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                infoBlock
+                Spacer(minLength: 8)
+                actionButtons
+                dismissButton
             }
-            .buttonStyle(.borderless)
-            .help(L10n.text("隐藏本次提醒"))
-            .accessibilityLabel(L10n.text("隐藏本次提醒"))
-            .disabled(model.isInstallingUpdate)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    infoBlock
+                    Spacer(minLength: 8)
+                    dismissButton
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    actionButtons
+                }
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)

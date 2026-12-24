@@ -97,29 +97,18 @@ struct NetworkResourcesView: View {
     }
 
     private var topBar: some View {
-        HStack(spacing: 10) {
-            if !model.profiles.isEmpty {
-                WorkspaceTopBarButton(
-                    style: .back,
-                    title: L10n.text("返回环境"),
-                    systemImage: "chevron.left"
-                ) {
-                    model.toggleNetworkResources()
-                }
-                .help("返回环境列表")
-            }
+        let tabItems = [
+            WorkspaceSegmentedTabItem(
+                tab: Tab.proxies,
+                title: L10n.text("独立代理（%lld）", model.proxies.count)
+            ),
+            WorkspaceSegmentedTabItem(
+                tab: Tab.subscriptions,
+                title: L10n.text("订阅（%lld）", model.subscriptions.count)
+            ),
+        ]
 
-            Picker("网络资源", selection: tabBinding) {
-                Text(L10n.text("独立代理（%lld）", model.proxies.count)).tag(Tab.proxies)
-                Text(L10n.text("订阅（%lld）", model.subscriptions.count)).tag(Tab.subscriptions)
-            }
-            .pickerStyle(.segmented)
-            .controlSize(.regular)
-            .labelsHidden()
-            .frame(minWidth: 220, maxWidth: 420)
-
-            Spacer(minLength: 8)
-
+        let trailingActions = HStack(spacing: 8) {
             if activeTab == .proxies {
                 WorkspaceTopBarButton(
                     style: .primary,
@@ -146,6 +135,56 @@ struct NetworkResourcesView: View {
                     systemImage: "plus"
                 ) {
                     model.sheet = .newSubscription
+                }
+            }
+        }
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                if !model.profiles.isEmpty {
+                    WorkspaceTopBarButton(
+                        style: .back,
+                        title: L10n.text("返回环境"),
+                        systemImage: "chevron.left"
+                    ) {
+                        model.toggleNetworkResources()
+                    }
+                    .help("返回环境列表")
+                }
+
+                WorkspaceSegmentedTabBar(
+                    accessibilityLabel: L10n.text("网络资源"),
+                    items: tabItems,
+                    selection: tabBinding
+                )
+
+                Spacer(minLength: 8)
+
+                trailingActions
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    if !model.profiles.isEmpty {
+                        WorkspaceTopBarButton(
+                            style: .back,
+                            title: L10n.text("返回环境"),
+                            systemImage: "chevron.left"
+                        ) {
+                            model.toggleNetworkResources()
+                        }
+                        .help("返回环境列表")
+                    }
+                    Spacer(minLength: 8)
+                    trailingActions
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    WorkspaceSegmentedTabBar(
+                    accessibilityLabel: L10n.text("网络资源"),
+                    items: tabItems,
+                    selection: tabBinding
+                )
                 }
             }
         }
@@ -205,19 +244,41 @@ struct NetworkResourcesView: View {
         }
     }
 
-    /// 统一的左右分栏骨架（260pt 列表 + 1pt 分割线 + 详情区，兼顾长主机地址与四语文案不截断）。
+    /// 根据详情区可用宽度计算代理/订阅左列表宽度：宽窗保持 260pt，窄窗平滑压缩，确保左右栏与分割线之和严格不超出可用宽度。
+    static func resolvedSplitListWidth(for availableWidth: CGFloat) -> CGFloat {
+        let safeWidth = max(0, floor(availableWidth))
+        guard safeWidth > 1 else { return 0 }
+        if safeWidth >= 660 {
+            return 260
+        }
+        return min(260, max(180, floor(safeWidth * 0.36)), max(0, safeWidth - 1))
+    }
+
+    /// 统一的左右分栏骨架：基于实际可用宽度分配左右两栏，避免内部表/表单固有宽度反推撑大主窗口。
     private func splitPane<ListContent: View, DetailContent: View>(
         @ViewBuilder list: () -> ListContent,
         @ViewBuilder detail: () -> DetailContent
     ) -> some View {
-        HStack(spacing: 0) {
-            list()
-                .frame(width: 260)
-            Rectangle()
-                .fill(palette.borderColor)
-                .frame(width: 1)
-            detail()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        let listView = list()
+        let detailView = detail()
+        return GeometryReader { proxy in
+            let availableWidth = max(0, floor(proxy.size.width))
+            let listWidth = Self.resolvedSplitListWidth(for: availableWidth)
+            let detailWidth = max(0, availableWidth - listWidth - 1)
+            HStack(spacing: 0) {
+                listView
+                    .frame(width: listWidth, alignment: .topLeading)
+                    .frame(maxHeight: .infinity)
+                    .clipped()
+                Rectangle()
+                    .fill(palette.borderColor)
+                    .frame(width: 1)
+                detailView
+                    .frame(width: detailWidth, alignment: .topLeading)
+                    .frame(maxHeight: .infinity)
+                    .clipped()
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
         }
     }
 
