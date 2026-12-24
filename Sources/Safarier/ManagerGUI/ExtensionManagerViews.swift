@@ -199,6 +199,7 @@ struct ProfileExtensionsSection: View {
             }
         }
         .extensionRemovalConfirmation($pendingRemoval, model: model)
+        .extensionConsentSheet(model: model)
     }
 
     @ViewBuilder
@@ -207,6 +208,8 @@ struct ProfileExtensionsSection: View {
         let isUserscripts = UserscriptsNativeHost.isUserscriptsExtensionName(record.name)
         let scopeState = model.extensionScopeState(record, for: profile.id)
         let ignoredGlobally = profile.ignoreGlobalExtensions && record.isEnabledGlobally
+        let consentEvaluation = isEnabledInProfile ? model.extensionConsentEvaluation(for: record, profile: profile) : nil
+        let hasPermissionExpansion = consentEvaluation?.status == .needsConfirmation(reason: .permissionsExpanded)
 
         VStack(alignment: .leading, spacing: 10) {
             ProfileExtensionRow(
@@ -222,6 +225,39 @@ struct ProfileExtensionsSection: View {
                 onInspect: { model.openExtensionsWorkspace(tab: .installed, selecting: record.id) },
                 onRemove: { pendingRemoval = record }
             )
+
+            if hasPermissionExpansion {
+                let reconfirmGlobal = record.isEnabledGlobally
+                    && model.extensionConsentEvaluation(for: record, scope: .global)?.status == .needsConfirmation(reason: .permissionsExpanded)
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: "exclamationmark.shield.fill")
+                        .font(.caption)
+                        .foregroundStyle(palette.warningBadgeText)
+                    Text("扩展权限已变更，重新确认后生效")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.warningBadgeText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 6)
+                    Button("重新确认权限") {
+                        if reconfirmGlobal {
+                            model.reconfirmExtensionPermissions(for: record, scope: .global)
+                        } else {
+                            model.reconfirmExtensionPermissions(
+                                for: record,
+                                scope: .profile(profile.id, ignoreGlobal: profile.ignoreGlobalExtensions),
+                                targetProfile: profile
+                            )
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(RoundedRectangle(cornerRadius: 8).fill(palette.warningBadgeBackground))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.warningBadgeBorder, lineWidth: 1))
+            }
 
             if isUserscripts && isEnabledInProfile {
                 ProfileUserscriptsSection(

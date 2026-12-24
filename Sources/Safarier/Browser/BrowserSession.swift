@@ -60,6 +60,8 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     private let preparePopup: @MainActor (WKWebViewConfiguration) -> PrivacyCapabilityReport
     private let prepareNavigationPreferences: @MainActor (WKWebpagePreferences) -> Void
     private(set) var lastPopupReport: PrivacyCapabilityReport?
+    /// 刚刚由 `admitsPopup` 校验并准备好的弹窗配置，避免打开视图时重复准备。
+    private weak var admittedPopup: WKWebViewConfiguration?
     let deviceSimulation: DeviceSimulation?
     /// 第一次给 WebView 套机型模拟的结果；和 `viewportFit` 合起来决定能力报告里的 deviceModel。
     private var deviceSimulationState: CapabilityState?
@@ -71,6 +73,9 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     private var reportPrinted = false
     private var didFinishLaunching = false
     private var pendingStartup: (urls: [URL], background: Bool)?
+    /// 启动页签需等待已启用扩展及其后台脚本就绪后再打开（最多等 `extensionStartupTimeout` 秒），见 `start(urls:background:)`。
+    private var waitedForExtensions = false
+    static let extensionStartupTimeout: TimeInterval = 5.0
     /// 默认关闭：普通浏览时不向系统登记可远程检查的调试目标。「开发 → 允许检查网页元素」打开，
     /// ⌥⌘I / ⌥⌘C 打开检查器时也会自动打开（之后新开的窗口、网页弹窗都跟着这个值）。网页读不到它。
     private(set) var inspectable = false
@@ -182,13 +187,63 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         agentBridge = nil
     }
 
+    /// 等待 `ready` 完成或达到 `timeout` 秒后，严格只执行一次 `action`（竞速先到者胜出并取消另一侧）。
+    static func runOnce(
+        after ready: @escaping @MainActor () async -> Void,
+        timeout: TimeInterval,
+        _ action: @escaping @MainActor () -> Void
+    ) {
+        @MainActor
+        final class OnceGate {
+            var finished = false
+            var readyTask: Task<Void, Never>?
+            var timeoutTask: Task<Void, Never>?
+
+            func fire(_ action: @MainActor () -> Void) {
+                guard !finished else { return }
+                finished = true
+                readyTask?.cancel()
+                timeoutTask?.cancel()
+                readyTask = nil
+                timeoutTask = nil
+                action()
+            }
+        }
+
+        let gate = OnceGate()
+        let clampedTimeout = max(0, timeout)
+        gate.readyTask = Task { @MainActor in
+            await ready()
+            gate.fire(action)
+        }
+        gate.timeoutTask = Task { @MainActor in
+            if clampedTimeout > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(clampedTimeout * 1_000_000_000))
+            }
+            guard !Task.isCancelled else { return }
+            gate.fire(action)
+        }
+    }
+
     func start(url: URL?, background: Bool = false) {
         start(urls: url.map { [$0] } ?? [], background: background)
     }
 
     /// 启动页签共用一个窗口，全部挂好后再统一选中第一项并决定前后台显示，避免中途切页和窗口闪烁。
     func start(urls: [URL], background: Bool = false) {
-        _ = try? startAgentBridge()
+        // 扩展后台脚本尚未完成监听器注册时，启动页签里内容脚本发出的消息可能丢失：
+        // 先等待扩展后台就绪（最多 `extensionStartupTimeout` 秒），再打开启动页签并开放 Agent 桥接。
+        // 没有启用扩展时 runtime.states 为空，无需等待，同步立即开窗。
+        if let runtime = extensionRuntime, !runtime.states.isEmpty, !waitedForExtensions {
+            waitedForExtensions = true
+            Self.runOnce(
+                after: { _ = await runtime.waitUntilBackgroundReady(timeout: Self.extensionStartupTimeout) },
+                timeout: Self.extensionStartupTimeout
+            ) { [weak self] in
+                self?.start(urls: urls, background: background)
+            }
+            return
+        }
         let first = openWindow(url: urls.first, background: true)
         first.window.center()
         var anchor = first
@@ -200,6 +255,8 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
             TestWindowPresentation.activateApp(ignoringOtherApps: true)
             first.window.makeKeyAndOrderFront(nil)
         }
+        // 启动页签全部建好并选中后再开放 Agent socket：一旦应答，Agent 就会认为启动页签已就位。
+        _ = try? startAgentBridge()
     }
 
     /// Runner 入口在 `app.run()` 之前调这里：等 `applicationDidFinishLaunching` 完成再建窗并激活，
@@ -391,10 +448,18 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
 
     func makeWebView(configuration customConfiguration: WKWebViewConfiguration?, alignPopup: Bool = true) -> BrowserWebView {
         // 网页打开的视图必须原样用 WebKit 交来的配置（window.opener 在里面），只在它上面补齐页面级设置。
-        if alignPopup, let customConfiguration { alignPopupConfiguration(customConfiguration) }
+        // createWebViewWith 已通过 admitsPopup 准备过；这里兜底直接携带配置建窗的调用方。
+        if alignPopup, let customConfiguration, customConfiguration !== admittedPopup {
+            alignPopupConfiguration(customConfiguration)
+        }
+        admittedPopup = nil
         let webView = BrowserWebView(frame: NSRect(origin: .zero, size: Self.defaultContentSize), configuration: customConfiguration ?? configuration)
         webView.allowsBackForwardNavigationGestures = true
         webView.allowsMagnification = true
+        // 重按链接触发的系统预览面板会脱离本环境代理自行加载目标页面，代理环境下必须禁用。
+        if report[.proxy].name == "active" {
+            webView.allowsLinkPreview = false
+        }
         webView.isInspectable = inspectable
         WebViewSPI.setDeveloperExtrasEnabled(inspectable, on: webView.configuration.preferences)
         return webView
@@ -405,11 +470,24 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         prepareNavigationPreferences(preferences)
     }
 
+    /// 准备并校验网页请求的弹窗配置：若其中仍存在可绕过当前环境代理的通道则返回 false，拒绝打开弹窗。
+    func admitsPopup(_ popupConfiguration: WKWebViewConfiguration) -> Bool {
+        alignPopupConfiguration(popupConfiguration)
+        var popup = lastPopupReport ?? PrivacyCapabilityReport()
+        popup.set(report[.proxy], for: .proxy)
+        guard let reason = ProxyBypassGuard.reasonNotToStart(popup) else {
+            admittedPopup = popupConfiguration
+            return true
+        }
+        FileHandle.standardError.write(Data("[proxy] pop-up refused: \(reason)\n".utf8))
+        return false
+    }
+
     /// 本会话里生效的项，在弹窗上没生效就记一行日志（逐项明细不打，每个弹窗都会走一遍）。
     private func alignPopupConfiguration(_ popupConfiguration: WKWebViewConfiguration) {
         let popup = preparePopup(popupConfiguration)
         lastPopupReport = popup
-        for feature in [PrivacyFeature.advancedPrivacyProtections, .webRTCDisabled, .safariAPIs, .webGPU]
+        for feature in [PrivacyFeature.advancedPrivacyProtections, .webRTCDisabled, .safariAPIs, .webGPU, .proxyBypassGuard]
         where report[feature].name == "active" && popup[feature].name != "active" {
             FileHandle.standardError.write(Data("[spi] popup：\(feature.rawValue) \(popup[feature].summary)\n".utf8))
         }
@@ -482,6 +560,9 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         let batchClosing = closingExtensionWindowBatch.remove(ObjectIdentifier(controller)) != nil
         if #available(macOS 15.4, *) {
             extensionBridge?.willCloseController(controller, batchWindowClosing: batchClosing)
+        }
+        if controllers.isEmpty {
+            shutdownExtensionConsentPresenterIfLoaded()
         }
     }
 
@@ -810,6 +891,8 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     }
 
     private func closeAllWindowsAndDetachDataStore() {
+        removeExtensionsSyncObserver()
+        shutdownExtensionConsentPresenterIfLoaded()
         if #available(macOS 15.4, *) {
             extensionBridge?.shutdown()
             extensionBridgeStorage = nil
@@ -925,6 +1008,16 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     @objc func cycleWindowsBackward(_ sender: Any?) { cycleWindows(forward: false) }
     @objc func openManager(_ sender: Any?) { ManagerLauncher.openOrWakeManager(workspace: workspace) }
 
+    /// 可注入的快速切换器请求钩子（默认走 `ManagerLauncher.openOrWakeManager(..., request: .showQuickSwitcher)`，单测可替换）。
+    var onRequestQuickSwitcher: @MainActor (SafarierWorkspace) -> Void = { workspace in
+        ManagerLauncher.openOrWakeManager(workspace: workspace, request: .showQuickSwitcher)
+    }
+
+    /// ⌥⌘K：由管理器展示快速切换面板，统一掌握各环境运行状态并在启动时执行全量检查。
+    @objc func quickSwitchEnvironment(_ sender: Any?) {
+        onRequestQuickSwitcher(workspace)
+    }
+
     // MARK: - ⌘D 启动页签写入与撤销
 
     /// 读取当前环境在磁盘上的最新启动页签；读取失败时回落到内存快照。
@@ -1012,7 +1105,8 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         case #selector(toggleConfirmBeforeClose(_:)): item.state = confirmsBeforeClose ? .on : .off; return true
         case #selector(newWindow(_:)), #selector(newTab(_:)), #selector(focusLocation(_:)),
              #selector(cycleWindowsForward(_:)), #selector(cycleWindowsBackward(_:)),
-             #selector(showHistory(_:)), #selector(openHistoryEntry(_:)), #selector(openManager(_:)): return true
+             #selector(showHistory(_:)), #selector(openHistoryEntry(_:)), #selector(openManager(_:)),
+             #selector(quickSwitchEnvironment(_:)): return true
         default: return false
         }
     }
@@ -1068,6 +1162,7 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         // ⌘Q 时窗口都还开着：记下全部标签。关掉最后一个窗口时已经在关窗口那里记过了。
         if !controllers.isEmpty, !destroyedDisposableProfile { saveLastSession(openTabURLs) }
         removeExtensionsSyncObserver()
+        shutdownExtensionConsentPresenterIfLoaded()
         if #available(macOS 15.4, *) { extensionBridge?.shutdown() }
         if !destroyedDisposableProfile { history.flush() }
         stopAgentBridge()

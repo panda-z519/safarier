@@ -56,7 +56,9 @@ final class ProxyStringParserTests: XCTestCase {
     func testAutoFillSkipsSingleCharHostPortTypingButTriggersOnPaste() {
         XCTAssertNil(ProxyStringParser.parseForAutoFill(oldValue: "1.2.3.4:80", newValue: "1.2.3.4:808"))
         XCTAssertNotNil(ProxyStringParser.parseForAutoFill(oldValue: "", newValue: "1.2.3.4:8080"))
-        XCTAssertNotNil(ProxyStringParser.parseForAutoFill(oldValue: "1.2.3.4:8080:u:", newValue: "1.2.3.4:8080:u:p"))
+        // 逐字输入哪怕已经拼出可解析前缀也不触发自动填充，防止把后续密码输入打进主机栏。
+        XCTAssertNil(ProxyStringParser.parseForAutoFill(oldValue: "1.2.3.4:8080:u:", newValue: "1.2.3.4:8080:u:p"))
+        XCTAssertNotNil(ProxyStringParser.parseForAutoFill(oldValue: "127.0.0.1", newValue: "1.2.3.4:8080:u:p"))
     }
 
     func testParsesFourPartColonProxyContainingAtSignInCredentials() throws {
@@ -363,5 +365,24 @@ final class ProxyStringParserTests: XCTestCase {
 
         // 含 `@` 的损坏 URI 仍被拒绝，不得误解析
         XCTAssertNil(ProxyStringParser.parse("socks5://user:1080#secretpass@broken.invalid"))
+    }
+
+    func testLaterReadingStaysLinearOnHostileAtSignLines() throws {
+        let hostileAtOnly = "#" + String(repeating: "@", count: 3800)
+        let hostileRepeatedEndpoints = "?a" + String(repeating: "@1.1.1.1:80#", count: 300)
+        let validLongPasswordWithManyAts = "socks5://alice:p#" + String(repeating: "@", count: 3500) + "@192.0.2.1:1080#OK"
+
+        let start = Date()
+        for _ in 0..<20 {
+            XCTAssertNil(ProxyStringParser.parse(hostileAtOnly))
+            XCTAssertNil(ProxyStringParser.parse(hostileRepeatedEndpoints))
+            let parsed = try XCTUnwrap(ProxyStringParser.parse(validLongPasswordWithManyAts))
+            XCTAssertEqual(parsed.host, "192.0.2.1")
+            XCTAssertEqual(parsed.port, 1080)
+            XCTAssertEqual(parsed.username, "alice")
+            XCTAssertEqual(parsed.suggestedName, "OK")
+        }
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertLessThan(elapsed, 2.0, "含大量 `@` 的近 4KB 行解析应保持线性时间，实际耗时 \(elapsed)s")
     }
 }

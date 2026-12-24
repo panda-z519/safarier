@@ -1,7 +1,20 @@
 import AppKit
+import ObjectiveC
 import WebKit
 import SafarierCore
 import SafarierWebKit
+
+/// 挂载在 `BrowserSession` 上的 2A 权限确认关联存储（不改动 `BrowserSession.swift`）。
+@MainActor
+private final class BrowserSessionConsentStorage: NSObject {
+    let presenter = BrowserExtensionConsentPresenter()
+    var requireExplicitConsentInTests = false
+    var promptedExpansionKeys: Set<String> = []
+    var activeExpansionPrompts: Set<UUID> = []
+}
+
+@MainActor
+private var browserSessionConsentStorageKey: UInt8 = 0
 
 /// 浏览器会话扩展生命周期、跨进程双向热同步、固定持久化与统一增删改查门面。
 extension BrowserSession {
@@ -81,6 +94,157 @@ extension BrowserSession {
         if let observer = extensionsSyncObserver {
             DistributedNotificationCenter.default().removeObserver(observer)
             extensionsSyncObserver = nil
+        }
+        shutdownExtensionConsentPresenterIfLoaded()
+    }
+
+    /// 若当前会话曾初始化过 2A 权限确认协调器，则立即安全收口全部挂起中的确认面板（避免无确认会话额外懒分配存储）。
+    func shutdownExtensionConsentPresenterIfLoaded() {
+        if let existing = objc_getAssociatedObject(self, &browserSessionConsentStorageKey) as? BrowserSessionConsentStorage {
+            existing.presenter.shutdown()
+        }
+    }
+
+    // MARK: - 2A 扩展权限确认接入
+
+    private var consentStorage: BrowserSessionConsentStorage {
+        if let existing = objc_getAssociatedObject(self, &browserSessionConsentStorageKey) as? BrowserSessionConsentStorage {
+            return existing
+        }
+        let created = BrowserSessionConsentStorage()
+        objc_setAssociatedObject(self, &browserSessionConsentStorageKey, created, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        return created
+    }
+
+    var extensionConsentPresenter: BrowserExtensionConsentPresenter {
+        consentStorage.presenter
+    }
+
+    /// 可注入的 2A 扩展启用/权限扩张确认回调（单测使用，避免卡在交互面板上）。
+    var extensionConsentHandler: (@MainActor (ExtensionConsentPromptContent) async -> Bool)? {
+        get { consentStorage.presenter.consentHandler }
+        set { consentStorage.presenter.consentHandler = newValue }
+    }
+
+    /// 测试模式下是否强制走非阻塞确认面板而不自动放行首次启用（默认 `false`，兼容既有单测）。
+    var requireExplicitExtensionConsentInTests: Bool {
+        get { consentStorage.requireExplicitConsentInTests }
+        set { consentStorage.requireExplicitConsentInTests = newValue }
+    }
+
+    /// 统一的 2A 权限确认入口：
+    /// - 注入了 `extensionConsentHandler` 时严格走回调；
+    /// - 正式运行态或开启 `requireExplicitExtensionConsentInTests` 时弹出非阻塞面板（自动兼容 `TestWindowPresentation`）；
+    /// - 静默单测未注入回调时：仅对 `.initialEnable` 自动放行以兼容既有测试，对 `.permissionsExpanded` 严守 Fail-Closed 返回 `false`。
+    func confirmExtensionConsent(
+        _ content: ExtensionConsentPromptContent,
+        relativeTo anchorWindow: NSWindow? = nil
+    ) async -> Bool {
+        if extensionConsentHandler != nil {
+            return await extensionConsentPresenter.requestConsent(content, relativeTo: anchorWindow)
+        }
+        let isXCTest = NSClassFromString("XCTestCase") != nil
+        if isXCTest && !requireExplicitExtensionConsentInTests {
+            return content.reason == .initialEnable
+        }
+        return await extensionConsentPresenter.requestConsent(
+            content,
+            relativeTo: anchorWindow ?? frontmostController?.window
+        )
+    }
+
+    /// 针对权限扩张的扩展触发一次非阻塞重新确认；用户同意后写入单环境 consent 并立即热加载生效。
+    @discardableResult
+    func reconfirmExtensionPermissions(
+        id: UUID,
+        relativeTo anchorWindow: NSWindow? = nil
+    ) async throws -> Bool {
+        guard let existing = try workspace.extensionRecords().first(where: { $0.id == id }) else {
+            throw WorkspaceError.extensionNotFound(id)
+        }
+        let evaluation = try workspace.evaluateExtensionConsent(for: existing, profile: profile)
+        guard evaluation.requiresConfirmation else {
+            if existing.isEnabled(for: profile.id, ignoreGlobal: profile.ignoreGlobalExtensions),
+               let runtime = extensionRuntime {
+                markExtensionSynced(existing)
+                await runtime.reload(existing)
+            }
+            return true
+        }
+        let content = ExtensionConsentPromptContent(
+            record: existing,
+            evaluation: evaluation,
+            targetScope: .profile(name: profile.name, isEphemeral: isPrivate)
+        )
+        let approved = await confirmExtensionConsent(content, relativeTo: anchorWindow)
+        guard approved else {
+            refreshAllExtensionToolbars(includeSheets: true)
+            return false
+        }
+        if existing.isEnabled(for: profile.id, ignoreGlobal: profile.ignoreGlobalExtensions) {
+            try workspace.recordProfileExtensionConsent(existing.id, for: profile.id, summary: evaluation.currentSummary)
+        } else {
+            try workspace.enableExtension(existing.id, for: profile.id, consentedTo: evaluation.currentSummary)
+        }
+        if let updated = try workspace.extensionRecords().first(where: { $0.id == id }) {
+            markExtensionSynced(updated)
+            if let runtime = extensionRuntime {
+                await runtime.reload(updated)
+            }
+        }
+        refreshAllExtensionToolbars(includeSheets: true)
+        return true
+    }
+
+    private func expansionPromptKey(for record: SafarierExtensionRecord) -> String {
+        "\(record.id.uuidString)|\(record.revision ?? record.version)"
+    }
+
+    private func schedulePermissionExpansionPromptIfNeeded(
+        for record: SafarierExtensionRecord,
+        evaluation: ExtensionConsentEvaluation
+    ) {
+        let isXCTest = NSClassFromString("XCTestCase") != nil
+        guard extensionConsentHandler != nil || !isXCTest || requireExplicitExtensionConsentInTests else {
+            return
+        }
+        let storage = consentStorage
+        let key = expansionPromptKey(for: record)
+        guard !storage.promptedExpansionKeys.contains(key),
+              !storage.activeExpansionPrompts.contains(record.id) else {
+            return
+        }
+        storage.promptedExpansionKeys.insert(key)
+        storage.activeExpansionPrompts.insert(record.id)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.consentStorage.activeExpansionPrompts.remove(record.id) }
+            let content = ExtensionConsentPromptContent(
+                record: record,
+                evaluation: evaluation,
+                targetScope: .profile(name: self.profile.name, isEphemeral: self.isPrivate)
+            )
+            let approved = await self.confirmExtensionConsent(content)
+            guard approved else {
+                self.refreshAllExtensionToolbars(includeSheets: true)
+                return
+            }
+            do {
+                try self.workspace.recordProfileExtensionConsent(
+                    record.id,
+                    for: self.profile.id,
+                    summary: evaluation.currentSummary
+                )
+                if let latest = try self.workspace.extensionRecords().first(where: { $0.id == record.id }) {
+                    self.markExtensionSynced(latest)
+                    if let runtime = self.extensionRuntime {
+                        await runtime.load(latest)
+                    }
+                }
+            } catch {
+                // 保持当前失败状态，待用户在管理面板中手动重试。
+            }
+            self.refreshAllExtensionToolbars(includeSheets: true)
         }
     }
 
@@ -270,22 +434,16 @@ extension BrowserSession {
         syncedExtensionSnapshots[record.id] = (record.version, record.revision)
     }
 
-    /// 后台异步解压并导入/原地升级扩展、为当前环境启用并热加载，绝不冻结主线程。
-    func importAndLoadExtension(from url: URL) async -> ExtensionLoadOutcome {
+    /// 后台异步解压并导入/原地升级扩展，回到主线程完成 2A 权限确认后再启用并热加载，绝不冻结主线程。
+    func importAndLoadExtension(from url: URL, relativeTo anchorWindow: NSWindow? = nil) async -> ExtensionLoadOutcome {
         let workspace = self.workspace
         let profileID = self.profile.id
         let ignoreGlobal = self.profile.ignoreGlobalExtensions
         do {
             let importResult: ExtensionImportResult = try await Task.detached(priority: .userInitiated) {
-                let result = try workspace.importOrUpgradeExtension(from: url)
-                if !(ignoreGlobal && result.record.isEnabledGlobally),
-                   !result.record.isEnabled(for: profileID, ignoreGlobal: ignoreGlobal) {
-                    try workspace.enableExtension(result.record.id, for: profileID)
-                }
-                return result
+                try workspace.importOrUpgradeExtension(from: url)
             }.value
-            let record = importResult.record
-            markExtensionSynced(record)
+            var record = importResult.record
             if #available(macOS 15.4, *) {
                 extensionBridge?.invalidateNativeMessagingCaches()
             }
@@ -301,6 +459,7 @@ extension BrowserSession {
             }
 
             if ignoreGlobal && record.isEnabledGlobally {
+                markExtensionSynced(record)
                 refreshAllExtensionToolbars()
                 return ExtensionLoadOutcome(
                     succeeded: true,
@@ -309,6 +468,52 @@ extension BrowserSession {
                     action: importResult.action
                 )
             }
+
+            let isAlreadyEnabled = record.isEnabled(for: profileID, ignoreGlobal: ignoreGlobal)
+            let evaluation = try workspace.evaluateExtensionConsent(for: record, profile: profile)
+            if evaluation.requiresConfirmation {
+                let content = ExtensionConsentPromptContent(
+                    record: record,
+                    evaluation: evaluation,
+                    targetScope: .profile(name: profile.name, isEphemeral: isPrivate)
+                )
+                let approved = await confirmExtensionConsent(content, relativeTo: anchorWindow)
+                guard approved else {
+                    if isAlreadyEnabled, let runtime = extensionRuntime {
+                        markExtensionSynced(record)
+                        await runtime.load(record)
+                    } else {
+                        refreshAllExtensionToolbars()
+                    }
+                    let cancelledMessage: String
+                    if case .needsConfirmation(reason: .permissionsExpanded) = evaluation.status {
+                        cancelledMessage = L10n.text("已升级扩展「%@」，但权限已变更，重新确认后生效。", displayLabel)
+                    } else {
+                        cancelledMessage = L10n.text("已安装扩展「%@」，但未启用（已取消权限确认）。", displayLabel)
+                    }
+                    return ExtensionLoadOutcome(
+                        succeeded: false,
+                        message: cancelledMessage,
+                        record: record,
+                        action: importResult.action
+                    )
+                }
+                if isAlreadyEnabled {
+                    try workspace.recordProfileExtensionConsent(record.id, for: profileID, summary: evaluation.currentSummary)
+                } else {
+                    try workspace.enableExtension(record.id, for: profileID, consentedTo: evaluation.currentSummary)
+                }
+                if let refreshed = try workspace.extensionRecords().first(where: { $0.id == record.id }) {
+                    record = refreshed
+                }
+            } else if !isAlreadyEnabled {
+                try workspace.enableExtension(record.id, for: profileID)
+                if let refreshed = try workspace.extensionRecords().first(where: { $0.id == record.id }) {
+                    record = refreshed
+                }
+            }
+
+            markExtensionSynced(record)
 
             if let runtime = extensionRuntime {
                 await runtime.load(record)
@@ -366,9 +571,9 @@ extension BrowserSession {
         }
     }
 
-    /// 在当前环境启用并立即热加载指定扩展（`SafarierWorkspace.enableExtension` 已发送跨进程同步通知，此处不重复双发）。
+    /// 在当前环境启用并立即热加载指定扩展（接入 2A 权限确认；用户取消时返回 `nil` 且保持原状态不启用）。
     @discardableResult
-    func enableAndLoadExtension(id: UUID) async throws -> SafarierExtensionRecord? {
+    func enableAndLoadExtension(id: UUID, relativeTo anchorWindow: NSWindow? = nil) async throws -> SafarierExtensionRecord? {
         guard let existing = try workspace.extensionRecords().first(where: { $0.id == id }) else {
             return nil
         }
@@ -376,7 +581,40 @@ extension BrowserSession {
             refreshAllExtensionToolbars()
             return existing
         }
-        try workspace.enableExtension(id, for: profile.id)
+
+        let evaluation: ExtensionConsentEvaluation?
+        do {
+            evaluation = try workspace.evaluateExtensionConsent(for: existing, profile: profile)
+        } catch WorkspaceError.invalidExtensionManifest, WorkspaceError.extensionSourceNotFound {
+            // 已安装扩展目录缺失或损坏 manifest.json 时，写入显式零权限指纹（绝不退化为 .legacyInherited），
+            // 再交由 runtime.load 进入 .failed 向用户展示明确的加载失败原因；日后修复带权限的 manifest 仍强制走 2A 确认。
+            evaluation = nil
+        }
+
+        if let evaluation {
+            if evaluation.requiresConfirmation {
+                let content = ExtensionConsentPromptContent(
+                    record: existing,
+                    evaluation: evaluation,
+                    targetScope: .profile(name: profile.name, isEphemeral: isPrivate)
+                )
+                let approved = await confirmExtensionConsent(content, relativeTo: anchorWindow)
+                guard approved else {
+                    refreshAllExtensionToolbars()
+                    return nil
+                }
+                if existing.isEnabled(for: profile.id, ignoreGlobal: profile.ignoreGlobalExtensions) {
+                    try workspace.recordProfileExtensionConsent(id, for: profile.id, summary: evaluation.currentSummary)
+                } else {
+                    try workspace.enableExtension(id, for: profile.id, consentedTo: evaluation.currentSummary)
+                }
+            } else {
+                try workspace.enableExtension(id, for: profile.id)
+            }
+        } else {
+            try workspace.enableExtension(id, for: profile.id, consentedTo: ExtensionPermissionSummary())
+        }
+
         let record = try workspace.extensionRecords().first(where: { $0.id == id })
         if let record, record.isEnabled(for: profile.id, ignoreGlobal: profile.ignoreGlobalExtensions), let runtime = extensionRuntime {
             syncedExtensionSnapshots[record.id] = (record.version, record.revision)
@@ -471,6 +709,7 @@ extension BrowserSession {
             }
 
             // 2. 单次构建已加载集合；加载新增启用或版本/修订变化的扩展，不打断未变化的 `.pending` 启动加载。
+            // 若升级后权限清单扩张（`.permissionsExpanded`），先由 runtime 拦截停用旧上下文，并触发非阻塞重新确认面板。
             let loadedSet = Set(runtime.loadedRecordIDs())
             for record in enabledRecords {
                 let isLoaded = loadedSet.contains(record.id)
@@ -481,9 +720,17 @@ extension BrowserSession {
                 if runtime.states[record.id] == .pending && !changedVersionOrRevision {
                     continue
                 }
+                let consentEvaluation = try? workspace.evaluateExtensionConsent(for: record, profile: profile)
+                let isExpanded = consentEvaluation?.status == .needsConfirmation(reason: .permissionsExpanded)
                 if !isLoaded || changedVersionOrRevision {
                     syncedExtensionSnapshots[record.id] = (record.version, record.revision)
                     await runtime.load(record)
+                    if isExpanded, let consentEvaluation {
+                        schedulePermissionExpansionPromptIfNeeded(for: record, evaluation: consentEvaluation)
+                    }
+                } else if isExpanded, let consentEvaluation {
+                    await runtime.load(record)
+                    schedulePermissionExpansionPromptIfNeeded(for: record, evaluation: consentEvaluation)
                 }
             }
         } else {

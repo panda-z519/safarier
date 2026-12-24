@@ -246,10 +246,7 @@ enum RunnerMain {
                 relaunch(arguments: arguments, languages: effectiveProfile.languages,
                          timeZoneIdentifier: effectiveProfile.timeZoneIdentifier, resolved: resolvedGeo)
             }
-            let privacy = CompositePrivacyAdapter([
-                PublicAPIPrivacyAdapter(),
-                SPIPrivacyAdapter(features: spiFeatures, diagnostics: diagnostics),
-            ])
+            let privacy = privacyAdapter(features: spiFeatures, diagnostics: diagnostics)
             // 本地网络拦截规则必须在第一个 WebView 和扩展后台创建前就位；拿不到规则时不启动，不在无防护状态下打开网页。
             let localNetworkRules = effectiveProfile.allowsLocalNetworkAccess ? nil : try LocalNetworkGuard.loadBlocking()
             let factory = WebViewConfigurationFactory(
@@ -259,6 +256,10 @@ enum RunnerMain {
                 localNetworkRules: localNetworkRules
             )
             var output = try factory.make(profile: effectiveProfile, proxy: proxy)
+            // 代理环境在引擎仍存在可绕过代理的功能时绝不启动，避免在无保护状态下打开任何页面。
+            if let reason = ProxyBypassGuard.reasonNotToStart(output.report) {
+                fail(L10n.text("有会绕过代理的功能没能关掉，环境没有启动：%@", reason))
+            }
             if let displayState { output.report.set(displayState, for: .displayCapabilities) }
 
             let app = NSApplication.shared
@@ -281,24 +282,18 @@ enum RunnerMain {
                 let session = BrowserSession(profile: effectiveProfile, output: output, outboundDescription: outboundDescription, diagnostics: diagnostics, workspace: workspace)
                 controller = session
                 app.delegate = session
-                if let runtime = session.extensionRuntime, !runtime.states.isEmpty, !spec.startURLs.isEmpty {
-                    // 冷启动防竞态：待 RunLoop 启动后以短超时等待扩展就位，再按启动握手节奏打开首批 URL，超时绝不卡死启动。
-                    Task { @MainActor in
-                        await session.startAfterWaitingForExtensions(
-                            urls: spec.startURLs,
-                            background: spec.background,
-                            timeout: 1.5
-                        )
-                    }
-                } else {
-                    session.scheduleStart(urls: spec.startURLs, background: spec.background)
-                }
+                // 统一交由会话在启动握手完成后等待扩展后台就绪（最多 extensionStartupTimeout 秒），再打开首批页签并启动 Agent 桥接。
+                session.scheduleStart(urls: spec.startURLs, background: spec.background)
             }
             app.run()
             exit(0)
         } catch {
             fail(L10n.text("Runner 启动失败：%@", String(describing: error)))
         }
+    }
+
+    static func privacyAdapter(features: SPIFeatures, diagnostics: SPIDiagnostics) -> CompositePrivacyAdapter {
+        CompositePrivacyAdapter([PublicAPIPrivacyAdapter(), SPIPrivacyAdapter(features: features, diagnostics: diagnostics)])
     }
 
     /// 跟随出口：重新启动过的 Runner 直接用带过来的结果；配置了代理或本机物理网卡隔离时严格经代理探测（失败按节点名推断），

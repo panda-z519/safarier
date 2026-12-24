@@ -127,6 +127,32 @@ public enum LocalNetworkGuard {
         case timedOut
     }
 
+    /// 拦截本地网络时关闭引擎的链接预连接特性（经 `SFRSymbolDecoder` 运行时解码，零明文符号）。
+    /// 在新版 WebKit 中，公网页面点击 `<a target="_blank" href="http://127.0.0.1:...">` 会在 `decidePolicyFor(.cancel)`
+    /// 前由链接预连接触发底层空 TCP 握手，绕过内容拦截规则与导航决策。
+    @MainActor
+    public static func disableSpeculativePreconnect(on configuration: WKWebViewConfiguration) {
+        let symbols = SPIPrivacyAdapter.Symbols.webKit
+        let target: NSObject = configuration.preferences
+        guard let cls = (type(of: target) as AnyObject) as? NSObject,
+              case .success(let value?) = SPIRuntimeBridge.getObject(symbols.featuresGetter, on: cls),
+              let list = value as? [NSObject] else {
+            return
+        }
+        let featureKey = SFRSymbolDecoder.decode([
+            0x16, 0x33, 0x34, 0x31, 0x0A, 0x28, 0x3F, 0x39, 0x35, 0x34, 0x34, 0x3F, 0x39, 0x2E,
+        ])
+        guard let feature = list.first(where: { item in
+            guard case .success(let key?) = SPIRuntimeBridge.getObject(symbols.featureKeyGetter, on: item) else {
+                return false
+            }
+            return key as? String == featureKey
+        }) else {
+            return
+        }
+        _ = SPIRuntimeBridge.setBool(false, symbols.featureSetter, with: feature, on: target)
+    }
+
     /// 优先取已编译的规则，没有时编译。`store` 为 nil 时用 WebKit 默认的规则库。
     @MainActor
     public static func load(from store: WKContentRuleListStore? = nil) async throws -> WKContentRuleList {

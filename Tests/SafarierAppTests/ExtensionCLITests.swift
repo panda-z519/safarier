@@ -461,7 +461,7 @@ final class ExtensionCLITests: XCTestCase {
         try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted])
             .write(to: dir.appendingPathComponent("manifest.json"))
 
-        XCTAssertEqual(ManagerCLI.run(["ext", "add", dir.path, "--profile", profile.name]), 0)
+        XCTAssertEqual(ManagerCLI.run(["ext", "add", dir.path, "--profile", profile.name, "--consent", "allow"]), 0)
         XCTAssertEqual(ManagerCLI.run(["ext", "info", "Inspectable Ext"]), 0)
         XCTAssertEqual(ManagerCLI.run(["ext", "info", "NoSuchExt"]), 64)
 
@@ -583,16 +583,152 @@ final class ExtensionCLITests: XCTestCase {
         XCTAssertEqual(ManagerCLI.run(["ext", "userscripts", "enable", "missing.user.js"]), 64)
     }
 
+    func testCLIConsentFlowForInitialEnableGlobalCoverExpansionAndLegacyUserscripts() throws {
+        let profileA = Profile(name: "CLI 权限环境 A", mode: .persistent)
+        let profileB = Profile(name: "CLI 权限环境 B", mode: .persistent)
+        try workspace.profiles.insert(profileA)
+        try workspace.profiles.insert(profileB)
+
+        // 1. 声明了权限的新扩展：未传 --consent allow 时 ext add --profile 安装但拒绝启用
+        let v1Dir = try makeExtensionFixture(
+            name: "Consent CLI Ext",
+            version: "1.0.0",
+            manifestVersion: 3,
+            permissions: ["storage", "tabs"],
+            hostPermissions: ["https://a.example.com/*"]
+        )
+        XCTAssertEqual(ManagerCLI.run(["ext", "add", v1Dir.path, "--profile", profileA.name]), 64)
+        let installed = try XCTUnwrap(workspace.extensionRecords().first { $0.name == "Consent CLI Ext" })
+        XCTAssertFalse(installed.isEnabled(for: profileA.id))
+        XCTAssertNil(installed.globalConsentFingerprint)
+        XCTAssertTrue(installed.profileConsents.isEmpty)
+
+        // 显式拒绝或冲突参数返回 64 且保持未启用
+        XCTAssertEqual(ManagerCLI.run(["ext", "enable", installed.id.uuidString, "--profile", profileA.name, "--consent", "deny"]), 64)
+        XCTAssertEqual(ManagerCLI.run(["ext", "enable", installed.id.uuidString, "--profile", profileA.name, "--consent", "allow", "--allow-permissions", "no"]), 64)
+        XCTAssertEqual(ManagerCLI.run(["ext", "enable", installed.id.uuidString, "--profile", profileA.name, "--consent", "maybe"]), 64)
+        XCTAssertFalse(try XCTUnwrap(workspace.extensionRecords().first { $0.id == installed.id }).isEnabled(for: profileA.id))
+
+        // 2. 通过 --allow-permissions yes 单环境确认启用，写入 profileConsents
+        XCTAssertEqual(ManagerCLI.run(["ext", "enable", installed.id.uuidString, "--profile", profileA.name, "--allow-permissions", "yes"]), 0)
+        let afterProfileA = try XCTUnwrap(workspace.extensionRecords().first { $0.id == installed.id })
+        XCTAssertTrue(afterProfileA.isEnabled(for: profileA.id))
+        XCTAssertNotNil(afterProfileA.profileConsents[profileA.id.uuidString])
+        XCTAssertEqual(try workspace.evaluateExtensionConsent(for: afterProfileA, profile: profileA).status, .consented)
+
+        // 3. 通过 --consent allow 全局启用，写入 globalConsentFingerprint 并覆盖所有继承环境
+        XCTAssertEqual(ManagerCLI.run(["ext", "enable", installed.id.uuidString, "--global", "--consent", "allow"]), 0)
+        let afterGlobal = try XCTUnwrap(workspace.extensionRecords().first { $0.id == installed.id })
+        XCTAssertTrue(afterGlobal.isEnabledGlobally)
+        XCTAssertNotNil(afterGlobal.globalConsentFingerprint)
+        XCTAssertEqual(try workspace.evaluateExtensionConsent(for: afterGlobal, profile: profileB).status, .consented)
+
+        // 4. 升级到 v2（权限缩减）：无需重新确认
+        let v2ReducedDir = try makeExtensionFixture(
+            name: "Consent CLI Ext",
+            version: "2.0.0",
+            manifestVersion: 3,
+            permissions: ["storage"],
+            hostPermissions: ["https://a.example.com/*"]
+        )
+        XCTAssertEqual(ManagerCLI.run(["ext", "add", v2ReducedDir.path]), 0)
+        let afterV2 = try XCTUnwrap(workspace.extensionRecords().first { $0.id == installed.id })
+        XCTAssertEqual(try workspace.evaluateExtensionConsent(for: afterV2, scope: .global).status, .consented)
+
+        // 5. 升级到 v3（权限扩张：新增 cookies 与新域名）：
+        // ext add 完成文件升级但保留旧指纹不静默放行，ext info 显示待重新确认；不带 --consent allow 的 ext enable 必须拦截
+        let v3ExpandedDir = try makeExtensionFixture(
+            name: "Consent CLI Ext",
+            version: "3.0.0",
+            manifestVersion: 3,
+            permissions: ["storage", "tabs", "cookies"],
+            hostPermissions: ["https://a.example.com/*", "https://b.example.com/*"]
+        )
+        XCTAssertEqual(ManagerCLI.run(["ext", "add", v3ExpandedDir.path]), 0)
+        let afterV3 = try XCTUnwrap(workspace.extensionRecords().first { $0.id == installed.id })
+        let expandedEval = try workspace.evaluateExtensionConsent(for: afterV3, scope: .global)
+        XCTAssertEqual(expandedEval.status, .needsConfirmation(reason: .permissionsExpanded))
+        XCTAssertEqual(expandedEval.addedSummary.permissions, ["cookies"])
+        XCTAssertEqual(expandedEval.addedSummary.hosts, ["https://b.example.com/*"])
+
+        let infoLines = try ManagerCLI.extensionInfoLines(workspace, identifierOrName: installed.id.uuidString)
+        XCTAssertTrue(infoLines.contains { $0.contains("CONSENT: needs-reconfirmation (global)") })
+        XCTAssertEqual(ManagerCLI.run(["ext", "enable", installed.id.uuidString, "--global"]), 64)
+
+        // 显式重新确认后恢复 .consented，覆盖所有继承环境
+        XCTAssertEqual(ManagerCLI.run(["ext", "enable", installed.id.uuidString, "--global", "--consent", "allow"]), 0)
+        let afterReconfirm = try XCTUnwrap(workspace.extensionRecords().first { $0.id == installed.id })
+        XCTAssertEqual(try workspace.evaluateExtensionConsent(for: afterReconfirm, scope: .global).status, .consented)
+        XCTAssertEqual(try workspace.evaluateExtensionConsent(for: afterReconfirm, profile: profileB).status, .consented)
+
+        // 6. 存量已启用 Userscripts 扩展（无 consent 记录）平稳继承放行，不打断 CLI 重新启用
+        let userscriptsDir = try makeExtensionFixture(
+            name: "Userscripts",
+            version: "4.8.6",
+            manifestVersion: 3,
+            permissions: ["nativeMessaging", "storage"],
+            hostPermissions: ["<all_urls>"]
+        )
+        let legacyUserscripts = try workspace.importOrUpgradeExtension(from: userscriptsDir).record
+        try workspace.setGlobalExtension(legacyUserscripts.id, enabled: true)
+        let reloadedLegacy = try XCTUnwrap(workspace.extensionRecords().first { $0.id == legacyUserscripts.id })
+        XCTAssertNil(reloadedLegacy.globalConsentFingerprint)
+        XCTAssertEqual(try workspace.evaluateExtensionConsent(for: reloadedLegacy, profile: profileA).status, .legacyInherited)
+        XCTAssertEqual(ManagerCLI.run(["ext", "enable", legacyUserscripts.id.uuidString, "--global"]), 0)
+    }
+
+    func testCLIProfileCreateAndCloneMarkPersistentDerivedIdentityPreservingLegacy() throws {
+        // 1. 存量老持久环境（升级前已存在、未写入注册表）：必须保持 .legacyRecordID
+        let legacyProfile = Profile(name: "存量老环境", mode: .persistent)
+        try workspace.profiles.insert(legacyProfile)
+        XCTAssertEqual(workspace.extensionIdentityPolicy(for: legacyProfile), .legacyRecordID)
+
+        // 2. CLI profile create 新建持久环境：自动获得 .derivedPerProfile
+        XCTAssertEqual(ManagerCLI.run(["profile", "create", "--name", "新建持久环境"]), 0)
+        let createdPersistent = try XCTUnwrap(workspace.profiles.all().first { $0.name == "新建持久环境" })
+        XCTAssertEqual(createdPersistent.mode, .persistent)
+        XCTAssertEqual(workspace.extensionIdentityPolicy(for: createdPersistent), .derivedPerProfile)
+
+        // 3. CLI profile create 新建临时无痕环境：保持 .ephemeralRandom 且不写入持久派生集
+        XCTAssertEqual(ManagerCLI.run(["profile", "create", "--name", "新建临时环境", "--mode", "ephemeral"]), 0)
+        let createdEphemeral = try XCTUnwrap(workspace.profiles.all().first { $0.name == "新建临时环境" })
+        XCTAssertEqual(createdEphemeral.mode, .ephemeral)
+        XCTAssertEqual(workspace.extensionIdentityPolicy(for: createdEphemeral), .ephemeralRandom)
+        XCTAssertFalse(try workspace.extensionIdentityRegistry().derivedPersistentProfileIDs.contains(createdEphemeral.id))
+
+        // 4. CLI profile clone 克隆存量老持久环境：克隆得到的新持久环境自动标记 .derivedPerProfile，老环境纹丝不动
+        XCTAssertEqual(ManagerCLI.run(["profile", "clone", legacyProfile.id.uuidString, "--name", "克隆自老环境"]), 0)
+        let clonedPersistent = try XCTUnwrap(workspace.profiles.all().first { $0.name == "克隆自老环境" })
+        XCTAssertEqual(clonedPersistent.mode, .persistent)
+        XCTAssertEqual(workspace.extensionIdentityPolicy(for: clonedPersistent), .derivedPerProfile)
+        XCTAssertEqual(workspace.extensionIdentityPolicy(for: legacyProfile), .legacyRecordID, "绝不可改动存量老持久环境的身份策略")
+
+        // 5. CLI profile clone 克隆临时环境：保持 .ephemeralRandom 且不污染 derivedPersistentProfileIDs
+        XCTAssertEqual(ManagerCLI.run(["profile", "clone", createdEphemeral.id.uuidString, "--name", "克隆自临时环境"]), 0)
+        let clonedEphemeral = try XCTUnwrap(workspace.profiles.all().first { $0.name == "克隆自临时环境" })
+        XCTAssertEqual(clonedEphemeral.mode, .ephemeral)
+        XCTAssertEqual(workspace.extensionIdentityPolicy(for: clonedEphemeral), .ephemeralRandom)
+        XCTAssertFalse(try workspace.extensionIdentityRegistry().derivedPersistentProfileIDs.contains(clonedEphemeral.id))
+    }
+
     // MARK: - Helpers
 
-    private func makeExtensionFixture(name: String, version: String, manifestVersion: Int) throws -> URL {
+    private func makeExtensionFixture(
+        name: String,
+        version: String,
+        manifestVersion: Int,
+        permissions: [String] = [],
+        hostPermissions: [String] = []
+    ) throws -> URL {
         let dir = fixturesRoot.appendingPathComponent("ext-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let manifest: [String: Any] = [
+        var manifest: [String: Any] = [
             "manifest_version": manifestVersion,
             "name": name,
             "version": version,
         ]
+        if !permissions.isEmpty { manifest["permissions"] = permissions }
+        if !hostPermissions.isEmpty { manifest["host_permissions"] = hostPermissions }
         let data = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted])
         try data.write(to: dir.appendingPathComponent("manifest.json"))
         return dir

@@ -87,6 +87,8 @@ final class UserscriptsNativeMessagingAdapter: ExtensionNativeMessagingHandler {
     let host: UserscriptsNativeHost
     private let workspace: SafarierWorkspace
     private let workspaceRoot: URL
+    private weak var runtime: WebExtensionRuntime?
+    private let recordIDResolver: (@MainActor (WKWebExtensionContext) -> UUID?)?
     private var messagePorts: [WKWebExtension.MessagePort] = []
     private let observerRegistry = DistributedObserverRegistry()
     private var pendingBroadcastTask: Task<Void, Never>?
@@ -103,16 +105,21 @@ final class UserscriptsNativeMessagingAdapter: ExtensionNativeMessagingHandler {
         effectiveOutboundProxy: WebViewConfigurationFactory.Output.EffectiveOutboundProxy? = nil,
         bypassSystemProxy: Bool = false,
         allowsLocalNetworkAccess: Bool = false,
+        runtime: WebExtensionRuntime? = nil,
+        recordIDResolver: (@MainActor (WKWebExtensionContext) -> UUID?)? = nil,
         chooseDirectoryHandler: UserscriptsNativeHost.ChooseDirectoryHandler? = nil
     ) {
         self.workspaceRoot = workspaceRoot
         self.workspace = SafarierWorkspace(root: workspaceRoot)
+        self.runtime = runtime
+        self.recordIDResolver = recordIDResolver
         let outboundProxy = effectiveOutboundProxy
         let bypass = bypassSystemProxy
         let allowsLocalNetwork = allowsLocalNetworkAccess
         // 3A 严格复用当前环境生效代理与 Fail-Closed 策略，绝不绕过代理直连；
-        // 当环境开启本地网络拦截时，前置拦截全部本地/局域网地址，与底层 SSRF 校验形成双保险。
-        let remoteFetcher: UserscriptsNativeHost.RemoteTextFetcher = { url in
+        // 当环境开启本地网络拦截时，前置拦截全部本地/局域网地址，与底层 SSRF 校验形成双保险；
+        // 同时将调用方指定的 `maxBytes` 透传至传输层硬截断，避免超大远端响应读入内存。
+        let boundedRemoteFetcher: UserscriptsNativeHost.BoundedRemoteTextFetcher = { url, maxBytes in
             if !allowsLocalNetwork, LocalNetworkGuard.isLocal(url) {
                 throw ProxyRemoteTextFetchError.forbiddenHost(url.host ?? url.absoluteString)
             }
@@ -120,7 +127,8 @@ final class UserscriptsNativeMessagingAdapter: ExtensionNativeMessagingHandler {
                 from: url,
                 proxy: outboundProxy?.proxy,
                 password: outboundProxy?.password,
-                bypassSystemProxy: bypass
+                bypassSystemProxy: bypass,
+                maxBytes: maxBytes
             )
         }
         let resolvedChooseDirectoryHandler: UserscriptsNativeHost.ChooseDirectoryHandler = chooseDirectoryHandler ?? { currentDir in
@@ -134,14 +142,14 @@ final class UserscriptsNativeMessagingAdapter: ExtensionNativeMessagingHandler {
         self.host = UserscriptsNativeHost(
             workspaceRoot: workspaceRoot,
             profileID: profileID,
-            remoteFetcher: remoteFetcher,
             openDirectoryHandler: { dirURL in
                 DispatchQueue.main.async {
                     NSWorkspace.shared.open(dirURL)
                 }
                 return true
             },
-            chooseDirectoryHandler: resolvedChooseDirectoryHandler
+            chooseDirectoryHandler: resolvedChooseDirectoryHandler,
+            boundedRemoteFetcher: boundedRemoteFetcher
         )
         let scope = UserscriptsNativeHost.notificationScope(for: workspaceRoot)
         let saveLocationObserver = DistributedNotificationCenter.default().addObserver(
@@ -192,15 +200,17 @@ final class UserscriptsNativeMessagingAdapter: ExtensionNativeMessagingHandler {
         )
     }
 
-    convenience init(session: BrowserSession) {
+    convenience init(session: BrowserSession, runtime: WebExtensionRuntime? = nil) {
         // 若环境声明了代理/节点/本机直连但有效出口代理缺失，也保持 bypassSystemProxy = true 强制 Fail-Closed。
         let failClosedIfNoProxy = session.profile.hasOutboundProxy || session.profile.bypassSystemProxy
+        let resolvedRuntime = runtime ?? (session.extensionRuntime as? WebExtensionRuntime)
         self.init(
             workspaceRoot: session.workspace.root,
             profileID: session.profile.id,
             effectiveOutboundProxy: session.effectiveOutboundProxy,
             bypassSystemProxy: failClosedIfNoProxy,
-            allowsLocalNetworkAccess: session.profile.allowsLocalNetworkAccess
+            allowsLocalNetworkAccess: session.profile.allowsLocalNetworkAccess,
+            runtime: resolvedRuntime
         )
     }
 
@@ -224,8 +234,19 @@ final class UserscriptsNativeMessagingAdapter: ExtensionNativeMessagingHandler {
         cachedRecordsByID = nil
     }
 
-    private func cachedExtensionRecord(for uniqueIdentifier: String) -> SafarierExtensionRecord? {
-        guard let recordUUID = UUID(uuidString: uniqueIdentifier) else { return nil }
+    /// 通过 `WebExtensionRuntime.recordID(for:)` 解析当前上下文对应的扩展记录 ID：
+    /// 彻底兼容新的派生 `uniqueIdentifier`（SHA256/随机隔离标识）与旧版 `record.id.uuidString`，避免原生宿主路由断联。
+    private func resolveRecordID(for extensionContext: WKWebExtensionContext) -> UUID? {
+        if let recordIDResolver {
+            return recordIDResolver(extensionContext)
+        }
+        if let runtime {
+            return runtime.recordID(for: extensionContext)
+        }
+        return nil
+    }
+
+    private func cachedExtensionRecord(for recordUUID: UUID) -> SafarierExtensionRecord? {
         if let cached = cachedRecordsByID?[recordUUID] {
             return cached
         }
@@ -331,19 +352,22 @@ final class UserscriptsNativeMessagingAdapter: ExtensionNativeMessagingHandler {
         await host.handleMessage(message)
     }
 
-    /// 严格核验发送方扩展身份为 Userscripts：结合应用标识、manifest 权限与结构特征、工作区记录 logicalID 及精确名称白名单，
-    /// 防止同环境恶意第三方扩展仅靠名称包含 `userscript` 越权访问脚本目录。
+    /// 严格核验发送方扩展身份为 Userscripts：先通过 `runtime.recordID(for:)` 定位工作区已登记扩展记录（未命中一律 Fail-Closed 拒绝），
+    /// 再结合应用标识、manifest 权限与官方内容脚本结构特征、工作区记录 `logicalID` 精确白名单校验，防止越权访问脚本目录。
     func isUserscriptsPortCandidate(
         applicationIdentifier: String?,
         extensionContext: WKWebExtensionContext
     ) -> Bool {
-        let record = cachedExtensionRecord(for: extensionContext.uniqueIdentifier)
+        guard let recordID = resolveRecordID(for: extensionContext),
+              let record = cachedExtensionRecord(for: recordID) else {
+            return false
+        }
         return Self.isTrustedUserscriptsIdentity(
             applicationIdentifier: applicationIdentifier,
             displayName: extensionContext.safarierDisplayName,
             inspectionName: extensionContext.inspectionName,
             manifest: extensionContext.webExtension.manifest,
-            recordLogicalID: record?.logicalID
+            recordLogicalID: record.logicalID
         )
     }
 
@@ -402,6 +426,10 @@ final class UserscriptsNativeMessagingAdapter: ExtensionNativeMessagingHandler {
             return isTrustedLogicalID
         }
 
+        // 缺失 logicalID（例如目录/ZIP 导入的未签名扩展）时收紧为三重强校验，缺一不可：
+        // 1. 精确名称白名单（禁止宽泛前缀绕过）；
+        // 2. 具备 `<all_urls>` 权限（permissions / host_permissions / content_scripts.matches 之一）；
+        // 3. 具备官方 Userscripts 内容脚本签名（userscripts.js / dot-user-js / .user.js / .user.css）。
         let normalizedNames = [displayName, inspectionName ?? ""]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .filter { !$0.isEmpty }
@@ -409,13 +437,11 @@ final class UserscriptsNativeMessagingAdapter: ExtensionNativeMessagingHandler {
             "userscripts",
             "userscripts safari",
         ]
-        if hasOfficialContentScriptSignature && normalizedNames.contains(where: { $0.hasPrefix("userscripts") }) {
-            return true
-        }
         let hasTrustedExactName = normalizedNames.contains { trustedExactNames.contains($0) }
-        let hasContentScriptStructure = !contentScripts.isEmpty
-            && (hasAllURLsPermission || hasOfficialContentScriptSignature)
-        return hasTrustedExactName && hasContentScriptStructure
+        return hasTrustedExactName
+            && !contentScripts.isEmpty
+            && hasAllURLsPermission
+            && hasOfficialContentScriptSignature
     }
 
     static func makeDirectoryOpenPanel(initialDirectory: URL) -> NSOpenPanel {

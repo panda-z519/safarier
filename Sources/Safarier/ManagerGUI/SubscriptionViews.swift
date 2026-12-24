@@ -1765,8 +1765,8 @@ struct SubscriptionRenameView: View {
                                     .foregroundStyle(palette.tertiaryText)
                             }
                             .buttonStyle(.plain)
-                            .help("清空")
-                            .accessibilityLabel(Text("清空"))
+                            .help(L10n.text("清空"))
+                            .accessibilityLabel(L10n.text("清空"))
                         }
                     }
                     .padding(.horizontal, 10)

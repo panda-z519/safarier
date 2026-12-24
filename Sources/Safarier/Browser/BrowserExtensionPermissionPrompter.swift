@@ -23,6 +23,47 @@ enum BrowserExtensionPermissionDecision: Equatable {
     static let defaultTemporaryDuration: TimeInterval = 24 * 60 * 60
 }
 
+/// 2A 扩展启用/权限扩张的非阻塞确认协调器（不限 macOS 版本，供浏览器窗口与管理面板共用）。
+/// 兼容 `TestWindowPresentation` 静默测试模式与依赖注入确认回调，绝不退化为阻塞主线程的 `NSAlert.runModal()`。
+@MainActor
+final class BrowserExtensionConsentPresenter {
+    /// 可注入的权限确认回调（单测或自动化场景使用）。
+    var consentHandler: (@MainActor (ExtensionConsentPromptContent) async -> Bool)?
+
+    private var activePanels: [NonBlockingExtensionDialogPanel] = []
+
+    var activePanelCount: Int { activePanels.count }
+
+    /// 会话关闭或面板卸载前收口全部挂起中的确认面板，防止 continuation 泄漏。
+    func shutdown() {
+        let panels = activePanels
+        activePanels.removeAll()
+        for panel in panels {
+            panel.resolveIfNeeded(.cancel)
+        }
+    }
+
+    func requestConsent(
+        _ content: ExtensionConsentPromptContent,
+        relativeTo window: NSWindow?
+    ) async -> Bool {
+        if let consentHandler {
+            return await consentHandler(content)
+        }
+        return await withCheckedContinuation { continuation in
+            let panel = ExtensionConsentDialog.makeNonBlockingPanel(for: content)
+            activePanels.append(panel)
+            panel.onResolve = { [weak self, weak panel] choice, _ in
+                if let panel {
+                    self?.activePanels.removeAll { $0 === panel }
+                }
+                continuation.resume(returning: choice == .primary)
+            }
+            panel.present(relativeTo: window)
+        }
+    }
+}
+
 /// 扩展动态权限审批弹窗协调器：
 /// 负责统一构造本地化权限说明，并在瞬态 Popup 打开或窗口已有 Sheet 时使用非阻塞独立面板，避免阻塞主线程或提前关闭 Popover。
 @MainActor
@@ -135,50 +176,9 @@ final class BrowserExtensionPermissionPrompter {
         }
     }
 
-    /// 将英文 WebExtension 权限名翻译为清晰易懂的中文说明。
+    /// 将英文 WebExtension 权限名翻译为清晰易懂的中文说明（复用共享 `ExtensionConsentDialog` 映射）。
     static func localizedPermissionDescription(for rawPermission: String) -> String {
-        switch rawPermission {
-        case "tabs":
-            return L10n.text("读取和管理打开的标签页（%@）", rawPermission)
-        case "activeTab":
-            return L10n.text("访问当前正在浏览的标签页（%@）", rawPermission)
-        case "storage":
-            return L10n.text("读写扩展本地配置与数据（%@）", rawPermission)
-        case "unlimitedStorage":
-            return L10n.text("使用不限容量的本地扩展存储（%@）", rawPermission)
-        case "cookies":
-            return L10n.text("读取和修改网站 Cookie（%@）", rawPermission)
-        case "webNavigation":
-            return L10n.text("监听网页跳转与导航事件（%@）", rawPermission)
-        case "webRequest":
-            return L10n.text("观察网页网络请求（%@）", rawPermission)
-        case "scripting":
-            return L10n.text("在网页中执行脚本或注入样式（%@）", rawPermission)
-        case "declarativeNetRequest", "declarativeNetRequestWithHostAccess", "declarativeNetRequestFeedback":
-            return L10n.text("按规则拦截或修改网页网络请求（%@）", rawPermission)
-        case "alarms":
-            return L10n.text("设置后台定时提醒任务（%@）", rawPermission)
-        case "clipboardRead":
-            return L10n.text("读取系统剪贴板内容（%@）", rawPermission)
-        case "clipboardWrite":
-            return L10n.text("写入内容到系统剪贴板（%@）", rawPermission)
-        case "contextMenus", "menus":
-            return L10n.text("向右键菜单添加扩展功能项（%@）", rawPermission)
-        case "nativeMessaging":
-            return L10n.text("与本机原生宿主应用通信（%@）", rawPermission)
-        case "idle":
-            return L10n.text("检测系统空闲状态（%@）", rawPermission)
-        case "bookmarks":
-            return L10n.text("读取和修改书签（%@）", rawPermission)
-        case "history":
-            return L10n.text("读取浏览历史记录（%@）", rawPermission)
-        case "downloads":
-            return L10n.text("管理浏览器下载任务（%@）", rawPermission)
-        case "notifications":
-            return L10n.text("发送系统通知（%@）", rawPermission)
-        default:
-            return rawPermission
-        }
+        ExtensionConsentDialog.localizedPermissionDescription(for: rawPermission)
     }
 
     static func permissionInformativeText(for request: BrowserExtensionPermissionRequest) -> String {
@@ -232,9 +232,21 @@ extension BrowserExtensionBridge {
         for extensionContext: WKWebExtensionContext,
         completionHandler: @escaping (Set<WKWebExtension.Permission>, Date?) -> Void
     ) {
+        let filteredPermissions: Set<WKWebExtension.Permission>
+        if session?.isPrivate == true {
+            filteredPermissions = permissions.filter {
+                !ExtensionPermissionSummary.declarativeNetRequestPermissions.contains($0.rawValue)
+            }
+            guard !filteredPermissions.isEmpty else {
+                completionHandler([], nil)
+                return
+            }
+        } else {
+            filteredPermissions = permissions
+        }
         promptForPermissionSet(
-            permissions,
-            kind: .permissions(permissions.map(\.rawValue).sorted()),
+            filteredPermissions,
+            kind: .permissions(filteredPermissions.map(\.rawValue).sorted()),
             in: tab,
             for: extensionContext,
             completionHandler: completionHandler

@@ -289,6 +289,15 @@ extension ManagerCLI {
         }
         try validateFollowProxy(for: profile)
         try workspace.profiles.insert(profile)
+        if profile.mode == .persistent {
+            do {
+                try workspace.markPersistentProfileForDerivedExtensionIdentity(profile.id)
+            } catch {
+                _ = try? workspace.profiles.delete(id: profile.id)
+                workspace.removeRunnerArtifacts(for: profile.id)
+                throw error
+            }
+        }
         print(profile.id.uuidString)
         return 0
     }
@@ -472,6 +481,9 @@ extension ManagerCLI {
         try workspace.profiles.insert(copy)
         do {
             try workspace.cloneExtensionScopes(from: source.id, to: copy.id)
+            if copy.mode == .persistent {
+                try workspace.markPersistentProfileForDerivedExtensionIdentity(copy.id)
+            }
         } catch {
             _ = try? workspace.profiles.delete(id: copy.id)
             workspace.removeRunnerArtifacts(for: copy.id)

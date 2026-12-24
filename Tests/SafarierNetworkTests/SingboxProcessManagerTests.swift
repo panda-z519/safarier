@@ -109,6 +109,42 @@ final class SingboxProcessManagerTests: XCTestCase {
         }
     }
 
+    /// 遗留进程忽略 SIGTERM 时清理任务会持锁等待约 2 秒；此时启动环境应等待清理完成，而非报已在运行退出。
+    func testEnvironmentCanStartDuringCleanup() throws {
+        let workspace = SafarierWorkspace(root: root)
+        let directory = workspace.singboxDirectory
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        process.arguments = ["-c", "trap '' TERM; echo ready; while :; do sleep 0.2; done"]
+        let output = Pipe()
+        process.standardOutput = output
+        try process.run()
+        defer {
+            kill(process.processIdentifier, SIGKILL)
+            process.waitUntilExit()
+        }
+        XCTAssertFalse(output.fileHandleForReading.availableData.isEmpty)
+
+        let id = UUID()
+        let record = SingboxProcessManager.ProcessRecord(
+            pid: process.processIdentifier,
+            identity: try XCTUnwrap(SingboxProcessManager.processIdentity(of: process.processIdentifier)),
+            configurationPath: SingboxProcessManager.configurationFileURL(for: id, in: directory).standardizedFileURL.path
+        )
+        try JSONEncoder().encode(record).write(to: SingboxProcessManager.pidFileURL(for: id, in: directory))
+        let cleanup = DispatchGroup()
+        DispatchQueue.global().async(group: cleanup) { SingboxProcessManager.reapOrphanIfIdle(profileID: id, workspace: workspace) }
+        let deadline = Date().addingTimeInterval(5)
+        while !ProfileLock.isHeld(profileID: id, in: workspace.locksDirectory), Date() < deadline { usleep(5_000) }
+        XCTAssertTrue(ProfileLock.isHeld(profileID: id, in: workspace.locksDirectory))
+
+        let lock = try ProfileLock.acquire(profileID: id, in: workspace.locksDirectory)
+        defer { lock.release() }
+        XCTAssertFalse(alive(process.processIdentifier) && process.isRunning, "应等清理彻底结束后才拿到锁")
+        cleanup.wait()
+    }
+
     func testReusedPIDAndMismatchedPathsAreNotReaped() throws {
         try withRecordedProcess { process, id, record in
             var reused = record

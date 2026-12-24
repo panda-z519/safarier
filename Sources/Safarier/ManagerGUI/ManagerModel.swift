@@ -98,11 +98,14 @@ final class ManagerModel: ObservableObject {
         set { probeState.nodeTests = newValue }
     }
 
-    @Published private(set) var profiles: [Profile] = []
-    @Published private(set) var profileGroups: [ProfileGroup] = []
+    @Published private(set) var profiles: [Profile] = [] { didSet { profileSearchCache.invalidate() } }
+    @Published private(set) var profileGroups: [ProfileGroup] = [] { didSet { profileSearchCache.invalidate() } }
     @Published var collapsedGroupKeys: Set<String> = []
-    @Published private(set) var proxies: [ProxySettings] = []
-    @Published private(set) var subscriptions: [Subscription] = []
+    @Published private(set) var proxies: [ProxySettings] = [] { didSet { profileSearchCache.invalidate() } }
+    @Published private(set) var subscriptions: [Subscription] = [] { didSet { profileSearchCache.invalidate() } }
+    var profileSearchCache = ProfileSearchCache()
+    /// 由 ⌘F 触发，搜索框真正拿到焦点后自动清零。
+    @Published var wantsSearchFocus = false
     @Published var hostVPNPolicy: HostVPNPolicy = .bypassWhenTunnelActive
     @Published var localNetworkSnapshot: NetworkStateSnapshot = NetworkStateSnapshot()
     var isRefreshingLocalNetworks: Bool {
@@ -1096,6 +1099,16 @@ final class ManagerModel: ObservableObject {
     func save(_ profile: Profile, isNew: Bool, selectSavedProfile: Bool = true) throws {
         if isNew {
             try workspace.profiles.insert(profile)
+            // 新建持久环境自动登记为 3A 按环境 SHA256 派生扩展身份，存量老持久环境保持 .legacyRecordID 不变。
+            if profile.mode == .persistent {
+                do {
+                    try workspace.markPersistentProfileForDerivedExtensionIdentity(profile.id)
+                } catch {
+                    _ = try? workspace.profiles.delete(id: profile.id)
+                    workspace.removeRunnerArtifacts(for: profile.id)
+                    throw error
+                }
+            }
         } else {
             try workspace.profiles.update(profile)
         }
@@ -1111,6 +1124,15 @@ final class ManagerModel: ObservableObject {
         let copy = profile.duplicated(name: name)
         do {
             try workspace.profiles.insert(copy)
+            if copy.mode == .persistent {
+                do {
+                    try workspace.markPersistentProfileForDerivedExtensionIdentity(copy.id)
+                } catch {
+                    _ = try? workspace.profiles.delete(id: copy.id)
+                    workspace.removeRunnerArtifacts(for: copy.id)
+                    throw error
+                }
+            }
         } catch {
             report(L10n.text("复制「%@」失败", profile.name), error)
             return nil
@@ -1200,10 +1222,20 @@ final class ManagerModel: ObservableObject {
         let replacement = profile.duplicated(name: profile.name)
         do {
             try workspace.profiles.insert(replacement)
+            if replacement.mode == .persistent {
+                do {
+                    try workspace.markPersistentProfileForDerivedExtensionIdentity(replacement.id)
+                } catch {
+                    _ = try? workspace.profiles.delete(id: replacement.id)
+                    workspace.removeRunnerArtifacts(for: replacement.id)
+                    throw error
+                }
+            }
             do {
                 try workspace.cloneExtensionScopes(from: profile.id, to: replacement.id)
             } catch {
                 _ = try? workspace.profiles.delete(id: replacement.id)
+                try? workspace.clearPersistentProfileExtensionIdentityPolicy(for: replacement.id)
                 workspace.removeRunnerArtifacts(for: replacement.id)
                 throw error
             }
@@ -1211,6 +1243,7 @@ final class ManagerModel: ObservableObject {
                 try await DataStoreManager().removePersistentData(for: profile.id)
             } catch {
                 _ = try? workspace.profiles.delete(id: replacement.id)
+                try? workspace.clearPersistentProfileExtensionIdentityPolicy(for: replacement.id)
                 workspace.removeRunnerArtifacts(for: replacement.id)
                 throw error
             }

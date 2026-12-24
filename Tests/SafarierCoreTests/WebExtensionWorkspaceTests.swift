@@ -1561,6 +1561,146 @@ final class WebExtensionWorkspaceTests: XCTestCase {
         XCTAssertEqual(try workspace.enabledExtensions(for: cleanProfile.id, ignoreGlobal: true).map(\.id), [localExt.id])
         XCTAssertThrowsError(try workspace.enabledExtensions(for: cleanProfile.id))
     }
+
+    func testImportAndUpgradeStripsDevtoolsPageFromManagedCopyOnly() throws {
+        let root = try makeTempDirectory("strip-devtools-page")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
+
+        let v1Dir = root.appendingPathComponent("ext-v1", isDirectory: true)
+        try FileManager.default.createDirectory(at: v1Dir, withIntermediateDirectories: true)
+        let v1ManifestURL = v1Dir.appendingPathComponent("manifest.json")
+        try Data("""
+        {
+          "manifest_version": 3,
+          "name": "Devtools Ext",
+          "version": "1.0.0",
+          "devtools_page": "devtools.html",
+          "permissions": ["storage"]
+        }
+        """.utf8).write(to: v1ManifestURL)
+        try Data("<html></html>".utf8).write(to: v1Dir.appendingPathComponent("devtools.html"))
+
+        let installed = try workspace.importOrUpgradeExtension(from: v1Dir, logicalID: "com.test.devtools").record
+        let managedV1Manifest = workspace.extensionResourceDirectory(for: installed).appendingPathComponent("manifest.json")
+        let managedV1Dict = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(contentsOf: managedV1Manifest)) as? [String: Any]
+        )
+        XCTAssertNil(managedV1Dict["devtools_page"], "受管副本必须剥离 devtools_page")
+
+        // 原始用户源目录文件绝不能被改写
+        let sourceV1Dict = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(contentsOf: v1ManifestURL)) as? [String: Any]
+        )
+        XCTAssertEqual(sourceV1Dict["devtools_page"] as? String, "devtools.html")
+
+        // 原地升级到 v2 同样必须在新 revision 生效前剥离 devtools_page
+        let v2Dir = root.appendingPathComponent("ext-v2", isDirectory: true)
+        try FileManager.default.createDirectory(at: v2Dir, withIntermediateDirectories: true)
+        try Data("""
+        {
+          "manifest_version": 3,
+          "name": "Devtools Ext",
+          "version": "2.0.0",
+          "devtools_page": "devtools-v2.html",
+          "permissions": ["storage"]
+        }
+        """.utf8).write(to: v2Dir.appendingPathComponent("manifest.json"))
+
+        let upgraded = try workspace.importOrUpgradeExtension(from: v2Dir, logicalID: "com.test.devtools").record
+        let managedV2Manifest = workspace.extensionResourceDirectory(for: upgraded).appendingPathComponent("manifest.json")
+        let managedV2Dict = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(contentsOf: managedV2Manifest)) as? [String: Any]
+        )
+        XCTAssertNil(managedV2Dict["devtools_page"], "升级后的新 revision 副本必须剥离 devtools_page")
+    }
+
+    func testPersistentProfileExtensionIdentityPolicyLifecycleAndCleanup() throws {
+        let root = try makeTempDirectory("identity-policy")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
+
+        let legacyProfile = Profile(name: "Legacy", mode: .persistent)
+        let newProfile = Profile(name: "NewPersistent", mode: .persistent)
+        let ephemeralProfile = Profile(name: "Ephemeral", mode: .ephemeral)
+
+        // 未登记的存量持久环境默认返回 .legacyRecordID，且不凭空创建文件
+        XCTAssertEqual(workspace.extensionIdentityPolicy(for: legacyProfile), .legacyRecordID)
+        XCTAssertEqual(workspace.extensionIdentityPolicy(for: ephemeralProfile), .ephemeralRandom)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: workspace.extensionIdentityStoreURL.path))
+
+        // 显式标记新建持久环境启用 SHA256 派生
+        try workspace.markPersistentProfileForDerivedExtensionIdentity(newProfile.id)
+        XCTAssertEqual(workspace.extensionIdentityPolicy(for: newProfile), .derivedPerProfile)
+        XCTAssertEqual(workspace.extensionIdentityPolicy(for: legacyProfile), .legacyRecordID)
+
+        // 删除环境残留产物时同步清理身份注册表记录
+        workspace.removeRunnerArtifacts(for: newProfile.id)
+        let registryAfterRemove = try workspace.extensionIdentityRegistry()
+        XCTAssertFalse(registryAfterRemove.derivedPersistentProfileIDs.contains(newProfile.id))
+        XCTAssertEqual(workspace.extensionIdentityPolicy(for: newProfile), .legacyRecordID)
+    }
+
+    func testCorruptedExtensionIdentityRegistryFallsBackSafelyWithoutOverwriting() throws {
+        let root = try makeTempDirectory("identity-registry-corrupt")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
+
+        let profile = Profile(name: "DerivedPersistent", mode: .persistent)
+        try workspace.markPersistentProfileForDerivedExtensionIdentity(profile.id)
+        XCTAssertEqual(workspace.extensionIdentityPolicy(for: profile), .derivedPerProfile)
+
+        // 损坏 extension-identities.json：读取 API 抛错、策略查询安全回退 .legacyRecordID、写接口拒绝静默覆写现场
+        let corruptedData = Data("{corrupted-identity-json".utf8)
+        try corruptedData.write(to: workspace.extensionIdentityStoreURL)
+
+        XCTAssertThrowsError(try workspace.extensionIdentityRegistry())
+        XCTAssertEqual(workspace.extensionIdentityPolicy(for: profile), .legacyRecordID)
+        XCTAssertThrowsError(try workspace.setPersistentProfileExtensionIdentityPolicy(.derivedPerProfile, for: UUID()))
+        XCTAssertEqual(try Data(contentsOf: workspace.extensionIdentityStoreURL), corruptedData)
+    }
+
+    func testSanitizeManifestHandlesReadOnlySourceDirectoryAndManifest() throws {
+        let root = try makeTempDirectory("sanitize-readonly-source")
+        let readOnlyDir = root.appendingPathComponent("readonly-ext", isDirectory: true)
+        let readOnlyManifest = readOnlyDir.appendingPathComponent("manifest.json")
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: readOnlyDir.path)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: readOnlyManifest.path)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        try FileManager.default.createDirectory(at: readOnlyDir, withIntermediateDirectories: true)
+        try Data("""
+        {
+          "manifest_version": 3,
+          "name": "ReadOnly Devtools Ext",
+          "version": "1.0.0",
+          "devtools_page": "devtools.html",
+          "permissions": ["storage"]
+        }
+        """.utf8).write(to: readOnlyManifest)
+        try Data("<html></html>".utf8).write(to: readOnlyDir.appendingPathComponent("devtools.html"))
+
+        // 将源 manifest.json 设为 0444、源目录设为 0555，模拟只读 .appex / 只读卷拷贝场景
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: readOnlyManifest.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: readOnlyDir.path)
+
+        let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
+        let installed = try workspace.importOrUpgradeExtension(from: readOnlyDir).record
+
+        let managedManifest = workspace.extensionResourceDirectory(for: installed).appendingPathComponent("manifest.json")
+        let managedDict = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(contentsOf: managedManifest)) as? [String: Any]
+        )
+        XCTAssertNil(managedDict["devtools_page"], "只读源目录拷贝后的受管副本必须成功剥离 devtools_page")
+
+        // 原始只读源目录中的 manifest.json 绝不被修改
+        let sourceDict = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(contentsOf: readOnlyManifest)) as? [String: Any]
+        )
+        XCTAssertEqual(sourceDict["devtools_page"] as? String, "devtools.html")
+    }
 }
 
 private extension SafarierExtensionRecord {

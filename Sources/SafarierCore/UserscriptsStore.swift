@@ -2,6 +2,27 @@ import CryptoKit
 import Darwin
 import Foundation
 
+/// Userscripts 存储层安全限流错误。
+internal enum UserscriptsStoreError: Error, LocalizedError, Equatable {
+    case scriptSizeLimitExceeded(actualBytes: Int, limitBytes: Int)
+    case dependencySizeLimitExceeded(actualBytes: Int, limitBytes: Int)
+    case scriptCountLimitExceeded(actualCount: Int, limitCount: Int)
+    case totalScriptsSizeLimitExceeded(actualBytes: Int, limitBytes: Int)
+
+    var errorDescription: String? {
+        switch self {
+        case let .scriptSizeLimitExceeded(actualBytes, limitBytes):
+            return "Userscript size (\(actualBytes) bytes) exceeds the limit (\(limitBytes) bytes)"
+        case let .dependencySizeLimitExceeded(actualBytes, limitBytes):
+            return "Dependency size (\(actualBytes) bytes) exceeds the limit (\(limitBytes) bytes)"
+        case let .scriptCountLimitExceeded(actualCount, limitCount):
+            return "Userscript count (\(actualCount)) exceeds the limit (\(limitCount))"
+        case let .totalScriptsSizeLimitExceeded(actualBytes, limitBytes):
+            return "Total userscripts directory size (\(actualBytes) bytes) exceeds the limit (\(limitBytes) bytes)"
+        }
+    }
+}
+
 /// Userscripts 存储与缓存层：管理配置原子持久化、只读目录探测、mtime 脚本列表缓存、安全写删与远程 `@require` 本地缓存。
 /// 配置值类型与状态机见同模块 `UserscriptsSettings.swift`。
 internal final class UserscriptsStore: @unchecked Sendable {
@@ -16,7 +37,12 @@ internal final class UserscriptsStore: @unchecked Sendable {
 
     let workspaceRoot, settingsURL, lockURL, defaultScriptsDirectory, requireCacheDirectory, homeDirectory: URL
     let fileManager: FileManager
-    var maxRequireCacheEntryBytes, maxRequireCacheTotalBytes: Int
+    var maxScriptBytes: Int { didSet { scriptsCache = nil } }
+    var maxDependencyBytes: Int
+    var maxRequireCacheEntryBytes: Int
+    var maxRequireCacheTotalBytes: Int
+    var maxScriptCount: Int { didSet { scriptsCache = nil } }
+    var maxTotalScriptsBytes: Int { didSet { scriptsCache = nil } }
 
     private struct NativeStateCacheEntry {
         let sourcePath: String
@@ -35,8 +61,12 @@ internal final class UserscriptsStore: @unchecked Sendable {
         workspaceRoot: URL,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         fileManager: FileManager = .default,
+        maxScriptBytes: Int = 5 * 1024 * 1024,
+        maxDependencyBytes: Int = 2 * 1024 * 1024,
         maxRequireCacheEntryBytes: Int = 2 * 1024 * 1024,
-        maxRequireCacheTotalBytes: Int = 20 * 1024 * 1024
+        maxRequireCacheTotalBytes: Int = 20 * 1024 * 1024,
+        maxScriptCount: Int = 500,
+        maxTotalScriptsBytes: Int = 100 * 1024 * 1024
     ) {
         self.workspaceRoot = workspaceRoot
         self.settingsURL = workspaceRoot.appendingPathComponent("userscripts-host.json", isDirectory: false)
@@ -46,8 +76,12 @@ internal final class UserscriptsStore: @unchecked Sendable {
         self.homeDirectory = homeDirectory
         self.fileManager = fileManager
         self.fileLock = AdvisoryFileLock(lockURL: self.lockURL, fileManager: fileManager)
+        self.maxScriptBytes = max(1, maxScriptBytes)
+        self.maxDependencyBytes = max(1, maxDependencyBytes)
         self.maxRequireCacheEntryBytes = max(1, maxRequireCacheEntryBytes)
         self.maxRequireCacheTotalBytes = max(1, maxRequireCacheTotalBytes)
+        self.maxScriptCount = max(1, maxScriptCount)
+        self.maxTotalScriptsBytes = max(1, maxTotalScriptsBytes)
     }
 
     /// 进程内互斥与跨进程独占 `flock`（`userscripts.lock`，权限 `0600`）双层保护；加锁失败显式抛错，严禁无锁放行。
@@ -457,19 +491,36 @@ internal final class UserscriptsStore: @unchecked Sendable {
 
         var result: [ParsedUserscriptFile] = []
         var nextParsedByFilename: [String: (fingerprint: FileFingerprint, script: ParsedUserscriptFile)] = [:]
-        result.reserveCapacity(candidates.count)
-        nextParsedByFilename.reserveCapacity(candidates.count)
+        var loadedTotalBytes = 0
+        result.reserveCapacity(min(candidates.count, maxScriptCount))
+        nextParsedByFilename.reserveCapacity(min(candidates.count, maxScriptCount))
         for item in candidates {
+            if result.count >= maxScriptCount {
+                break
+            }
             if let prev = reusable[item.fp.filename], prev.fingerprint == item.fp {
+                let estimatedBytes = max(0, item.fp.fileSize ?? prev.script.content.utf8.count)
+                guard estimatedBytes <= maxScriptBytes,
+                      loadedTotalBytes + estimatedBytes <= maxTotalScriptsBytes else {
+                    continue
+                }
+                loadedTotalBytes += estimatedBytes
                 result.append(prev.script)
                 nextParsedByFilename[item.fp.filename] = prev
                 continue
             }
+            if let fileSize = item.fp.fileSize,
+               fileSize > maxScriptBytes || loadedTotalBytes + max(0, fileSize) > maxTotalScriptsBytes {
+                continue
+            }
             guard let data = try? Data(contentsOf: item.url),
+                  data.count <= maxScriptBytes,
+                  loadedTotalBytes + data.count <= maxTotalScriptsBytes,
                   let text = Self.decodeUTF8StrippingBOM(data),
                   let parsed = UserscriptParser.parse(content: text, filename: item.fp.filename, fileURL: item.url, lastModified: item.fp.modificationDate ?? Date()) else {
                 continue
             }
+            loadedTotalBytes += data.count
             result.append(parsed)
             nextParsedByFilename[item.fp.filename] = (item.fp, parsed)
         }
@@ -540,11 +591,21 @@ internal final class UserscriptsStore: @unchecked Sendable {
         return candidate
     }
 
-    /// 原子安全写盘：默认私有目录走 `FileSystemSecurity.writePrivateAtomically`；自定义目录走同目录 `0600` 临时文件 + `rename`。
+    /// 原子安全写盘：校验单脚本写盘体积上限以及目录脚本总数/总大小上限后，
+    /// 默认私有目录走 `FileSystemSecurity.writePrivateAtomically`；自定义目录走同目录 `0600` 临时文件 + `rename`。
     func writeScriptAtomicallyUnlocked(_ content: String, to targetURL: URL, in directory: URL) throws {
         let canonicalDir = directory.resolvingSymlinksInPath().standardizedFileURL
         guard isSafeFileWithinDirectory(targetURL, root: canonicalDir) else { throw CocoaError(.fileWriteNoPermission) }
         let data = Data(content.utf8)
+        guard data.count <= maxScriptBytes else {
+            throw UserscriptsStoreError.scriptSizeLimitExceeded(actualBytes: data.count, limitBytes: maxScriptBytes)
+        }
+        try validateDirectoryQuotaForWriteUnlocked(
+            incomingBytes: data.count,
+            targetURL: targetURL,
+            in: directory,
+            canonicalDir: canonicalDir
+        )
         if canonicalDir.path == defaultScriptsDirectory.resolvingSymlinksInPath().standardizedFileURL.path {
             try FileSystemSecurity.writePrivateAtomically(data, to: targetURL, fileManager: fileManager)
         } else {
@@ -560,6 +621,42 @@ internal final class UserscriptsStore: @unchecked Sendable {
             moved = true
         }
         scriptsCache = nil
+    }
+
+    private func validateDirectoryQuotaForWriteUnlocked(
+        incomingBytes: Int,
+        targetURL: URL,
+        in directory: URL,
+        canonicalDir: URL
+    ) throws {
+        let candidates = (try? scanScriptCandidatesUnlocked(in: directory, canonicalRoot: canonicalDir)) ?? []
+        let targetFilename = targetURL.lastPathComponent
+        let targetCanonicalPath = targetURL.resolvingSymlinksInPath().standardizedFileURL.path
+        var isUpdatingExisting = false
+        var existingTargetBytes = 0
+        var totalExistingBytes = 0
+        for item in candidates {
+            let itemSize = max(0, item.fp.fileSize ?? 0)
+            totalExistingBytes += itemSize
+            if item.fp.filename == targetFilename
+                || item.url.resolvingSymlinksInPath().standardizedFileURL.path == targetCanonicalPath {
+                isUpdatingExisting = true
+                existingTargetBytes = itemSize
+            }
+        }
+        if !isUpdatingExisting {
+            let projectedCount = candidates.count + 1
+            guard projectedCount <= maxScriptCount else {
+                throw UserscriptsStoreError.scriptCountLimitExceeded(actualCount: projectedCount, limitCount: maxScriptCount)
+            }
+        }
+        let projectedTotalBytes = max(0, totalExistingBytes - existingTargetBytes) + incomingBytes
+        guard projectedTotalBytes <= maxTotalScriptsBytes else {
+            throw UserscriptsStoreError.totalScriptsSizeLimitExceeded(
+                actualBytes: projectedTotalBytes,
+                limitBytes: maxTotalScriptsBytes
+            )
+        }
     }
 
     /// 兼容 APFS 大小写不敏感的重命名并原子写入；写入失败自动回滚文件名。
@@ -613,16 +710,24 @@ internal final class UserscriptsStore: @unchecked Sendable {
         return nil
     }
 
-    // MARK: - 远程 @require 本地目录缓存（受体积上限与 LRU 淘汰保护）
+    // MARK: - 远程 @require 本地目录缓存（受体积上限、SRI 完整性核验与 LRU 淘汰保护）
 
     func readCachedRemoteRequire(for url: URL) -> String? {
         (try? withLock { () -> String? in
             let cacheFile = requireCacheFileURL(for: url)
+            let entryLimit = min(maxRequireCacheEntryBytes, maxDependencyBytes)
             guard fileManager.fileExists(atPath: cacheFile.path),
                   isSafeFileWithinDirectory(cacheFile, root: requireCacheDirectory),
                   let v = try? cacheFile.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
-                  v.isRegularFile == true, v.isSymbolicLink != true, (v.fileSize ?? 0) <= maxRequireCacheEntryBytes,
-                  let data = try? Data(contentsOf: cacheFile), let text = Self.decodeUTF8StrippingBOM(data) else { return nil }
+                  v.isRegularFile == true, v.isSymbolicLink != true, (v.fileSize ?? 0) <= entryLimit,
+                  let data = try? Data(contentsOf: cacheFile),
+                  data.count <= entryLimit else { return nil }
+            guard UserScriptIntegrity.accepts(data, for: url.absoluteString) else {
+                // 磁盘缓存被篡改或不再匹配 SRI 校验和时立刻失效删除，触发重新拉取与校验。
+                try? fileManager.removeItem(at: cacheFile)
+                return nil
+            }
+            guard let text = Self.decodeUTF8StrippingBOM(data) else { return nil }
             try? fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: cacheFile.path)
             return text
         }) ?? nil
@@ -630,7 +735,8 @@ internal final class UserscriptsStore: @unchecked Sendable {
 
     func writeCachedRemoteRequire(_ text: String, for url: URL) {
         let data = Data(text.utf8)
-        guard data.count <= min(maxRequireCacheEntryBytes, maxRequireCacheTotalBytes) else { return }
+        guard data.count <= min(maxRequireCacheEntryBytes, min(maxRequireCacheTotalBytes, maxDependencyBytes)),
+              UserScriptIntegrity.accepts(data, for: url.absoluteString) else { return }
         _ = try? withLock {
             let cacheFile = requireCacheFileURL(for: url)
             guard (try? FileSystemSecurity.writePrivateAtomically(data, to: cacheFile, fileManager: fileManager)) != nil else { return }

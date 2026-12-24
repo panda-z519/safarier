@@ -158,7 +158,7 @@ public final class DataStoreManager {
         return description.localizedCaseInsensitiveContains("data store is in use")
     }
 
-    /// 删除该 profile 的持久数据；遇到 WebKit 网络进程短暂占用时自动短退避重试。
+    /// 删除该 profile 的持久数据（含网站数据存储与扩展存储目录）；遇到 WebKit 网络进程短暂占用时自动短退避重试。
     public func removePersistentData(
         for profileID: UUID,
         maxAttempts: Int = 6,
@@ -170,7 +170,7 @@ public final class DataStoreManager {
         for attempt in 0..<attempts {
             do {
                 try await WKWebsiteDataStore.remove(forIdentifier: profileID)
-                return
+                break
             } catch {
                 guard Self.isDataStoreInUseError(error), attempt + 1 < attempts else {
                     throw error
@@ -180,6 +180,23 @@ public final class DataStoreManager {
                 }
             }
         }
+        do {
+            try FileManager.default.removeItem(at: Self.extensionStorageDirectory(for: profileID))
+        } catch CocoaError.fileNoSuchFile {
+            // 该环境未创建过持久扩展存储目录。
+        }
+    }
+
+    /// 持久环境的 WebKit 扩展存储目录（对应 `WKWebExtensionController.Configuration(identifier:)`）。
+    /// 路径规则对齐非沙盒 WebKit：`~/Library/WebKit/<主 Bundle 标识或进程名>/WebExtensions/<大写环境 ID>`。
+    public static func extensionStorageDirectory(for profileID: UUID) -> URL {
+        let library = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+        let app = Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName
+        return library
+            .appendingPathComponent("WebKit", isDirectory: true)
+            .appendingPathComponent(app, isDirectory: true)
+            .appendingPathComponent("WebExtensions", isDirectory: true)
+            .appendingPathComponent(profileID.uuidString.uppercased(), isDirectory: true)
     }
 
     /// 将解析好的 Cookie 写入持久 profile 的 `WKHTTPCookieStore`，并用 `allCookies()` 作为同步屏障，

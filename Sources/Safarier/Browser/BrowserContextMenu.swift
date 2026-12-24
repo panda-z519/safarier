@@ -1,5 +1,6 @@
 import AppKit
 import SafarierCore
+import SafarierWebKit
 
 /// 网页右键菜单照 Safari 改：WebKit 给的「在新窗口中打开…」改成 Safari 的「在新标签页中打开…」，另加开新窗口 / 后台标签的项；
 /// 「用 Google 搜索」改成在本环境的新标签页里搜（WebKit 默认交给系统默认浏览器，会跳出环境和代理）；
@@ -29,6 +30,7 @@ enum BrowserContextMenu {
         static let goForward = "WKMenuItemIdentifierGoForward"
         static let reload = "WKMenuItemIdentifierReload"
         static let inspectElement = "WKMenuItemIdentifierInspectElement"
+        static let share = "WKMenuItemIdentifierShareMenu"
     }
 
     /// 我们加的项的标识，重复调用时不会加第二遍。
@@ -68,6 +70,14 @@ enum BrowserContextMenu {
             search.representedObject = quotedText(in: search.title)
             search.target = target
             search.action = #selector(BrowserWebView.searchWebForSelection(_:))
+        }
+
+        // WebKit 会把裸链接交给系统「共享」菜单，系统为显示预览会绕过本环境代理自行加载目标页面；
+        // 拷贝链接仍保留；共享选中文字或图片不触发网络请求，仅在链接与媒体链接菜单中移除。
+        if ProxyBypassGuard.isProxied(target),
+           item(menu, ID.copyLink) != nil || item(menu, ID.copyMediaLink) != nil,
+           let share = item(menu, ID.share) {
+            menu.removeItem(share)
         }
 
         addPageActions(to: menu)

@@ -45,6 +45,8 @@ final class BrowserExtensionsSheetController: NSObject, NSSearchFieldDelegate {
     var onFinished: (() -> Void)?
     /// 可注入的卸载确认钩子（单测使用，避免阻塞在模态确认框）。
     var confirmUninstallHandler: ((SafarierExtensionRecord) -> Bool)?
+    /// 可注入的 2A 权限确认钩子（单测使用，优先级高于 `session.extensionConsentHandler`）。
+    var confirmConsentHandler: (@MainActor (ExtensionConsentPromptContent) async -> Bool)?
 
     var isShowingEmptyState: Bool { !emptyContainer.isHidden }
 
@@ -310,10 +312,34 @@ final class BrowserExtensionsSheetController: NSObject, NSSearchFieldDelegate {
         await operation()
     }
 
-    /// 显式重载单条扩展（仅调用 `runtime.reload(record)`，绝不修改磁盘启用开关）。
+    /// 在单次异步操作期间临时桥接面板注入的 `confirmConsentHandler`（如有）到 `session`。
+    private func withScopedConsentHandler<T>(_ operation: () async throws -> T) async rethrows -> T {
+        guard let confirmConsentHandler else {
+            return try await operation()
+        }
+        let previous = session.extensionConsentHandler
+        session.extensionConsentHandler = confirmConsentHandler
+        defer { session.extensionConsentHandler = previous }
+        return try await operation()
+    }
+
+    /// 显式重载单条扩展；若该扩展处于升级后权限扩张待确认态，先弹出非阻塞确认面板，确认后立即热加载生效。
     func reloadExtension(id: UUID) async {
         await performRowOperation(for: id) {
             do {
+                if let cached = cachedRecords.first(where: { $0.id == id }),
+                   let evaluation = try? session.workspace.evaluateExtensionConsent(for: cached, profile: session.profile),
+                   evaluation.status == .needsConfirmation(reason: .permissionsExpanded) {
+                    let approved = try await withScopedConsentHandler {
+                        try await session.reconfirmExtensionPermissions(id: id, relativeTo: panel)
+                    }
+                    if approved {
+                        showFeedback(L10n.text("已重新确认扩展「%@」权限并生效。", cached.name), isError: false)
+                    } else {
+                        showFeedback(L10n.text("已取消权限确认，扩展「%@」暂不加载。", cached.name), isError: false)
+                    }
+                    return
+                }
                 let record = try await session.reloadExtension(id: id)
                 if let record,
                    let runtime = session.extensionRuntime,
@@ -326,14 +352,42 @@ final class BrowserExtensionsSheetController: NSObject, NSSearchFieldDelegate {
         }
     }
 
-    /// 实时热启用或热停用单条扩展（内置防重入保护，操作过程收口为单次整表刷新）。
+    /// 针对权限扩张的扩展显式发起一次重新确认并立即热加载。
+    @discardableResult
+    func reconfirmExtensionPermissions(id: UUID) async -> Bool {
+        var confirmed = false
+        await performRowOperation(for: id) {
+            do {
+                confirmed = try await withScopedConsentHandler {
+                    try await session.reconfirmExtensionPermissions(id: id, relativeTo: panel)
+                }
+                let name = cachedRecords.first(where: { $0.id == id })?.name ?? id.uuidString
+                if confirmed {
+                    showFeedback(L10n.text("已重新确认扩展「%@」权限并生效。", name), isError: false)
+                } else {
+                    showFeedback(L10n.text("已取消权限确认，扩展「%@」暂不加载。", name), isError: false)
+                }
+            } catch {
+                showFeedback(L10n.text("重新确认扩展权限失败：%@", DisplayText.describe(error)), isError: true)
+            }
+        }
+        return confirmed
+    }
+
+    /// 实时热启用或热停用单条扩展（内置防重入保护，启用时接入 2A 权限确认，取消则保持原状并复位开关）。
     func toggleExtension(id: UUID, enabled: Bool) async {
         await performRowOperation(for: id) {
             do {
                 if enabled {
-                    let record = try await session.enableAndLoadExtension(id: id)
-                    if let record,
-                       let runtime = session.extensionRuntime,
+                    let record = try await withScopedConsentHandler {
+                        try await session.enableAndLoadExtension(id: id, relativeTo: panel)
+                    }
+                    guard let record else {
+                        let name = cachedRecords.first(where: { $0.id == id })?.name ?? id.uuidString
+                        showFeedback(L10n.text("已取消启用扩展「%@」", name), isError: false)
+                        return
+                    }
+                    if let runtime = session.extensionRuntime,
                        case .failed(let reason) = runtime.states[id] {
                         showFeedback(L10n.text("扩展已安装但加载失败：%@（%@）", record.name, reason), isError: true)
                     }
@@ -410,7 +464,9 @@ final class BrowserExtensionsSheetController: NSObject, NSSearchFieldDelegate {
                     self.reload()
                     self.session.refreshAllExtensionToolbars(includeSheets: false)
                 }
-                let outcome = await self.session.importAndLoadExtension(from: url)
+                let outcome = await self.withScopedConsentHandler {
+                    await self.session.importAndLoadExtension(from: url, relativeTo: self.panel)
+                }
                 self.showFeedback(outcome.message, isError: !outcome.succeeded)
             }
         }
@@ -474,6 +530,17 @@ final class BrowserExtensionsSheetController: NSObject, NSSearchFieldDelegate {
             diagnostics.append(trimmed)
         }
 
+        let consentEvaluation = try? session.workspace.evaluateExtensionConsent(for: record, profile: session.profile)
+        let hasPermissionExpansion = (scopeState == .profileEnabled || scopeState == .globalInherited)
+            && consentEvaluation?.status == .needsConfirmation(reason: .permissionsExpanded)
+
+        if hasPermissionExpansion, let consentEvaluation {
+            appendUnique(L10n.text("扩展权限已变更，重新确认后生效"))
+            for line in ExtensionConsentDialog.detailLines(for: consentEvaluation.addedSummary, ephemeral: session.isPrivate) {
+                appendUnique(L10n.text("新增权限：%@", line))
+            }
+        }
+
         let isRuntimeFailed: Bool
         if let runtime = session.extensionRuntime, case .failed(let reason) = runtime.states[record.id] {
             appendUnique(L10n.text("加载失败：%@", reason))
@@ -490,7 +557,9 @@ final class BrowserExtensionsSheetController: NSObject, NSSearchFieldDelegate {
         }
 
         let warningBadgeTitle: String?
-        if !diagnostics.isEmpty {
+        if hasPermissionExpansion {
+            warningBadgeTitle = L10n.text("权限已变更")
+        } else if !diagnostics.isEmpty {
             if record.compatibility?.level == .unsupported {
                 warningBadgeTitle = L10n.text("不兼容（%lld）", diagnostics.count)
             } else if !runtimeErrors.isEmpty || isRuntimeFailed {
@@ -508,6 +577,18 @@ final class BrowserExtensionsSheetController: NSObject, NSSearchFieldDelegate {
         case .globalDisabledForProfile:
             return RowPresentation(icon: icon, color: .systemOrange, textColor: .systemOrange, text: L10n.text("已在本环境单独禁用全局"), toolTip: nil, canOpenOptions: false, warningBadgeTitle: warningBadgeTitle, diagnosticMessages: diagnostics)
         case .profileEnabled, .globalInherited:
+            if hasPermissionExpansion {
+                return RowPresentation(
+                    icon: icon,
+                    color: .systemOrange,
+                    textColor: .systemOrange,
+                    text: L10n.text("扩展权限已变更，重新确认后生效"),
+                    toolTip: L10n.text("点击「重新加载」可查看新增权限并重新确认生效。"),
+                    canOpenOptions: false,
+                    warningBadgeTitle: warningBadgeTitle,
+                    diagnosticMessages: diagnostics
+                )
+            }
             let runtimePresentation = resolveRuntimePresentation(for: record, canOpenOptions: canOpenOptions)
             let text = scopeState == .globalInherited ? L10n.text("全局默认 · %@", runtimePresentation.text) : runtimePresentation.text
             return RowPresentation(icon: icon, color: runtimePresentation.color, textColor: runtimePresentation.textColor, text: text, toolTip: runtimePresentation.toolTip, canOpenOptions: runtimePresentation.canOpenOptions, warningBadgeTitle: warningBadgeTitle, diagnosticMessages: diagnostics)

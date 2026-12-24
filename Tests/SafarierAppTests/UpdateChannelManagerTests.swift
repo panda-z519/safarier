@@ -375,7 +375,13 @@ final class UpdateChannelManagerTests: XCTestCase {
         appMenu.addItem(NSMenuItem(title: "隐藏 Safarier", action: nil, keyEquivalent: ""))
         appMenu.addItem(NSMenuItem(title: "退出 Safarier", action: nil, keyEquivalent: ""))
 
-        let injector = AppMenuSubmenuInjector()
+        let injector = AppMenuSubmenuInjector(environment: .init(
+            appMenu: { nil },
+            servicesMenu: { nil },
+            notificationCenter: NotificationCenter(),
+            retryDelays: [],
+            scheduleRetry: { _, _ in }
+        ))
         injector.register(
             AppMenuSubmenuInjector.Entry(
                 id: "lang",
@@ -406,6 +412,139 @@ final class UpdateChannelManagerTests: XCTestCase {
         injector.ensureAllInstalled(in: appMenu, servicesMenu: servicesMenu)
         XCTAssertNil(appMenu.items.first(where: { $0.title == "语言" }))
         XCTAssertNotNil(appMenu.items.first(where: { $0.title == "界面语言" }))
+    }
+
+    /// 纯后台冷启动无任何 AppKit 事件流（不发送 `didUpdateNotification`）时，
+    /// 即使首次注册时主菜单尚未就绪，也应通过主动幂等注入与主队列重试自动落地「更新通道」「语言」菜单，
+    /// 且随后触发 `didUpdateNotification` 或重复 `install()` 仍严格幂等不重复。
+    func testAppMenuSubmenuInjectorColdStartInstallsWithoutDidUpdateNotificationAndStaysIdempotent() throws {
+        let center = NotificationCenter()
+        var currentAppMenu: NSMenu? = nil
+        var currentServicesMenu: NSMenu? = nil
+        var scheduledRetries: [@MainActor () -> Void] = []
+
+        let injector = AppMenuSubmenuInjector(environment: .init(
+            appMenu: { currentAppMenu },
+            servicesMenu: { currentServicesMenu },
+            notificationCenter: center,
+            retryDelays: [0, 0.02, 0.05],
+            scheduleRetry: { _, action in
+                scheduledRetries.append(action)
+            }
+        ))
+
+        injector.register(
+            AppMenuSubmenuInjector.Entry(
+                id: "language",
+                title: "语言",
+                anchor: .beforeServices,
+                autoenablesItems: true,
+                delegate: nil
+            )
+        )
+        injector.register(
+            AppMenuSubmenuInjector.Entry(
+                id: "update-channel",
+                title: "更新通道",
+                anchor: .afterItemTitle("检查更新…"),
+                autoenablesItems: false,
+                delegate: nil
+            )
+        )
+
+        // 首次注册时主菜单尚未建好：必须已挂起一步异步重试而非静默放弃。
+        XCTAssertEqual(scheduledRetries.count, 1)
+
+        // 第一拍重试时主菜单仅为空壳，尚未填充条目：继续排队下一拍重试。
+        let appMenu = NSMenu(title: "Safarier")
+        currentAppMenu = appMenu
+        scheduledRetries.removeFirst()()
+        XCTAssertTrue(appMenu.items.isEmpty, "主菜单为空壳时尚未就绪，不应提前注入错位")
+        XCTAssertEqual(scheduledRetries.count, 1)
+
+        // 第二拍重试前 SwiftUI 完成主菜单建构（全程未发出 didUpdateNotification）。
+        appMenu.addItem(NSMenuItem(title: "关于 Safarier", action: nil, keyEquivalent: ""))
+        appMenu.addItem(NSMenuItem(title: "检查更新…", action: nil, keyEquivalent: ""))
+        appMenu.addItem(.separator())
+        let servicesMenu = NSMenu(title: "服务")
+        let servicesItem = NSMenuItem(title: "服务", action: nil, keyEquivalent: "")
+        servicesItem.submenu = servicesMenu
+        appMenu.addItem(servicesItem)
+        appMenu.addItem(NSMenuItem(title: "退出 Safarier", action: nil, keyEquivalent: ""))
+        currentServicesMenu = servicesMenu
+
+        scheduledRetries.removeFirst()()
+
+        // 无需任何 AppKit 通知，两项二级菜单已精准落地，且不再继续排队重试。
+        XCTAssertTrue(scheduledRetries.isEmpty, "全部菜单落地后应立即停止后续重试")
+        let channelItems = appMenu.items.filter { $0.title == "更新通道" }
+        let languageItems = appMenu.items.filter { $0.title == "语言" }
+        XCTAssertEqual(channelItems.count, 1)
+        XCTAssertEqual(languageItems.count, 1)
+
+        let checkUpdateIndex = try XCTUnwrap(appMenu.items.firstIndex(where: { $0.title == "检查更新…" }))
+        let channelIndex = try XCTUnwrap(appMenu.items.firstIndex(where: { $0.title == "更新通道" }))
+        let languageIndex = try XCTUnwrap(appMenu.items.firstIndex(where: { $0.title == "语言" }))
+        let servicesIndex = try XCTUnwrap(appMenu.items.firstIndex(where: { $0.submenu === servicesMenu }))
+        XCTAssertEqual(channelIndex, checkUpdateIndex + 1, "「更新通道」应紧随「检查更新…」之后")
+        XCTAssertLessThan(languageIndex, servicesIndex, "「语言」应位于「服务」之前")
+
+        let originalChannelItem = channelItems[0]
+        let originalLanguageItem = languageItems[0]
+
+        // 随后多次调用 install() 并发送 NSApplication.didUpdateNotification：严格幂等、不重复、不重建已有项。
+        injector.install()
+        injector.ensureAllInstalled()
+        center.post(name: NSApplication.didUpdateNotification, object: nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        XCTAssertEqual(appMenu.items.filter { $0.title == "更新通道" }.count, 1)
+        XCTAssertEqual(appMenu.items.filter { $0.title == "语言" }.count, 1)
+        XCTAssertTrue(appMenu.items.first(where: { $0.title == "更新通道" }) === originalChannelItem)
+        XCTAssertTrue(appMenu.items.first(where: { $0.title == "语言" }) === originalLanguageItem)
+    }
+
+    /// 主菜单在启动注入瞬间已经就绪时，应同步直接完成注入，无需等待通知或异步重试。
+    func testAppMenuSubmenuInjectorInstallsSynchronouslyWhenMenuIsAlreadyReady() {
+        let appMenu = NSMenu(title: "Safarier")
+        appMenu.addItem(NSMenuItem(title: "关于 Safarier", action: nil, keyEquivalent: ""))
+        appMenu.addItem(NSMenuItem(title: "检查更新…", action: nil, keyEquivalent: ""))
+        let servicesMenu = NSMenu(title: "Services")
+        let servicesItem = NSMenuItem(title: "Services", action: nil, keyEquivalent: "")
+        servicesItem.submenu = servicesMenu
+        appMenu.addItem(servicesItem)
+
+        var retryCount = 0
+        let injector = AppMenuSubmenuInjector(environment: .init(
+            appMenu: { appMenu },
+            servicesMenu: { servicesMenu },
+            notificationCenter: NotificationCenter(),
+            retryDelays: [0, 0.02],
+            scheduleRetry: { _, _ in retryCount += 1 }
+        ))
+
+        injector.register(
+            AppMenuSubmenuInjector.Entry(
+                id: "update-channel",
+                title: "更新通道",
+                anchor: .afterItemTitle("检查更新…"),
+                autoenablesItems: false,
+                delegate: nil
+            )
+        )
+        injector.register(
+            AppMenuSubmenuInjector.Entry(
+                id: "language",
+                title: "语言",
+                anchor: .beforeServices,
+                autoenablesItems: true,
+                delegate: nil
+            )
+        )
+
+        XCTAssertEqual(retryCount, 0, "主菜单已就绪时应立即同步注入，不产生多余重试")
+        XCTAssertEqual(appMenu.items.filter { $0.title == "更新通道" }.count, 1)
+        XCTAssertEqual(appMenu.items.filter { $0.title == "语言" }.count, 1)
     }
 }
 

@@ -64,6 +64,7 @@ struct ExtensionsWorkspaceView: View {
             model.refreshUserscriptsDirectoryStatus()
         }
         .extensionRemovalConfirmation($pendingRemoval, model: model)
+        .extensionConsentSheet(model: model)
     }
 
     // MARK: - 顶栏（与 NetworkResourcesView.topBar 1:1 对称）
@@ -413,6 +414,7 @@ struct ExtensionsWorkspaceView: View {
         upgradable: DiscoveredLocalExtension?
     ) -> some View {
         let enabledCount = model.profiles.filter { record.isEnabled(for: $0.id, ignoreGlobal: $0.ignoreGlobalExtensions) }.count
+        let hasPermissionExpansion = model.pendingPermissionExpansion(for: record) != nil
 
         return HStack(alignment: .center, spacing: 12) {
             ZStack(alignment: .topTrailing) {
@@ -461,7 +463,12 @@ struct ExtensionsWorkspaceView: View {
                         .monospacedDigit()
                         .foregroundStyle(palette.secondaryText)
                         .lineLimit(1)
-                    if let upgradable {
+                    if hasPermissionExpansion {
+                        Text("· 权限已变更，待重新确认")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(palette.warningBadgeText)
+                            .lineLimit(1)
+                    } else if let upgradable {
                         Text(L10n.text("· 可升级 %@", ExtensionVersion.displayString(upgradable.version)))
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(palette.warningBadgeText)

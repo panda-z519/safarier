@@ -6,6 +6,7 @@ struct SafarierAppView: View {
     @ObservedObject var model: ManagerModel
     @AppStorage(ManagerSidebarStyle.defaultsKey) private var sidebarStyleRawValue = ManagerSidebarStyle.defaultStyle.rawValue
     @AppStorage(ManagerColorTheme.defaultsKey) private var colorThemeRawValue = ManagerColorTheme.defaultTheme.rawValue
+    @State private var columnVisibility = NavigationSplitViewVisibility.automatic
 
     private var currentSidebarStyle: ManagerSidebarStyle {
         ManagerSidebarStyle.resolve(sidebarStyleRawValue)
@@ -17,7 +18,7 @@ struct SafarierAppView: View {
 
     var body: some View {
         ManagerAppearanceProvider(sidebarStyle: currentSidebarStyle, colorTheme: currentColorTheme) {
-            NavigationSplitView {
+            NavigationSplitView(columnVisibility: $columnVisibility) {
                 ManagerSidebar(model: model)
                     .navigationSplitViewColumnWidth(min: 240, ideal: 270, max: 360)
             } detail: {
@@ -80,9 +81,10 @@ struct SafarierAppView: View {
             }
             ToolbarItem(placement: .primaryAction) {
                 Button { ManagerGUI.showAgentSetup() } label: {
-                    Label("AI Agent 接入", systemImage: "sparkles")
+                    Label(L10n.text("AI Agent 接入"), systemImage: "sparkles")
                 }
-                .help("同步 Skill 并查看 AI Agent 接入指南")
+                .help(L10n.text("同步 Skill 并查看 AI Agent 接入指南"))
+                .accessibilityLabel(L10n.text("AI Agent 接入"))
             }
             ToolbarItem(placement: .primaryAction) {
                 Menu {
@@ -106,13 +108,18 @@ struct SafarierAppView: View {
                     Button("Safarier GitHub 主页") { AboutAndUpdateController.openGitHub() }
                     Button("查看最新版本 (GitHub Releases)") { model.openReleasesPage() }
                 } label: {
-                    Label("更多", systemImage: "ellipsis.circle")
+                    Label(L10n.text("更多"), systemImage: "ellipsis.circle")
                 }
                 .menuIndicator(.hidden)
-                .help("检查更新、关于 Safarier 与 GitHub 页面")
+                .help(L10n.text("检查更新、关于 Safarier 与 GitHub 页面"))
+                .accessibilityLabel(L10n.text("更多"))
             }
         }
         .onAppear { model.startMonitoring() }
+        // 侧边栏折叠时按 ⌘F 先展开侧边栏再聚焦搜索框。
+        .onChange(of: model.wantsSearchFocus) { _, wantsFocus in
+            if wantsFocus { columnVisibility = .all }
+        }
     }
 
     @ViewBuilder
@@ -263,7 +270,8 @@ struct UpdateBannerView: View {
                 Image(systemName: "xmark")
             }
             .buttonStyle(.borderless)
-            .help("隐藏本次提醒")
+            .help(L10n.text("隐藏本次提醒"))
+            .accessibilityLabel(L10n.text("隐藏本次提醒"))
             .disabled(model.isInstallingUpdate)
         }
         .padding(.horizontal, 16)

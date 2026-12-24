@@ -85,6 +85,41 @@ struct InstalledExtensionDetailDrawer: View {
                 }
             }
 
+            if let pendingExpansion = model.pendingPermissionExpansion(for: record) {
+                let addedItems = pendingExpansion.evaluation.addedSummary.permissions + pendingExpansion.evaluation.addedSummary.hosts
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: "exclamationmark.shield.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.warningBadgeText)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("扩展权限已变更，重新确认后生效")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(palette.warningBadgeText)
+                        if !addedItems.isEmpty {
+                            Text(L10n.text("新增权限：%@", addedItems.joined(separator: L10n.text("、"))))
+                                .font(.caption2)
+                                .foregroundStyle(palette.secondaryText)
+                                .lineLimit(2)
+                        }
+                    }
+                    Spacer(minLength: 6)
+                    Button("重新确认权限") {
+                        model.reconfirmExtensionPermissions(
+                            for: record,
+                            scope: pendingExpansion.scope,
+                            targetProfile: pendingExpansion.profile
+                        )
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 9).fill(palette.warningBadgeBackground))
+                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(palette.warningBadgeBorder, lineWidth: 1))
+            }
+
             if let upgradable {
                 let isUpgrading = model.importingExtensionIDs.contains(upgradable.id)
                 HStack(spacing: 10) {
@@ -217,6 +252,9 @@ struct InstalledExtensionDetailDrawer: View {
                 }
 
                 if let manifest = loadedManifest {
+                    let pendingExpansion = model.pendingPermissionExpansion(for: record)
+                    let addedPermissionSet = Set(pendingExpansion?.evaluation.addedSummary.permissions ?? [])
+                    let addedHostSet = Set(pendingExpansion?.evaluation.addedSummary.hosts ?? [])
                     let allPermissions = manifest.permissions + manifest.optionalPermissions
                     if !allPermissions.isEmpty || !manifest.hostPermissions.isEmpty {
                         if effectiveRequiresNativeHost {
@@ -230,7 +268,7 @@ struct InstalledExtensionDetailDrawer: View {
                                 Text("声明权限")
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(palette.secondaryText)
-                                chipWrap(allPermissions, isWarning: false)
+                                chipWrap(allPermissions, warningItems: addedPermissionSet)
                             }
                         }
                         if !manifest.hostPermissions.isEmpty {
@@ -238,7 +276,7 @@ struct InstalledExtensionDetailDrawer: View {
                                 Text("站点访问权限")
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(palette.secondaryText)
-                                chipWrap(manifest.hostPermissions, isWarning: false)
+                                chipWrap(manifest.hostPermissions, warningItems: addedHostSet)
                             }
                         }
                     } else if !effectiveRequiresNativeHost {
@@ -255,11 +293,12 @@ struct InstalledExtensionDetailDrawer: View {
         }
     }
 
-    private func chipWrap(_ items: [String], isWarning: Bool) -> some View {
+    private func chipWrap(_ items: [String], warningItems: Set<String> = []) -> some View {
         var seen = Set<String>()
         let uniqueItems = items.filter { seen.insert($0).inserted }
         return FlowChipLayout(horizontalSpacing: 6, verticalSpacing: 5) {
             ForEach(uniqueItems, id: \.self) { item in
+                let isWarning = warningItems.contains(item)
                 Text(verbatim: item)
                     .font(.caption2)
                     .monospaced()
@@ -276,7 +315,7 @@ struct InstalledExtensionDetailDrawer: View {
                         RoundedRectangle(cornerRadius: 5)
                             .strokeBorder(isWarning ? palette.warningBadgeBorder : palette.borderColor, lineWidth: 0.75)
                     )
-                    .help(item)
+                    .help(isWarning ? L10n.text("新增待确认权限：%@", item) : item)
             }
         }
     }

@@ -115,8 +115,8 @@ struct ProfileGroupHeaderRow<MenuContent: View>: View {
                     }
                     .buttonStyle(.plain)
                     .onHover { isPlusHovered = $0 }
-                    .help("新建环境到此分组…")
-                    .accessibilityLabel(Text("新建环境到此分组…"))
+                    .help(L10n.text("新建环境到此分组…"))
+                    .accessibilityLabel(L10n.text("新建环境到此分组…"))
 
                     Menu {
                         menuContent()
@@ -135,8 +135,8 @@ struct ProfileGroupHeaderRow<MenuContent: View>: View {
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .onHover { isMoreHovered = $0 }
-                    .help("分组操作")
-                    .accessibilityLabel(Text("分组操作"))
+                    .help(L10n.text("分组操作"))
+                    .accessibilityLabel(L10n.text("分组操作"))
                 }
                 .opacity(showsQuickActions ? 1 : 0)
                 .allowsHitTesting(showsQuickActions)
@@ -266,6 +266,7 @@ struct DraggableProfileRow: View {
     let state: RunState
     let isSelected: Bool
     var extensionCount: Int = 0
+    var match: ProfileSearch.Result? = nil
     let onSelect: () -> Void
     let onDropProfile: (UUID) -> Void
 
@@ -279,6 +280,7 @@ struct DraggableProfileRow: View {
             state: state,
             isSelected: isSelected,
             extensionCount: extensionCount,
+            match: match,
             onSelect: onSelect
         )
         .overlay(
@@ -393,17 +395,19 @@ struct SidebarProfilesSection: View {
     @Environment(\.managerAppearancePalette) private var palette
 
     private var isSearching: Bool {
-        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !ProfileSearch.isBlank(searchText)
     }
 
     var body: some View {
-        LazyVStack(alignment: .leading, spacing: sidebarStyle == .drawer ? 8 : 2) {
+        LazyVStack(alignment: .leading, spacing: sidebarStyle == .drawer && !isSearching ? 8 : 2) {
             if model.profiles.isEmpty {
                 Text("还没有环境")
                     .font(.caption)
                     .foregroundStyle(palette.tertiaryText)
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.vertical, 24)
+            } else if isSearching {
+                searchResultsContent
             } else if model.profileGroups.isEmpty || sidebarStyle == .pills {
                 flatOrPillsContent
             } else {
@@ -413,45 +417,69 @@ struct SidebarProfilesSection: View {
     }
 
     @ViewBuilder
+    private var searchResultsContent: some View {
+        if sidebarStyle == .pills, case .group(let id) = groupFilter, let group = model.profileGroup(id) {
+            pillsGroupHeader(group)
+        }
+        let hits = model.visibleSearchHits(matching: searchText, sidebarStyle: sidebarStyle, groupFilter: groupFilter)
+        if hits.isEmpty {
+            NoSearchResults(query: searchText)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 12)
+        } else {
+            ForEach(hits) { hit in
+                let targetGroupID: UUID? = {
+                    if case .group(let id) = groupFilter, sidebarStyle == .pills { return id }
+                    return model.effectiveGroupID(for: hit.profile)
+                }()
+                profileRow(hit.profile, groupID: targetGroupID, match: hit.match)
+            }
+        }
+    }
+
+    private func pillsGroupHeader(_ group: ProfileGroup) -> some View {
+        HStack(spacing: 6) {
+            if let color = group.color {
+                Circle().fill(DisplayText.groupColor(color)).frame(width: 7, height: 7)
+            }
+            Text(group.name)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(palette.secondaryText)
+                .lineLimit(1)
+            Spacer()
+            Menu {
+                groupMenu(group)
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.secondaryText)
+                    .frame(width: 22, height: 20)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(L10n.text("分组操作"))
+            .accessibilityLabel(L10n.text("分组操作"))
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(RoundedRectangle(cornerRadius: 7).fill(palette.drawerBackground))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(palette.borderColor, lineWidth: 1))
+        .padding(.bottom, 4)
+    }
+
+    @ViewBuilder
     private var flatOrPillsContent: some View {
         if sidebarStyle == .pills, case .group(let id) = groupFilter, let group = model.profileGroup(id) {
-            HStack(spacing: 6) {
-                if let color = group.color {
-                    Circle().fill(DisplayText.groupColor(color)).frame(width: 7, height: 7)
-                }
-                Text(group.name)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(palette.secondaryText)
-                    .lineLimit(1)
-                Spacer()
-                Menu {
-                    groupMenu(group)
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(palette.secondaryText)
-                        .frame(width: 22, height: 20)
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("分组操作")
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(RoundedRectangle(cornerRadius: 7).fill(palette.drawerBackground))
-            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(palette.borderColor, lineWidth: 1))
-            .padding(.bottom, 4)
+            pillsGroupHeader(group)
         }
 
-        let matched = model.visibleProfiles(matching: searchText, sidebarStyle: sidebarStyle, groupFilter: groupFilter)
+        let matched = model.visibleProfiles(matching: "", sidebarStyle: sidebarStyle, groupFilter: groupFilter)
         if matched.isEmpty {
-            if !isSearching, sidebarStyle == .pills, case .group(let id) = groupFilter {
+            if sidebarStyle == .pills, case .group(let id) = groupFilter {
                 EmptyGroupDropRow { draggedID in
                     model.moveProfile(draggedID, toGroup: id)
                 }
-            } else {
-                emptySearchPlaceholder
             }
         } else {
             ForEach(matched) { profile in
@@ -466,91 +494,73 @@ struct SidebarProfilesSection: View {
 
     @ViewBuilder
     private var groupedContent: some View {
-        let anyMatched = model.profiles.contains { model.matchesSearch($0, query: searchText) }
-        if isSearching && !anyMatched {
-            emptySearchPlaceholder
-        } else {
-            let isDrawer = sidebarStyle == .drawer
-            let sectionGap: CGFloat = sidebarStyle == .compact ? 4 : 8
+        let isDrawer = sidebarStyle == .drawer
+        let sectionGap: CGFloat = sidebarStyle == .compact ? 4 : 8
 
-            ForEach(model.profileGroups) { group in
-                let visibleMembers = model.profiles(inGroup: group.id).filter { model.matchesSearch($0, query: searchText) }
-                if !isSearching || !visibleMembers.isEmpty {
-                    let collapsed = !isSearching && model.isGroupCollapsed(group.id.uuidString)
-                    SidebarGroupSection(
-                        group: group,
-                        title: group.name,
-                        count: visibleMembers.count,
-                        isCollapsed: collapsed,
-                        isDrawerCard: isDrawer,
-                        bottomSpacing: sectionGap,
-                        onToggle: { model.toggleGroupCollapsed(group.id.uuidString) },
-                        onAddProfile: { model.sheet = .newProfile(groupID: group.id) },
-                        onDropProfile: { model.moveProfile($0, toGroup: group.id) },
-                        onDropGroup: { model.moveGroup($0, relativeTo: group.id) },
-                        menuContent: { groupMenu(group) }
-                    ) {
-                        if visibleMembers.isEmpty {
-                            EmptyGroupDropRow { model.moveProfile($0, toGroup: group.id) }
-                        } else {
-                            ForEach(visibleMembers) { profile in
-                                profileRow(profile, groupID: group.id)
-                            }
-                        }
-                    }
-                }
-            }
-
-            let ungrouped = model.profiles(inGroup: nil).filter { model.matchesSearch($0, query: searchText) }
-            if !ungrouped.isEmpty {
-                let collapsed = !isSearching && model.isGroupCollapsed(ManagerModel.ungroupedCollapseKey)
-                SidebarGroupSection(
-                    group: nil,
-                    title: L10n.text("未分组"),
-                    count: ungrouped.count,
-                    isCollapsed: collapsed,
-                    isDrawerCard: isDrawer,
-                    bottomSpacing: sectionGap,
-                    onToggle: { model.toggleGroupCollapsed(ManagerModel.ungroupedCollapseKey) },
-                    onAddProfile: nil,
-                    onDropProfile: { model.moveProfile($0, toGroup: nil) },
-                    onDropGroup: nil,
-                    menuContent: { EmptyView() }
-                ) {
-                    ForEach(ungrouped) { profile in
-                        profileRow(profile, groupID: nil)
+        ForEach(model.profileGroups) { group in
+            let visibleMembers = model.profiles(inGroup: group.id)
+            let collapsed = model.isGroupCollapsed(group.id.uuidString)
+            SidebarGroupSection(
+                group: group,
+                title: group.name,
+                count: visibleMembers.count,
+                isCollapsed: collapsed,
+                isDrawerCard: isDrawer,
+                bottomSpacing: sectionGap,
+                onToggle: { model.toggleGroupCollapsed(group.id.uuidString) },
+                onAddProfile: { model.sheet = .newProfile(groupID: group.id) },
+                onDropProfile: { model.moveProfile($0, toGroup: group.id) },
+                onDropGroup: { model.moveGroup($0, relativeTo: group.id) },
+                menuContent: { groupMenu(group) }
+            ) {
+                if visibleMembers.isEmpty {
+                    EmptyGroupDropRow { model.moveProfile($0, toGroup: group.id) }
+                } else {
+                    ForEach(visibleMembers) { profile in
+                        profileRow(profile, groupID: group.id)
                     }
                 }
             }
         }
-    }
 
-    private var emptySearchPlaceholder: some View {
-        VStack(spacing: 4) {
-            Text("没有匹配的环境")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(palette.secondaryText)
-            Text("试试搜索其他名称、代理或时区")
-                .font(.caption2)
-                .foregroundStyle(palette.tertiaryText)
+        let ungrouped = model.profiles(inGroup: nil)
+        if !ungrouped.isEmpty {
+            let collapsed = model.isGroupCollapsed(ManagerModel.ungroupedCollapseKey)
+            SidebarGroupSection(
+                group: nil,
+                title: L10n.text("未分组"),
+                count: ungrouped.count,
+                isCollapsed: collapsed,
+                isDrawerCard: isDrawer,
+                bottomSpacing: sectionGap,
+                onToggle: { model.toggleGroupCollapsed(ManagerModel.ungroupedCollapseKey) },
+                onAddProfile: nil,
+                onDropProfile: { model.moveProfile($0, toGroup: nil) },
+                onDropGroup: nil,
+                menuContent: { EmptyView() }
+            ) {
+                ForEach(ungrouped) { profile in
+                    profileRow(profile, groupID: nil)
+                }
+            }
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 28)
     }
 
     @ViewBuilder
-    private func profileRow(_ profile: Profile, groupID: UUID?) -> some View {
+    private func profileRow(_ profile: Profile, groupID: UUID?, match: ProfileSearch.Result? = nil) -> some View {
         DraggableProfileRow(
             profile: profile,
             proxy: model.proxyBinding(for: profile),
             state: model.runState(profile.id),
             isSelected: model.selection == .profile(profile.id),
             extensionCount: model.effectiveExtensionCount(for: profile.id),
+            match: match,
             onSelect: { model.selection = .profile(profile.id) },
             onDropProfile: { draggedID in
                 model.moveProfile(draggedID, toGroup: groupID, relativeTo: profile.id)
             }
         )
+        .id(profile.id)
         .contextMenu { profileMenu(profile) }
     }
 

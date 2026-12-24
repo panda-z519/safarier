@@ -80,4 +80,129 @@ final class PopupPrivacyTests: XCTestCase {
         XCTAssertEqual(evaluate(probe, in: popup.webView) as? String, openerSees, "弹窗和打开它的网页看到的 Safari 接口、WebRTC、时区一致")
         XCTAssertTrue(openerSees.hasSuffix("|Asia/Tokyo"), openerSees)
     }
+
+    /// 代理窗口禁用重按链接预览，且工具栏分享返回带静态标题的预览代理对象，防止系统脱离代理抓页面预览。
+    func testProxiedWindowsDoNotLetTheSystemLoadPages() throws {
+        _ = NSApplication.shared
+        let proxy = ProxySettings(name: "x", kind: .socks5, host: "127.0.0.1", port: 20001)
+        let page = try XCTUnwrap(URL(string: "https://shared.example.invalid/"))
+        for proxied in [true, false] {
+            let profile = Profile(name: "share", mode: .ephemeral, proxyID: proxied ? proxy.id : nil)
+            let output = try WebViewConfigurationFactory(credentials: InMemoryCredentialStore())
+                .make(profile: profile, proxy: proxied ? proxy : nil, processLanguages: [])
+            let session = BrowserSession(profile: profile, output: output, outboundDescription: "x", diagnostics: SPIDiagnostics())
+            self.session = session
+            let controller = session.openWindow(url: nil)
+            XCTAssertEqual(controller.webView.allowsLinkPreview, !proxied)
+
+            controller.webView.loadHTMLString("<!doctype html><title>Shared</title>", baseURL: page)
+            XCTAssertTrue(spin { controller.displayURL == page && controller.webView.title == "Shared" })
+            let items = controller.items(for: NSSharingServicePickerToolbarItem(itemIdentifier: .init("share")))
+            XCTAssertEqual(items.count, 1)
+            if proxied {
+                let item = try XCTUnwrap(items.first as? NSPreviewRepresentingActivityItem, "代理窗口传递裸 URL 会导致系统脱离代理抓取预览")
+                XCTAssertEqual(item.item as? URL, page)
+                XCTAssertEqual(item.title, "Shared")
+            } else {
+                XCTAssertEqual(items.first as? URL, page)
+            }
+            controller.window.close()
+        }
+    }
+
+    private func proxiedOutput(features: SPIFeatures) throws -> (profile: Profile, output: WebViewConfigurationFactory.Output) {
+        let proxy = ProxySettings(name: "x", kind: .socks5, host: "127.0.0.1", port: 20001)
+        let profile = Profile(name: "p", mode: .ephemeral, proxyID: proxy.id, spi: features)
+        let privacy = RunnerMain.privacyAdapter(features: features, diagnostics: SPIDiagnostics())
+        return (
+            profile,
+            try WebViewConfigurationFactory(credentials: InMemoryCredentialStore(), privacy: privacy)
+                .make(profile: profile, proxy: proxy, processLanguages: [])
+        )
+    }
+
+    /// 代理环境中，只要弹窗配置存在未能关闭的绕过通道（proxyBypassGuard 或已请求关闭的 WebRTC），弹窗必须被拒绝打开。
+    func testPopupWithAnOpenBypassIsRefused() throws {
+        _ = NSApplication.shared
+        let (profile, output) = try proxiedOutput(features: [.disableWebRTC])
+        for open in [nil, PrivacyFeature.proxyBypassGuard, .webRTCDisabled] {
+            let session = BrowserSession(
+                profile: profile,
+                output: .init(
+                    configuration: output.configuration,
+                    extensionRuntime: nil,
+                    report: output.report,
+                    preparePopup: { popup in
+                        var report = output.preparePopup(popup)
+                        if let open { report.set(.degraded("still on"), for: open) }
+                        return report
+                    },
+                    prepareNavigationPreferences: output.prepareNavigationPreferences,
+                    effectiveOutboundProxy: output.effectiveOutboundProxy
+                ),
+                outboundDescription: "x",
+                diagnostics: SPIDiagnostics()
+            )
+            self.session = session
+            let opener = session.openWindow(url: nil)
+            opener.webView.loadHTMLString("<!doctype html><title>opener</title>", baseURL: URL(string: "https://opener.example.invalid/"))
+            XCTAssertTrue(spin { opener.webView.url != nil && !opener.webView.isLoading })
+            let opened = evaluate("window.open('', '_blank') !== null", in: opener.webView) as? Bool
+            XCTAssertEqual(opened, open == nil, "\(open?.rawValue ?? "closed")")
+            XCTAssertEqual(session.openControllers.count, open == nil ? 2 : 1, "\(open?.rawValue ?? "closed")")
+            for controller in session.openControllers { controller.window.close() }
+        }
+    }
+
+    /// 用户主动关闭其他隐私开关或保留 WebRTC 时，不应阻断代理环境启动或弹窗打开。
+    func testProxiedEnvironmentStartsWithPrivacyFeaturesOff() throws {
+        let choices: [SPIFeatures] = [[], .defaultFeatures, .defaultProxiedFeatures, .all.subtracting(.disableWebRTC)]
+        for features in choices {
+            let features = features.subtracting(.fontAllowlist)
+            let (_, output) = try proxiedOutput(features: features)
+            XCTAssertNil(ProxyBypassGuard.reasonNotToStart(output.report), features.description)
+            XCTAssertEqual(output.report[.webRTCDisabled].name, features.contains(.disableWebRTC) ? "active" : "notRequested", features.description)
+            var popup = output.preparePopup(WKWebViewConfiguration())
+            popup.set(output.report[.proxy], for: .proxy)
+            XCTAssertNil(ProxyBypassGuard.reasonNotToStart(popup), "pop-up, \(features.description)")
+        }
+    }
+
+    /// `createWebViewWith` 中 `admitsPopup` 位于 `extensionContextID` 分支之后：扩展弹窗不经普通网页弹窗准备路径，
+    /// 避免覆盖扩展配置或误拒扩展页弹窗。
+    func testCreateWebViewWithKeepsExtensionPopupSeparateFromAdmitsPopup() throws {
+        _ = NSApplication.shared
+        let (profile, output) = try proxiedOutput(features: [.disableWebRTC])
+        let session = BrowserSession(
+            profile: profile,
+            output: .init(
+                configuration: output.configuration,
+                extensionRuntime: nil,
+                report: output.report,
+                preparePopup: { popup in
+                    var report = output.preparePopup(popup)
+                    report.set(.degraded("blocked for web popup"), for: .proxyBypassGuard)
+                    return report
+                },
+                prepareNavigationPreferences: output.prepareNavigationPreferences,
+                effectiveOutboundProxy: output.effectiveOutboundProxy
+            ),
+            outboundDescription: "x",
+            diagnostics: SPIDiagnostics()
+        )
+        self.session = session
+
+        let extConfig = WKWebViewConfiguration()
+        let extHost = session.openWindow(source: .extensionPage(extConfig, contextID: "ext-ctx-order"), url: nil, background: true)
+        let extFrame = StubFrame(url: URL(string: "about:blank")!, webView: extHost.webView)
+        let action = StubLinkClick(url: URL(string: "about:blank")!, frame: extFrame, opensNewView: true)
+        let created = extHost.webView(
+            extHost.webView,
+            createWebViewWith: WKWebViewConfiguration(),
+            for: action,
+            windowFeatures: StubWindowFeatures()
+        )
+        XCTAssertNotNil(created, "扩展弹窗分支应早于普通网页 admitsPopup")
+        XCTAssertNil(session.lastPopupReport, "扩展弹窗不应触发普通网页 preparePopup")
+    }
 }
