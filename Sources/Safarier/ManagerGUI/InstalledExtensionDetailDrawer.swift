@@ -43,6 +43,7 @@ struct InstalledExtensionDetailDrawer: View {
             }
             groupedProfilesSection
         }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         .padding(16)
         .task(id: manifestTaskKey) {
             loadedManifest = nil
@@ -72,18 +73,24 @@ struct InstalledExtensionDetailDrawer: View {
                             .font(.system(size: 14.5, weight: .bold))
                             .foregroundStyle(palette.primaryText)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                         ManifestVersionBadge(record: record)
+                            .fixedSize()
                         Text(verbatim: ExtensionVersion.displayString(record.version))
                             .font(.caption)
                             .monospaced()
                             .foregroundStyle(palette.secondaryText)
+                            .lineLimit(1)
+                            .fixedSize()
                         if let sourceKind = record.sourceKind, sourceKind.hasPrefix("beta-market:") {
                             Text("外接兼容")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(palette.accentColor)
+                                .lineLimit(1)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(Capsule().fill(palette.accentColor.opacity(0.14)))
+                                .fixedSize()
                         }
                     }
 
@@ -94,11 +101,12 @@ struct InstalledExtensionDetailDrawer: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             }
 
             if let pendingExpansion = model.pendingPermissionExpansion(for: record) {
                 let addedItems = pendingExpansion.evaluation.addedSummary.permissions + pendingExpansion.evaluation.addedSummary.hosts
-                HStack(alignment: .center, spacing: 10) {
+                let infoBlock = HStack(alignment: .center, spacing: 10) {
                     Image(systemName: "exclamationmark.shield.fill")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(palette.warningBadgeText)
@@ -106,6 +114,7 @@ struct InstalledExtensionDetailDrawer: View {
                         Text("扩展权限已变更，重新确认后生效")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(palette.warningBadgeText)
+                            .fixedSize(horizontal: false, vertical: true)
                         if !addedItems.isEmpty {
                             Text(L10n.text("新增权限：%@", addedItems.joined(separator: L10n.text("、"))))
                                 .font(.caption2)
@@ -113,53 +122,79 @@ struct InstalledExtensionDetailDrawer: View {
                                 .lineLimit(2)
                         }
                     }
-                    Spacer(minLength: 6)
-                    Button("重新确认权限") {
-                        model.reconfirmExtensionPermissions(
-                            for: record,
-                            scope: pendingExpansion.scope,
-                            targetProfile: pendingExpansion.profile
-                        )
+                }
+                let actionButton = Button("重新确认权限") {
+                    model.reconfirmExtensionPermissions(
+                        for: record,
+                        scope: pendingExpansion.scope,
+                        targetProfile: pendingExpansion.profile
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .fixedSize()
+
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: 10) {
+                        infoBlock
+                        Spacer(minLength: 6)
+                        actionButton
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .fixedSize()
+                    VStack(alignment: .leading, spacing: 8) {
+                        infoBlock
+                        actionButton
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .background(RoundedRectangle(cornerRadius: 9).fill(palette.warningBadgeBackground))
                 .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(palette.warningBadgeBorder, lineWidth: 1))
             }
 
             if let upgradable {
                 let isUpgrading = model.importingExtensionIDs.contains(upgradable.id)
-                HStack(spacing: 10) {
+                let infoBlock = HStack(spacing: 10) {
                     Image(systemName: "arrow.up.circle.fill")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(palette.warningBadgeText)
                     Text(L10n.text("本机发现新版本 %@", ExtensionVersion.displayString(upgradable.version)))
                         .font(.caption.weight(.medium))
                         .foregroundStyle(palette.warningBadgeText)
-                    Spacer(minLength: 6)
-                    Button {
-                        Task { await model.importDiscoveredExtension(upgradable) }
-                    } label: {
-                        HStack(spacing: 4) {
-                            if isUpgrading {
-                                ProgressView().controlSize(.mini)
-                            } else {
-                                Image(systemName: "arrow.up.circle")
-                            }
-                            Text("一键原地升级")
-                                .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                let upgradeButton = Button {
+                    Task { await model.importDiscoveredExtension(upgradable) }
+                } label: {
+                    HStack(spacing: 4) {
+                        if isUpgrading {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.up.circle")
                         }
+                        Text("一键原地升级")
+                            .lineLimit(1)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(isUpgrading)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(isUpgrading)
+
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        infoBlock
+                        Spacer(minLength: 6)
+                        upgradeButton
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        infoBlock
+                        upgradeButton
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .background(RoundedRectangle(cornerRadius: 9).fill(palette.warningBadgeBackground))
                 .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(palette.warningBadgeBorder, lineWidth: 0.75))
             }
@@ -351,25 +386,44 @@ struct InstalledExtensionDetailDrawer: View {
             return rows
         }()
 
+        let headerTitle = HStack(spacing: 8) {
+            Image(systemName: "rectangle.stack.badge.person.crop")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(palette.accentColor)
+            Text("按环境分组批量配置生效范围")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(palette.primaryText)
+                .lineLimit(1)
+        }
+
+        let clearOverridesButton = Button {
+            model.clearDisabledProfileOverrides(for: latest)
+        } label: {
+            Label("清除全部单独禁用覆盖", systemImage: "arrow.uturn.backward.circle")
+                .lineLimit(1)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .fixedSize()
+        .help("恢复所有环境继承此扩展的全局默认启用状态")
+
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: "rectangle.stack.badge.person.crop")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(palette.accentColor)
-                Text("按环境分组批量配置生效范围")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(palette.primaryText)
-                Spacer(minLength: 8)
-                if latest.isEnabledGlobally && !latest.disabledProfileIDs.isEmpty {
-                    Button {
-                        model.clearDisabledProfileOverrides(for: latest)
-                    } label: {
-                        Label("清除全部单独禁用覆盖", systemImage: "arrow.uturn.backward.circle")
-                            .lineLimit(1)
+            if latest.isEnabledGlobally && !latest.disabledProfileIDs.isEmpty {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        headerTitle
+                        Spacer(minLength: 8)
+                        clearOverridesButton
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("恢复所有环境继承此扩展的全局默认启用状态")
+                    VStack(alignment: .leading, spacing: 6) {
+                        headerTitle
+                        clearOverridesButton
+                    }
+                }
+            } else {
+                HStack(spacing: 8) {
+                    headerTitle
+                    Spacer(minLength: 0)
                 }
             }
 
@@ -408,7 +462,7 @@ struct InstalledExtensionDetailDrawer: View {
         let enabledCount = profiles.filter { record.isEnabled(for: $0.id, ignoreGlobal: $0.ignoreGlobalExtensions) }.count
         let eligibleProfiles = profiles.filter { !(record.isEnabledGlobally && $0.ignoreGlobalExtensions) }
         let allEnabled = !eligibleProfiles.isEmpty && enabledCount == eligibleProfiles.count
-        let columns = [GridItem(.adaptive(minimum: 150), spacing: 6, alignment: .leading)]
+        let columns = [GridItem(.adaptive(minimum: 140), spacing: 6, alignment: .leading)]
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
@@ -424,6 +478,7 @@ struct InstalledExtensionDetailDrawer: View {
                 Text(name)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(palette.primaryText)
+                    .lineLimit(1)
                 Text(verbatim: "\(enabledCount)/\(profiles.count)")
                     .font(.caption2)
                     .monospacedDigit()
@@ -434,6 +489,7 @@ struct InstalledExtensionDetailDrawer: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
+                .fixedSize()
                 .disabled(eligibleProfiles.isEmpty)
             }
 

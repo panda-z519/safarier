@@ -66,13 +66,7 @@ struct ExtensionDiscoveryView: View {
                 .lineLimit(1)
         }
 
-        let controls = HStack(spacing: 8) {
-            InlineSearchField(
-                placeholder: L10n.text("搜索 Safari 扩展…"),
-                text: $searchQuery
-            )
-            .frame(minWidth: 160, maxWidth: 240)
-
+        let actionControls = HStack(spacing: 8) {
             Toggle("仅看可导入/可升级", isOn: $onlyActionable)
                 .toggleStyle(.checkbox)
                 .font(.caption)
@@ -122,6 +116,16 @@ struct ExtensionDiscoveryView: View {
             }
         }
 
+        let controls = HStack(spacing: 8) {
+            InlineSearchField(
+                placeholder: L10n.text("搜索 Safari 扩展…"),
+                text: $searchQuery
+            )
+            .frame(minWidth: 160, maxWidth: 240)
+
+            actionControls
+        }
+
         return ViewThatFits(in: .horizontal) {
             HStack(spacing: 12) {
                 titleBlock
@@ -132,6 +136,18 @@ struct ExtensionDiscoveryView: View {
             VStack(alignment: .leading, spacing: 8) {
                 titleBlock
                 controls
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                titleBlock
+                InlineSearchField(
+                    placeholder: L10n.text("搜索 Safari 扩展…"),
+                    text: $searchQuery
+                )
+                .frame(minWidth: 0, maxWidth: .infinity)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    actionControls
+                }
             }
         }
         .padding(.horizontal, 16)

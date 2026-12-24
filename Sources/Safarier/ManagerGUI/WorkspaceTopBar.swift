@@ -96,3 +96,53 @@ extension View {
         modifier(WorkspaceTopBarChromeModifier())
     }
 }
+
+/// 独立工作台共享的比例宽度分段切换条：
+/// 按每个分段自身文本自然宽度排布（不强制按最长分段等宽拉伸），
+/// 兼顾 2 分页与 Beta 3 分页在默认与窄窗下的零裁切、零撑窗表现。
+struct WorkspaceSegmentedTabItem<Tab: Hashable>: Identifiable {
+    let tab: Tab
+    let title: String
+
+    var id: Tab { tab }
+}
+
+struct WorkspaceSegmentedTabBar<Tab: Hashable>: View {
+    let accessibilityLabel: String
+    let items: [WorkspaceSegmentedTabItem<Tab>]
+    @Binding var selection: Tab
+
+    @Environment(\.managerAppearancePalette) private var palette
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(items) { item in
+                let isSelected = selection == item.tab
+                Button {
+                    selection = item.tab
+                } label: {
+                    Text(item.title)
+                        .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                        .lineLimit(1)
+                        .foregroundStyle(isSelected ? palette.accentForeground : palette.primaryText)
+                        .padding(.horizontal, 11)
+                        .frame(height: 24)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(isSelected ? palette.accentColor : Color.clear)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .frame(height: 28)
+        .background(RoundedRectangle(cornerRadius: 8).fill(palette.cardSecondaryBackground))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.borderColor, lineWidth: 0.75))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(accessibilityLabel)
+    }
+}

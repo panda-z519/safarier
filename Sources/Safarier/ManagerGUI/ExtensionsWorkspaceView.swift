@@ -1,6 +1,117 @@
 import SwiftUI
 import SafarierCore
 
+/// 扩展中心已安装页的纯函数响应式布局决策：
+/// - 详情区可用宽度 `>= 680pt`（覆盖默认 `1080×700` 主窗下约 `810pt` 详情区及更宽窗口）：左右双栏并排，列表弹性在 `290–380pt`，右侧详情抽屉拿到剩余全部宽（至少 `370pt`）；
+/// - 详情区可用宽度 `< 680pt`（如 `860pt` 最小合法窗宽下约 `500–590pt` 详情区）：切换为全宽单栏列表 ↔ 详情面板，彻底杜绝双栏挤压或向右溢出裁切；
+/// - 数学上严格满足 `totalWidth <= max(0, floor(availableWidth))`。
+struct ExtensionsWorkspaceLayout: Equatable, Sendable {
+    enum Mode: Equatable, Sendable {
+        case split(listWidth: CGFloat, inspectorWidth: CGFloat)
+        case compact(contentWidth: CGFloat)
+    }
+
+    static let dividerWidth: CGFloat = 1
+    static let splitThresholdWidth: CGFloat = 680
+    static let minListWidth: CGFloat = 290
+    static let maxListWidth: CGFloat = 380
+    static let minInspectorWidth: CGFloat = 370
+
+    let mode: Mode
+
+    static func resolve(availableWidth: CGFloat) -> ExtensionsWorkspaceLayout {
+        let safeWidth = max(0, floor(availableWidth))
+        guard safeWidth >= splitThresholdWidth else {
+            return ExtensionsWorkspaceLayout(mode: .compact(contentWidth: safeWidth))
+        }
+        let maxAllowedListWidth = max(minListWidth, min(maxListWidth, safeWidth - dividerWidth - minInspectorWidth))
+        let preferredListWidth = floor(safeWidth * 0.38)
+        let listWidth = min(max(minListWidth, preferredListWidth), maxAllowedListWidth)
+        let inspectorWidth = max(0, safeWidth - listWidth - dividerWidth)
+        return ExtensionsWorkspaceLayout(mode: .split(listWidth: listWidth, inspectorWidth: inspectorWidth))
+    }
+
+    var totalWidth: CGFloat {
+        switch mode {
+        case .split(let listWidth, let inspectorWidth):
+            return listWidth + Self.dividerWidth + inspectorWidth
+        case .compact(let contentWidth):
+            return contentWidth
+        }
+    }
+}
+
+/// 筛选胶囊条 + 内联搜索框的自适应布局：宽窗单行、窄窗自动折为两行，始终保持子视图结构身份不变以免搜索框失焦。
+private struct AdaptiveFilterBarLayout: Layout {
+    var singleRowThreshold: CGFloat = 640
+    var horizontalSpacing: CGFloat = 10
+    var verticalSpacing: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard subviews.count == 2 else {
+            return subviews.first?.sizeThatFits(proposal) ?? .zero
+        }
+        let proposedWidth = proposal.width.flatMap { $0.isFinite ? $0 : nil }
+        guard let width = proposedWidth, width > 0 else {
+            // 向父容器报告保守最小宽度，避免筛选条反向撑大窗口。
+            let pillsHeight = subviews[0].sizeThatFits(ProposedViewSize(width: 240, height: nil)).height
+            let searchHeight = subviews[1].sizeThatFits(ProposedViewSize(width: 240, height: nil)).height
+            return CGSize(width: 240, height: pillsHeight + verticalSpacing + searchHeight)
+        }
+        if width >= singleRowThreshold {
+            let searchWidth = resolvedSearchWidth(for: width)
+            let pillsWidth = max(0, width - searchWidth - horizontalSpacing)
+            let h0 = subviews[0].sizeThatFits(ProposedViewSize(width: pillsWidth, height: nil)).height
+            let h1 = subviews[1].sizeThatFits(ProposedViewSize(width: searchWidth, height: nil)).height
+            return CGSize(width: width, height: max(h0, h1))
+        } else {
+            let h0 = subviews[0].sizeThatFits(ProposedViewSize(width: width, height: nil)).height
+            let h1 = subviews[1].sizeThatFits(ProposedViewSize(width: width, height: nil)).height
+            return CGSize(width: width, height: h0 + verticalSpacing + h1)
+        }
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 2 else {
+            if let first = subviews.first {
+                first.place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
+            }
+            return
+        }
+        if bounds.width >= singleRowThreshold {
+            let searchWidth = resolvedSearchWidth(for: bounds.width)
+            let pillsWidth = max(0, bounds.width - searchWidth - horizontalSpacing)
+            let h0 = subviews[0].sizeThatFits(ProposedViewSize(width: pillsWidth, height: nil)).height
+            let h1 = subviews[1].sizeThatFits(ProposedViewSize(width: searchWidth, height: nil)).height
+            let y0 = bounds.minY + (bounds.height - h0) / 2
+            let y1 = bounds.minY + (bounds.height - h1) / 2
+            subviews[0].place(
+                at: CGPoint(x: bounds.minX, y: y0),
+                proposal: ProposedViewSize(width: pillsWidth, height: h0)
+            )
+            subviews[1].place(
+                at: CGPoint(x: bounds.minX + pillsWidth + horizontalSpacing, y: y1),
+                proposal: ProposedViewSize(width: searchWidth, height: h1)
+            )
+        } else {
+            let h0 = subviews[0].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil)).height
+            let h1 = subviews[1].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil)).height
+            subviews[0].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY),
+                proposal: ProposedViewSize(width: bounds.width, height: h0)
+            )
+            subviews[1].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY + h0 + verticalSpacing),
+                proposal: ProposedViewSize(width: bounds.width, height: h1)
+            )
+        }
+    }
+
+    private func resolvedSearchWidth(for totalWidth: CGFloat) -> CGFloat {
+        min(220, max(170, floor(totalWidth * 0.28)))
+    }
+}
+
 /// 独立的「扩展工作台」：与「代理与订阅」工作台 1:1 视觉对称，承载全局扩展管理、兼容性体检详情抽屉、按分组批量编排与按需本机发现。
 struct ExtensionsWorkspaceView: View {
     enum InstalledFilter: Hashable, CaseIterable {
@@ -38,6 +149,7 @@ struct ExtensionsWorkspaceView: View {
     @State private var pendingRemoval: SafarierExtensionRecord?
     @State private var searchQuery = ""
     @State private var installedFilter: InstalledFilter = .all
+    @State private var showsCompactInspector = false
 
     private var isBetaChannel: Bool {
         AboutAndUpdateController.isPrereleaseBuild
@@ -70,7 +182,9 @@ struct ExtensionsWorkspaceView: View {
                     .frame(height: 1)
             }
             content(upgradableByRecordID: upgradableByRecordID)
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         }
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .top)
         .themedWindowBackground()
         .navigationTitle(isBetaChannel ? L10n.text("Safarier Beta · 扩展中心") : L10n.text("Safari 扩展中心"))
         .navigationSubtitle(L10n.text("%lld 个已安装 · %lld 个全局启用", model.extensions.count, globalEnabledCount))
@@ -82,6 +196,11 @@ struct ExtensionsWorkspaceView: View {
                 model.ensureBetaMarketplaceReady()
             }
             model.refreshUserscriptsDirectoryStatus()
+        }
+        .onChange(of: model.extensionsWorkspaceTab) { _, nextTab in
+            if nextTab != .installed {
+                showsCompactInspector = false
+            }
         }
         .extensionRemovalConfirmation($pendingRemoval, model: model)
         .sheet(isPresented: $model.showingBetaOptInAlert) {
@@ -97,29 +216,38 @@ struct ExtensionsWorkspaceView: View {
         .extensionConsentSheet(model: model)
     }
 
-    // MARK: - 顶栏（与 NetworkResourcesView.topBar 1:1 对称）
+    // MARK: - 顶栏（与 NetworkResourcesView.topBar 1:1 对称，宽窗单行、窄窗自动两行并兼容 3 分页）
 
     private func topBar(upgradableCount: Int) -> some View {
-        let picker = Picker("扩展工作台", selection: $model.extensionsWorkspaceTab) {
-            Text(
-                upgradableCount > 0
+        var tabItems = [
+            WorkspaceSegmentedTabItem(
+                tab: ExtensionsWorkspaceTab.installed,
+                title: upgradableCount > 0
                     ? L10n.text("已安装（%lld · %lld 可升级）", model.extensions.count, upgradableCount)
                     : L10n.text("已安装（%lld）", model.extensions.count)
+            ),
+            WorkspaceSegmentedTabItem(
+                tab: ExtensionsWorkspaceTab.discover,
+                title: model.hasCompletedExtensionDiscovery
+                    ? L10n.text("发现本机 Safari 扩展（%lld）", model.discoveredExtensions.count)
+                    : L10n.text("发现本机 Safari 扩展")
+            ),
+        ]
+        if isBetaChannel {
+            tabItems.append(
+                WorkspaceSegmentedTabItem(
+                    tab: ExtensionsWorkspaceTab.betaMarketplace,
+                    title: L10n.text("外接市场 · Beta")
+                )
             )
-            .tag(ExtensionsWorkspaceTab.installed)
-            Text(model.hasCompletedExtensionDiscovery
-                 ? L10n.text("发现本机 Safari 扩展（%lld）", model.discoveredExtensions.count)
-                 : L10n.text("发现本机 Safari 扩展"))
-                .tag(ExtensionsWorkspaceTab.discover)
-            if isBetaChannel {
-                Text("外接市场 · Beta")
-                    .tag(ExtensionsWorkspaceTab.betaMarketplace)
-            }
         }
-        .pickerStyle(.segmented)
-        .controlSize(.regular)
-        .labelsHidden()
-        .frame(maxWidth: isBetaChannel ? 520 : 380)
+
+        let trailingActions = HStack(spacing: 8) {
+            if isBetaChannel {
+                betaModuleControlButton
+            }
+            topBarPrimaryAction
+        }
 
         return ViewThatFits(in: .horizontal) {
             HStack(spacing: 10) {
@@ -134,19 +262,18 @@ struct ExtensionsWorkspaceView: View {
                     .help("返回环境列表")
                 }
 
-                picker
-                    .layoutPriority(1)
+                WorkspaceSegmentedTabBar(
+                    accessibilityLabel: L10n.text("扩展工作台"),
+                    items: tabItems,
+                    selection: $model.extensionsWorkspaceTab
+                )
 
                 Spacer(minLength: 8)
 
-                if isBetaChannel {
-                    betaModuleControlButton
-                }
-
-                topBarPrimaryAction
+                trailingActions
             }
 
-            VStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
                     if !model.profiles.isEmpty {
                         WorkspaceTopBarButton(
@@ -159,13 +286,17 @@ struct ExtensionsWorkspaceView: View {
                         .help("返回环境列表")
                     }
                     Spacer(minLength: 8)
-                    if isBetaChannel {
-                        betaModuleControlButton
-                    }
-                    topBarPrimaryAction
+                    trailingActions
                 }
-                picker
-                    .frame(maxWidth: .infinity)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    WorkspaceSegmentedTabBar(
+                        accessibilityLabel: L10n.text("扩展工作台"),
+                        items: tabItems,
+                        selection: $model.extensionsWorkspaceTab
+                    )
+                }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             }
         }
         .workspaceTopBarChrome()
@@ -224,6 +355,7 @@ struct ExtensionsWorkspaceView: View {
             .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(palette.borderColor, lineWidth: 1))
         }
         .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
         .help("管理或插拔测试版跨浏览器扩展市场")
     }
 
@@ -232,7 +364,7 @@ struct ExtensionsWorkspaceView: View {
         let quickGlobalTarget: SafarierExtensionRecord? = banner.quickGlobalRecordID.flatMap { id in
             model.extensions.first(where: { $0.id == id && !$0.isEnabledGlobally })
         }
-        return HStack(spacing: 10) {
+        let infoBlock = HStack(spacing: 10) {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(palette.positiveBadgeText)
@@ -248,32 +380,56 @@ struct ExtensionsWorkspaceView: View {
                         .lineLimit(2)
                 }
             }
+        }
 
-            Spacer(minLength: 8)
+        let dismissButton = Button {
+            model.dismissExtensionBanner()
+        } label: {
+            Image(systemName: "xmark")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(palette.secondaryText)
+                .frame(width: 22, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("关闭提示")
 
-            if let target = quickGlobalTarget {
-                Button {
-                    model.setExtensionGlobal(target, enabled: true)
-                } label: {
-                    Label("设为全局启用", systemImage: "globe")
-                        .lineLimit(1)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                infoBlock
+                Spacer(minLength: 8)
+                if let target = quickGlobalTarget {
+                    Button {
+                        model.setExtensionGlobal(target, enabled: true)
+                    } label: {
+                        Label("设为全局启用", systemImage: "globe")
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .fixedSize()
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .fixedSize()
+                dismissButton
             }
 
-            Button {
-                model.dismissExtensionBanner()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(palette.secondaryText)
-                    .frame(width: 22, height: 22)
-                    .contentShape(Rectangle())
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    infoBlock
+                    Spacer(minLength: 8)
+                    dismissButton
+                }
+                if let target = quickGlobalTarget {
+                    Button {
+                        model.setExtensionGlobal(target, enabled: true)
+                    } label: {
+                        Label("设为全局启用", systemImage: "globe")
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .fixedSize()
+                }
             }
-            .buttonStyle(.plain)
-            .help("关闭提示")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 9)
@@ -386,44 +542,65 @@ struct ExtensionsWorkspaceView: View {
                 } else {
                     let selectedRecord = filtered.first(where: { $0.id == model.selectedExtensionID }) ?? filtered.first
                     GeometryReader { proxy in
-                        let isSplitLayout = proxy.size.width >= 800
-                        if isSplitLayout {
+                        let layout = ExtensionsWorkspaceLayout.resolve(availableWidth: proxy.size.width)
+                        switch layout.mode {
+                        case .split(let listWidth, let inspectorWidth):
                             HStack(spacing: 0) {
                                 installedListColumn(
                                     filtered: filtered,
                                     selectedRecordID: selectedRecord?.id,
-                                    upgradableByRecordID: upgradableByRecordID
+                                    upgradableByRecordID: upgradableByRecordID,
+                                    showsDisclosureChevron: false,
+                                    onSelect: { record in
+                                        model.selectedExtensionID = record.id
+                                    }
                                 )
-                                .frame(width: min(max(340, proxy.size.width * 0.46), 440))
+                                .frame(width: listWidth, alignment: .topLeading)
+                                .frame(maxHeight: .infinity)
+                                .clipped()
 
                                 Rectangle()
                                     .fill(palette.borderColor)
-                                    .frame(width: 1)
+                                    .frame(width: ExtensionsWorkspaceLayout.dividerWidth)
 
                                 inspectorColumn(
                                     record: selectedRecord,
                                     upgradableByRecordID: upgradableByRecordID
                                 )
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .frame(width: inspectorWidth, alignment: .topLeading)
+                                .frame(maxHeight: .infinity)
+                                .clipped()
                             }
-                        } else {
-                            VStack(spacing: 0) {
+                            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
+
+                        case .compact(let contentWidth):
+                            if showsCompactInspector, let activeRecord = selectedRecord {
+                                VStack(spacing: 0) {
+                                    compactInspectorHeader(record: activeRecord)
+                                    Rectangle()
+                                        .fill(palette.borderColor)
+                                        .frame(height: 1)
+                                    inspectorColumn(
+                                        record: activeRecord,
+                                        upgradableByRecordID: upgradableByRecordID
+                                    )
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                }
+                                .frame(width: contentWidth, height: proxy.size.height, alignment: .topLeading)
+                                .clipped()
+                            } else {
                                 installedListColumn(
                                     filtered: filtered,
                                     selectedRecordID: selectedRecord?.id,
-                                    upgradableByRecordID: upgradableByRecordID
+                                    upgradableByRecordID: upgradableByRecordID,
+                                    showsDisclosureChevron: true,
+                                    onSelect: { record in
+                                        model.selectedExtensionID = record.id
+                                        showsCompactInspector = true
+                                    }
                                 )
-                                .frame(height: min(max(200, proxy.size.height * 0.44), proxy.size.height * 0.55))
-
-                                Rectangle()
-                                    .fill(palette.borderColor)
-                                    .frame(height: 1)
-
-                                inspectorColumn(
-                                    record: selectedRecord,
-                                    upgradableByRecordID: upgradableByRecordID
-                                )
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .frame(width: contentWidth, height: proxy.size.height, alignment: .topLeading)
+                                .clipped()
                             }
                         }
                     }
@@ -432,10 +609,47 @@ struct ExtensionsWorkspaceView: View {
         }
     }
 
+    private func compactInspectorHeader(record: SafarierExtensionRecord) -> some View {
+        HStack(spacing: 10) {
+            WorkspaceTopBarButton(
+                style: .back,
+                title: L10n.text("已安装"),
+                systemImage: "chevron.left"
+            ) {
+                showsCompactInspector = false
+            }
+
+            Text(record.name)
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(palette.primaryText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                showsCompactInspector = false
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.secondaryText)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(L10n.text("关闭"))
+            .accessibilityLabel(L10n.text("关闭"))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(palette.cardSecondaryBackground.opacity(0.65))
+    }
+
     private func installedListColumn(
         filtered: [SafarierExtensionRecord],
         selectedRecordID: UUID?,
-        upgradableByRecordID: [UUID: DiscoveredLocalExtension]
+        upgradableByRecordID: [UUID: DiscoveredLocalExtension],
+        showsDisclosureChevron: Bool,
+        onSelect: @escaping (SafarierExtensionRecord) -> Void
     ) -> some View {
         ScrollView {
             LazyVStack(spacing: 8) {
@@ -443,7 +657,9 @@ struct ExtensionsWorkspaceView: View {
                     installedExtensionCard(
                         record,
                         isSelected: selectedRecordID == record.id,
-                        upgradable: upgradableByRecordID[record.id]
+                        upgradable: upgradableByRecordID[record.id],
+                        showsDisclosureChevron: showsDisclosureChevron,
+                        onSelect: { onSelect(record) }
                     )
                 }
             }
@@ -480,7 +696,7 @@ struct ExtensionsWorkspaceView: View {
     }
 
     private func installedFilterBar(upgradableByRecordID: [UUID: DiscoveredLocalExtension]) -> some View {
-        HStack(spacing: 10) {
+        AdaptiveFilterBarLayout {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(InstalledFilter.allCases, id: \.self) { filter in
@@ -497,12 +713,13 @@ struct ExtensionsWorkspaceView: View {
                     }
                 }
             }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             InlineSearchField(
                 placeholder: L10n.text("搜索已安装扩展名称、简介或能力…"),
                 text: $searchQuery
             )
-            .frame(width: 220)
+            .frame(minWidth: 0, maxWidth: .infinity)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 9)
@@ -548,12 +765,14 @@ struct ExtensionsWorkspaceView: View {
     private func installedExtensionCard(
         _ record: SafarierExtensionRecord,
         isSelected: Bool,
-        upgradable: DiscoveredLocalExtension?
+        upgradable: DiscoveredLocalExtension?,
+        showsDisclosureChevron: Bool,
+        onSelect: @escaping () -> Void
     ) -> some View {
         let enabledCount = model.profiles.filter { record.isEnabled(for: $0.id, ignoreGlobal: $0.ignoreGlobalExtensions) }.count
         let hasPermissionExpansion = model.pendingPermissionExpansion(for: record) != nil
 
-        return HStack(alignment: .center, spacing: 12) {
+        return HStack(alignment: .center, spacing: 10) {
             ZStack(alignment: .topTrailing) {
                 ExtensionThumbnailView(
                     recordID: record.id,
@@ -579,6 +798,7 @@ struct ExtensionsWorkspaceView: View {
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(palette.primaryText)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                     Text(verbatim: ExtensionVersion.displayString(record.version))
                         .font(.caption)
                         .monospaced()
@@ -613,12 +833,13 @@ struct ExtensionsWorkspaceView: View {
                     }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 6) {
                 Text("全局")
                     .font(.caption)
                     .foregroundStyle(palette.tertiaryText)
+                    .fixedSize()
                 Toggle(
                     "全局启用",
                     isOn: Binding(
@@ -632,9 +853,15 @@ struct ExtensionsWorkspaceView: View {
                 .help(record.isEnabledGlobally
                       ? L10n.text("关闭全局默认启用，改由各环境按需单独启用")
                       : L10n.text("开启全局默认启用，所有环境默认加载此扩展"))
+                if showsDisclosureChevron {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.tertiaryText)
+                }
             }
+            .fixedSize()
         }
-        .padding(.horizontal, 13)
+        .padding(.horizontal, 12)
         .padding(.vertical, 11)
         .background(
             RoundedRectangle(cornerRadius: 12)
@@ -646,10 +873,10 @@ struct ExtensionsWorkspaceView: View {
         )
         .contentShape(RoundedRectangle(cornerRadius: 12))
         .onTapGesture {
-            model.selectedExtensionID = record.id
+            onSelect()
         }
         .accessibilityAction(named: L10n.text("选择扩展查看详情")) {
-            model.selectedExtensionID = record.id
+            onSelect()
         }
         .contextMenu {
             Button(record.isEnabledGlobally ? L10n.text("关闭全局启用") : L10n.text("设为全局启用")) {

@@ -3,6 +3,77 @@ import SwiftUI
 import UniformTypeIdentifiers
 import SafarierCore
 
+/// 外接市场搜索行与右侧筛选控件的自适应布局：
+/// - 可用宽度 `>= 600pt` 时单行并排（高 `34pt`）；
+/// - `< 600pt` 时自动折为「全宽搜索框 + 横向可滚动筛选下拉条」两行；
+/// - 始终保持搜索框处于恒定视图结构身份（零 `ViewThatFits` 分支），防止中文 IME 输入选词时失焦。
+private struct AdaptiveMarketplaceSearchRowLayout: Layout {
+    var singleRowThreshold: CGFloat = 600
+    var rowHeight: CGFloat = 34
+    var horizontalSpacing: CGFloat = 8
+    var verticalSpacing: CGFloat = 8
+    var minSingleRowSearchWidth: CGFloat = 180
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let proposedWidth = proposal.width.flatMap { $0.isFinite ? $0 : nil }
+        guard subviews.count >= 2 else {
+            guard let width = proposedWidth, width > 0 else {
+                return CGSize(width: 240, height: rowHeight)
+            }
+            return CGSize(width: width, height: rowHeight)
+        }
+
+        guard let width = proposedWidth, width > 0 else {
+            // 向父容器报告保守最小宽度，避免搜索行在窄窗下反向撑大窗口。
+            return CGSize(width: 240, height: rowHeight * 2 + verticalSpacing)
+        }
+
+        if width >= singleRowThreshold {
+            return CGSize(width: width, height: rowHeight)
+        } else {
+            return CGSize(width: width, height: rowHeight * 2 + verticalSpacing)
+        }
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let searchSubview = subviews.first else { return }
+        guard subviews.count >= 2 else {
+            searchSubview.place(
+                at: bounds.origin,
+                proposal: ProposedViewSize(width: bounds.width, height: rowHeight)
+            )
+            return
+        }
+
+        let controlsSubview = subviews[1]
+        if bounds.width >= singleRowThreshold {
+            let controlsIdealWidth = controlsSubview
+                .sizeThatFits(ProposedViewSize(width: nil, height: rowHeight))
+                .width
+            let maxControlsWidth = max(0, bounds.width - minSingleRowSearchWidth - horizontalSpacing)
+            let controlsWidth = min(max(0, controlsIdealWidth), maxControlsWidth)
+            let searchWidth = max(0, bounds.width - controlsWidth - horizontalSpacing)
+            searchSubview.place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY),
+                proposal: ProposedViewSize(width: searchWidth, height: rowHeight)
+            )
+            controlsSubview.place(
+                at: CGPoint(x: bounds.minX + searchWidth + horizontalSpacing, y: bounds.minY),
+                proposal: ProposedViewSize(width: controlsWidth, height: rowHeight)
+            )
+        } else {
+            searchSubview.place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY),
+                proposal: ProposedViewSize(width: bounds.width, height: rowHeight)
+            )
+            controlsSubview.place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY + rowHeight + verticalSpacing),
+                proposal: ProposedViewSize(width: bounds.width, height: rowHeight)
+            )
+        }
+    }
+}
+
 /// 测试版外接扩展市场与油猴脚本平台工作台：
 /// - 恒定单行频道栏 + 统一原生感搜索行（零 `ViewThatFits` 防失焦）+ 轻量胶囊筛选轨
 /// - 接入开放扩展库（AMO v5）实时在线检索与四层 Safari 兼容预检
@@ -95,7 +166,7 @@ struct BetaExtensionMarketplaceView: View {
     }
 
     private var gridColumns: [GridItem] {
-        [GridItem(.adaptive(minimum: 224, maximum: 280), spacing: 14, alignment: .top)]
+        [GridItem(.adaptive(minimum: 220, maximum: 280), spacing: 14, alignment: .top)]
     }
 
     private func computeExtensionListingSnapshot() -> ExtensionListingSnapshot {
@@ -329,6 +400,7 @@ struct BetaExtensionMarketplaceView: View {
             }
             .background(palette.canvasBackground)
         }
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .top)
         .onAppear {
             model.ensureBetaMarketplaceReady()
             model.refreshUserscriptsDirectoryStatus(allowWithoutExtension: true)
@@ -577,7 +649,7 @@ struct BetaExtensionMarketplaceView: View {
         }
         .padding(.leading, 11)
         .padding(.trailing, 5)
-        .frame(minWidth: 180, maxWidth: .infinity)
+        .frame(minWidth: 0, maxWidth: .infinity)
         .frame(height: 34)
         .background(RoundedRectangle(cornerRadius: 9).fill(palette.cardSecondaryBackground))
         .overlay(
@@ -594,22 +666,28 @@ struct BetaExtensionMarketplaceView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     channelSwitcher
                 }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 Spacer(minLength: 8)
                 trailingActions
             }
             .frame(height: 32)
 
-            // 第 2 行：统一原生感搜索行 + 右侧频道核心筛选/操作（恒定单行高 34pt）
-            HStack(spacing: 8) {
+            // 第 2 行：统一原生感搜索行 + 右侧频道核心筛选/操作（宽窗 >= 600pt 单行高 34pt，窄窗自动两行且不重建搜索框）
+            AdaptiveMarketplaceSearchRowLayout {
                 unifiedSearchField
 
                 if activeChannel == .extensions {
-                    extensionsSearchRowControls
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        extensionsSearchRowControls
+                    }
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 } else if activeChannel == .userscripts {
-                    userscriptsSearchRowControls
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        userscriptsSearchRowControls
+                    }
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 }
             }
-            .frame(height: 34)
 
             // 第 3 行：轻量胶囊筛选轨（扩展页与油猴页视觉完全对称）
             if activeChannel == .extensions, let extensionSnapshot {

@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import XCTest
 import SafarierCore
 @testable import Safarier
@@ -363,5 +364,298 @@ final class ManagerWindowLifecycleTests: XCTestCase {
         await model.performRecreateCleanDisposableProfile(disposable)
         let recreated = try XCTUnwrap(model.profiles.first { $0.name == "洁净试用" && $0.id != disposable.id })
         XCTAssertEqual(workspace.extensionIdentityPolicy(for: recreated), .derivedPerProfile)
+    }
+
+    /// 回归测试：环境详情 / 代理与订阅 / 扩展中心三视图来回切换时，主窗口尺寸（宽高）必须严格稳定零跳变，且最小宽度不被子视图反推扩张。
+    func testSwitchingBetweenProfileProxyAndExtensionsKeepsWindowSizeStable() throws {
+        _ = NSApplication.shared
+        let profileA = Profile(name: "个人 Muse", mode: .persistent)
+        let profileB = Profile(name: "Muse 注册", mode: .persistent)
+        try workspace.profiles.insert(profileA)
+        try workspace.profiles.insert(profileB)
+
+        let proxy = ProxySettings(name: "大聪明-CF2", kind: .socks5, host: "192.0.2.10", port: 1080)
+        try workspace.proxies.insert(proxy)
+
+        let sub1 = Subscription(
+            name: "测试订阅 A",
+            url: URL(string: "https://example.com/sub-a")!,
+            nodes: [
+                SubscriptionNode(name: "HK-01", type: .trojan, server: "hk1.example", serverPort: 443, password: "p", tls: true),
+                SubscriptionNode(name: "US-01", type: .socks, server: "192.0.2.20", serverPort: 1080),
+            ]
+        )
+        let sub2 = Subscription(
+            name: "测试订阅 B",
+            url: URL(string: "https://example.com/sub-b")!,
+            nodes: [
+                SubscriptionNode(name: "JP-01", type: .trojan, server: "jp1.example", serverPort: 443, password: "p", tls: true),
+            ]
+        )
+        try workspace.subscriptions.insert(sub1)
+        try workspace.subscriptions.insert(sub2)
+
+        let extFixturesDir = root.appendingPathComponent("ext-fixtures", isDirectory: true)
+        func importFixtureExtension(name: String, version: String, permissions: [String], hosts: [String]) throws -> SafarierExtensionRecord {
+            let dir = extFixturesDir.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let manifest: [String: Any] = [
+                "manifest_version": 3,
+                "name": name,
+                "version": version,
+                "description": "Fixture description for \(name)",
+                "permissions": permissions,
+                "host_permissions": hosts,
+            ]
+            let data = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted])
+            try data.write(to: dir.appendingPathComponent("manifest.json"))
+            return try workspace.importOrUpgradeExtension(from: dir).record
+        }
+
+        let ext1 = try importFixtureExtension(
+            name: "Userscripts",
+            version: "4.8.6",
+            permissions: ["nativeMessaging", "storage", "scripting", "declarativeNetRequest", "webNavigation"],
+            hosts: ["<all_urls>"]
+        )
+        let ext2 = try importFixtureExtension(
+            name: "Cookie-Editor",
+            version: "1.13.0",
+            permissions: ["cookies", "storage", "tabs"],
+            hosts: ["https://*/*"]
+        )
+
+        let model = ManagerModel(workspace: workspace, syncInitialLocalNetworkSnapshot: true)
+        model.confirmEnableBetaMarketplaceFromNotice()
+        model.selection = .profile(profileA.id)
+        model.selectedExtensionID = ext1.id
+
+        for initialSize in [NSSize(width: 1080, height: 700), NSSize(width: 960, height: 640), NSSize(width: 860, height: 540)] {
+            model.selection = .profile(profileA.id)
+            model.extensionsWorkspaceTab = .installed
+            model.selectedExtensionID = ext1.id
+
+            let rootView = SafarierAppView(model: model)
+                .frame(minWidth: 860, minHeight: 540)
+            let hosting = NSHostingController(rootView: rootView)
+            let window = NSWindow(
+                contentRect: NSRect(origin: .zero, size: initialSize),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                backing: .buffered,
+                defer: false
+            )
+            window.toolbar = NSToolbar(identifier: "manager-window-stability-test-toolbar")
+            window.toolbarStyle = .unified
+            window.contentViewController = hosting
+            window.setContentSize(initialSize)
+            TestWindowPresentation.present(window, makeKey: false)
+            defer { window.orderOut(nil) }
+
+            func settleLayout() {
+                for _ in 0..<4 {
+                    window.layoutIfNeeded()
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+                }
+                window.layoutIfNeeded()
+            }
+
+            func findSplitView(in view: NSView?) -> NSSplitView? {
+                guard let view else { return nil }
+                if let split = view as? NSSplitView { return split }
+                for subview in view.subviews {
+                    if let found = findSplitView(in: subview) { return found }
+                }
+                return nil
+            }
+
+            settleLayout()
+            let baselineSize = window.frame.size
+
+            let steps: [(String, () -> Void)] = [
+                ("代理与订阅(独立代理)", { model.selection = .proxy(proxy.id) }),
+                ("代理与订阅(订阅节点)", { model.selection = .subscription(sub1.id) }),
+                ("扩展中心(已安装+详情抽屉)", {
+                    model.extensionsWorkspaceTab = .installed
+                    model.selectedExtensionID = ext1.id
+                    model.selection = .extensions
+                }),
+                ("扩展中心(发现本机)", {
+                    model.extensionsWorkspaceTab = .discover
+                    model.selection = .extensions
+                }),
+                ("扩展中心(外接市场 · Beta)", {
+                    model.extensionsWorkspaceTab = .betaMarketplace
+                    model.selection = .extensions
+                }),
+                ("回到环境详情", { model.selection = .profile(profileA.id) }),
+                ("再次进入扩展中心(切换扩展)", {
+                    model.extensionsWorkspaceTab = .installed
+                    model.selectedExtensionID = ext2.id
+                    model.selection = .extensions
+                }),
+                ("再次进入代理与订阅", { model.selection = .proxy(proxy.id) }),
+            ]
+
+            for (label, action) in steps {
+                action()
+                settleLayout()
+                let currentSize = window.frame.size
+                XCTAssertEqual(
+                    currentSize.width,
+                    baselineSize.width,
+                    accuracy: 0.5,
+                    "初始尺寸 \(Int(initialSize.width))×\(Int(initialSize.height)) 下切到「\(label)」后窗口宽度发生跳变（baseline=\(baselineSize), current=\(currentSize), minSize=\(window.minSize)）"
+                )
+                XCTAssertEqual(
+                    currentSize.height,
+                    baselineSize.height,
+                    accuracy: 0.5,
+                    "初始尺寸 \(Int(initialSize.width))×\(Int(initialSize.height)) 下切到「\(label)」后窗口高度发生跳变（baseline=\(baselineSize), current=\(currentSize), minSize=\(window.minSize)）"
+                )
+                XCTAssertLessThanOrEqual(
+                    window.minSize.width,
+                    860.5,
+                    "切到「\(label)」后窗口最小宽度被子视图反推扩张至 \(window.minSize.width)"
+                )
+                if let splitView = findSplitView(in: window.contentView) {
+                    XCTAssertLessThanOrEqual(
+                        splitView.fittingSize.width,
+                        860.5,
+                        "切到「\(label)」后 NSSplitView 拟合最小宽度 \(splitView.fittingSize.width) 超出主窗最小宽度 860pt"
+                    )
+                }
+            }
+        }
+    }
+
+    /// 回归测试：扩展中心与代理工作台在宽窗、默认窗与窄窗下均严格不超出详情区可用宽度，杜绝右侧裁切与反推撑窗。
+    func testExtensionsWorkspaceResponsiveLayoutNeverOverflowsDetailWidth() throws {
+        _ = NSApplication.shared
+
+        // 1. 纯函数布局决策矩阵校验（宽窗 / 默认窗 / 阈值边界 / 窄窗 / 极窄边界）
+        let wide = ExtensionsWorkspaceLayout.resolve(availableWidth: 1010)
+        guard case .split(let wideList, let wideInspector) = wide.mode else {
+            return XCTFail("宽窗 1010pt 应进入双栏并排模式，实际为 \(wide.mode)")
+        }
+        XCTAssertEqual(wideList, 380)
+        XCTAssertEqual(wideInspector, 629)
+        XCTAssertLessThanOrEqual(wide.totalWidth, 1010)
+
+        let defaultDetail = ExtensionsWorkspaceLayout.resolve(availableWidth: 810)
+        guard case .split(let defList, let defInspector) = defaultDetail.mode else {
+            return XCTFail("默认窗详情区 810pt 应进入双栏并排模式，实际为 \(defaultDetail.mode)")
+        }
+        XCTAssertGreaterThanOrEqual(defList, ExtensionsWorkspaceLayout.minListWidth)
+        XCTAssertLessThanOrEqual(defList, ExtensionsWorkspaceLayout.maxListWidth)
+        XCTAssertGreaterThanOrEqual(defInspector, ExtensionsWorkspaceLayout.minInspectorWidth)
+        XCTAssertLessThanOrEqual(defaultDetail.totalWidth, 810)
+
+        let atBoundary = ExtensionsWorkspaceLayout.resolve(availableWidth: ExtensionsWorkspaceLayout.splitThresholdWidth)
+        guard case .split(let boundaryList, let boundaryInspector) = atBoundary.mode else {
+            return XCTFail("边界宽度 \(ExtensionsWorkspaceLayout.splitThresholdWidth)pt 应进入双栏并排模式")
+        }
+        XCTAssertGreaterThanOrEqual(boundaryList, ExtensionsWorkspaceLayout.minListWidth)
+        XCTAssertGreaterThanOrEqual(boundaryInspector, ExtensionsWorkspaceLayout.minInspectorWidth)
+        XCTAssertLessThanOrEqual(atBoundary.totalWidth, ExtensionsWorkspaceLayout.splitThresholdWidth)
+
+        for narrowWidth in [CGFloat(679), 590, 500, 320, 0] {
+            let layout = ExtensionsWorkspaceLayout.resolve(availableWidth: narrowWidth)
+            XCTAssertEqual(layout.mode, .compact(contentWidth: floor(narrowWidth)))
+            XCTAssertLessThanOrEqual(layout.totalWidth, narrowWidth)
+        }
+
+        for width in [CGFloat(810), 660, 590, 500, 360] {
+            let listWidth = NetworkResourcesView.resolvedSplitListWidth(for: width)
+            XCTAssertLessThanOrEqual(listWidth + 1, width, "代理工作台在宽度 \(width)pt 下左栏宽度超出边界")
+        }
+
+        // 2. 真实 SwiftUI 视图拟合宽度验证：三视图最小固有宽度 <= 500pt（侧栏最大 360 + 详情 500 = 860 最小窗宽），
+        // 且在默认窗详情区 (810pt)、最小窗默认侧栏 (590pt)、最小窗最宽侧栏 (500pt) 下均零横向溢出。
+        let profile = Profile(name: "Muse-测试环境", mode: .persistent)
+        try workspace.profiles.insert(profile)
+        let proxy = ProxySettings(name: "节点代理", kind: .socks5, host: "192.0.2.10", port: 1080)
+        try workspace.proxies.insert(proxy)
+        let sub1 = Subscription(
+            name: "订阅一",
+            url: URL(string: "https://example.com/s1")!,
+            nodes: [SubscriptionNode(name: "HK-01", type: .trojan, server: "hk1.example", serverPort: 443, password: "p", tls: true)]
+        )
+        let sub2 = Subscription(
+            name: "订阅二",
+            url: URL(string: "https://example.com/s2")!,
+            nodes: [SubscriptionNode(name: "SG-01", type: .trojan, server: "sg1.example", serverPort: 443, password: "p", tls: true)]
+        )
+        try workspace.subscriptions.insert(sub1)
+        try workspace.subscriptions.insert(sub2)
+
+        let extDir = root.appendingPathComponent("userscripts-fixture", isDirectory: true)
+        try FileManager.default.createDirectory(at: extDir, withIntermediateDirectories: true)
+        let manifest: [String: Any] = [
+            "manifest_version": 3,
+            "name": "Userscripts",
+            "version": "4.8.6",
+            "description": "Manage userscripts and userstyles inside Safarier",
+            "permissions": ["nativeMessaging", "storage", "scripting", "declarativeNetRequest", "webNavigation"],
+            "host_permissions": ["<all_urls>", "https://*.example.com/*"],
+        ]
+        try JSONSerialization.data(withJSONObject: manifest).write(to: extDir.appendingPathComponent("manifest.json"))
+        let record = try workspace.importOrUpgradeExtension(from: extDir).record
+
+        let model = ManagerModel(workspace: workspace, syncInitialLocalNetworkSnapshot: true)
+        model.confirmEnableBetaMarketplaceFromNotice()
+        model.selectedExtensionID = record.id
+
+        let detailViews: [(String, AnyView)] = [
+            ("ProfileDetailView", AnyView(ProfileDetailView(model: model, profile: profile))),
+            ("NetworkResourcesView(proxy)", AnyView({
+                model.selection = .proxy(proxy.id)
+                return NetworkResourcesView(model: model)
+            }())),
+            ("NetworkResourcesView(sub)", AnyView({
+                model.selection = .subscription(sub1.id)
+                return NetworkResourcesView(model: model)
+            }())),
+            ("ExtensionsWorkspaceView(installed)", AnyView({
+                model.selection = .extensions
+                model.extensionsWorkspaceTab = .installed
+                return ExtensionsWorkspaceView(model: model)
+            }())),
+            ("ExtensionsWorkspaceView(discover)", AnyView({
+                model.selection = .extensions
+                model.extensionsWorkspaceTab = .discover
+                return ExtensionsWorkspaceView(model: model)
+            }())),
+            ("ExtensionsWorkspaceView(betaMarketplace)", AnyView({
+                model.selection = .extensions
+                model.extensionsWorkspaceTab = .betaMarketplace
+                return ExtensionsWorkspaceView(model: model)
+            }())),
+            ("BetaExtensionMarketplaceView", AnyView(BetaExtensionMarketplaceView(model: model))),
+            ("InstalledExtensionDetailDrawer", AnyView(InstalledExtensionDetailDrawer(model: model, record: record))),
+        ]
+
+        let targetSizes = [
+            CGSize(width: 810, height: 700),
+            CGSize(width: 590, height: 540),
+            CGSize(width: 500, height: 540),
+        ]
+
+        for (name, view) in detailViews {
+            let controller = NSHostingController(rootView: view)
+            let minFit = controller.sizeThatFits(in: .zero)
+            XCTAssertLessThanOrEqual(
+                minFit.width,
+                500.5,
+                "\(name) 最小固有宽度 \(minFit.width)pt 超出 500pt 安全预算，会在窄窗或侧栏拉宽时反推撑大主窗"
+            )
+            for target in targetSizes {
+                let fitted = controller.sizeThatFits(in: target)
+                XCTAssertLessThanOrEqual(
+                    fitted.width,
+                    target.width + 0.5,
+                    "\(name) 在可用宽度 \(Int(target.width))pt 下拟合宽度 \(fitted.width)pt 发生横向溢出"
+                )
+            }
+        }
     }
 }
