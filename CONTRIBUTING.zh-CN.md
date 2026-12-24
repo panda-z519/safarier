@@ -37,6 +37,7 @@
 - 配置前置的独立代理也经环境自己的 `sing-box`：最终出口的 `detour` 指向前置，默认路由只指向最终出口，不生成直连或故障切换出站。前置只支持一跳，引用缺失时必须报错。保存、测试和启动都需要校验完整链路；禁止直接把带前置的 `ProxySettings` 交给 WebKit。
 - 密码存在钥匙串里。辅助进程拿凭据只经标准输入（curl 的 `-K -`，管道设 `F_SETNOSIGPIPE`）或权限 `0600` 的配置文件，绝不出现在命令行参数、日志或错误信息里。
 - 测试和文档只用 `example.com` / `.invalid` 域名和 RFC 5737 / 3849 的示例地址，不用真实节点。
+- 各页面通道的代理路由实测结果、防绕过 Fail-Closed 守卫及 WebRTC 行为分析详见[代理防泄漏核验矩阵](docs/proxy-leaks.md)与[WebRTC 与代理说明](docs/webrtc.md)。
 
 ## 2. 代码结构导览
 
@@ -66,15 +67,15 @@
 - **新协议或新链接格式**：`SubscriptionParser` 和 `SingboxConfigBuilder`，加解析测试，并在 `testGeneratedConfigsPassSingboxCheck` 里加一例。
 - **新的 WebKit 能力**：加一个 `SPIFeatures` 开关，在 `SPIPrivacyAdapter` 里加一个分支并报告 `CapabilityState`，用注入的桥写测试（参考 `FontAllowlistAdapterTests`）。
 
-### 界面文案与英文
+### 界面文案与四语本地化
 
-界面同时提供简体中文和英文。源码里的中文字面量就是本地化的键，英文放在 `Resources/en.lproj/Localizable.strings`，加翻译不用改视图：
+界面提供简体中文、英文、俄语和土耳其语四语。源码里的中文字面量就是本地化的键，译文放在 `Resources/<语言>.lproj/Localizable.strings`，加翻译不用改视图：
 
 - 接受 `LocalizedStringKey` 的 SwiftUI 初始化器（`Text`、`Button`、`Label`、`Section`、`Toggle`、`Picker`、`.help`）会自动查表，普通字面量不要包。
 - 会变成 `String` 的地方（返回值、`NSMenuItem` / `NSButton` / `NSAlert` 文案、窗口标题、带插值的文案）统一走 `L10n.text("中文", 参数…)`。带插值的键写成 `%@` / `%lld` / `%lf`，不要写 `\(…)`。
 - `Resources/zh-Hans.lproj` 由 `scripts/make-zh-strings.swift` 在构建时从英文表生成（开发区域是 zh-Hans），不要提交到仓库。
-- 新增用户可见文案时补上英文条目。`LocalizationCoverageTests` 会检查缺键、占位符不一致，以及生成的中文表是否漂移。
-- 管理器自带界面语言开关（App 菜单 → **语言** → 跟随系统 / English / 简体中文）：二级菜单按实际安装的 `.lproj` 生成，新增语言会自动出现。选择存进 `UserDefaults`，再带 `-AppleLanguages` 重新启动自己，因为 macOS 只在进程启动时解析 Bundle 本地化。浏览窗口仍按各自环境的语言设置显示。
+- 新增用户可见文案时，**每张表**（`en`、`ru`、`tr`）都要补条目，放在相关条目旁边；漏掉的会显示成中文。`LocalizationCoverageTests` 会检查各表的键集是否和英文表完全一致、有没有重复的键、有没有源码未引用的废弃孤儿键、空译文和占位符不一致，以及生成的中文表是否漂移。
+- 管理器自带界面语言开关（App 菜单 → **语言** → 跟随系统 / English / Русский / Türkçe / 简体中文）：二级菜单按实际安装的 `.lproj` 生成，新增语言会自动出现。选择存进 `UserDefaults`，再带 `-AppleLanguages` 重新启动自己，因为 macOS 只在进程启动时解析 Bundle 本地化。浏览窗口仍按各自环境的语言设置显示。
 
 ## 3. 本地构建与验证流程
 
@@ -167,7 +168,7 @@ scripts/update-cask.sh v1.2.5       # 指定 tag
 1. 一个 PR 只解决一个问题，改了的行为都要加或更新测试。
 2. 填写 PR 检查清单：没有页面脚本，运行时方法签名与能力已核验且能安全降级，代理仍然 Fail-Closed，参数和日志里没有密钥。
 3. 贴上 `swift test` 的最后几行。涉及环境模拟或代理的改动，再附探针输出或界面实测记录。
-4. 照周围代码的风格写：注释用平实的话说明为什么这样做。界面文案在源码里保持中文（它就是本地化的键），另在 `Resources/en.lproj/Localizable.strings` 里补英文，见[界面文案与英文](#界面文案与英文)。
+4. 照周围代码的风格写：注释用平实的话说明为什么这样做。界面文案在源码里保持中文（它就是本地化的键），另在英文、俄语和土耳其语译文表（每个 `Resources/<语言>.lproj/Localizable.strings`）里补全四语译文，见[界面文案与四语本地化](#界面文案与四语本地化)。
 5. 原生引擎桥接层的改动，先开 Issue 附上运行时方法签名与能力核验结果，再写代码。
 
 自带的 `sing-box` 是未修改的上游代码，许可证为 GPL-3.0-or-later。`scripts/build-singbox.sh` 会把确切的源码 commit 和编译参数写进 `SOURCE`，随应用放在 `Contents/Resources/ThirdParty/sing-box/`。如果改了编译方式，请同步更新这份说明。

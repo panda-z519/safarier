@@ -62,12 +62,51 @@ enum TestWindowPresentation {
         } else {
             window.orderFront(nil)
         }
+        promoteWithinAppIfQuietTesting(window)
     }
 
     /// 静默后置窗口。
     static func sendToBack(_ window: NSWindow) {
         silenceIfTesting(window)
         window.orderBack(nil)
+        demoteWithinAppIfQuietTesting(window)
+    }
+
+    /// 静默测试模式下进程处于后台未激活态，WindowServer 对普通 `makeKeyAndOrderFront(nil)` / `orderFront(nil)`
+    /// 可能不会将窗口排到已通过 `addTabbedWindow(_:ordered: .above)` 建立显式相对层级的多标签窗口组之上；
+    /// 补发一次本进程内的 `order(.above, relativeTo:)`，在不抢占宿主机前台焦点的前提下，
+    /// 确保 `NSApp.orderedWindows` 在 RunLoop 刷新后仍严格保持真实置前顺序。
+    static func promoteWithinAppIfQuietTesting(_ window: NSWindow) {
+        guard isQuietTesting,
+              let app = NSApp,
+              window.sheetParent == nil,
+              window.windowNumber > 0 else { return }
+        if let top = app.orderedWindows.first(where: {
+            $0 !== window && $0.isVisible && $0.sheetParent == nil && $0.level == window.level && $0.windowNumber > 0
+        }) {
+            window.order(.above, relativeTo: top.windowNumber)
+        }
+    }
+
+    /// 静默测试模式下同步本进程内的显式相对后置层级，确保 `orderBack(nil)` 对多标签窗口组同样在 WindowServer 生效。
+    static func demoteWithinAppIfQuietTesting(_ window: NSWindow) {
+        guard isQuietTesting,
+              let app = NSApp,
+              window.sheetParent == nil,
+              window.windowNumber > 0 else { return }
+        let groupMembers: [NSWindow] = {
+            if let tabbed = window.tabbedWindows, tabbed.count > 1 {
+                return tabbed.filter { $0.isVisible && $0.sheetParent == nil && $0.windowNumber > 0 }
+            }
+            return [window]
+        }()
+        let memberIDs = Set(groupMembers.map(ObjectIdentifier.init))
+        guard let bottom = app.orderedWindows.last(where: {
+            !memberIDs.contains(ObjectIdentifier($0)) && $0.isVisible && $0.sheetParent == nil && $0.level == window.level && $0.windowNumber > 0
+        }) else { return }
+        for member in groupMembers {
+            member.order(.below, relativeTo: bottom.windowNumber)
+        }
     }
 
     /// 在 `NSAlert.beginSheetModal(for:)` 前同步静默其弹窗窗口，防止孤立可见弹窗浮现。

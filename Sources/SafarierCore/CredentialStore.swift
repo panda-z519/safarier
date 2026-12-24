@@ -7,8 +7,12 @@ public protocol CredentialStore: Sendable {
     /// 批量读取多个键对应的密码；默认逐个读取，单条聚合钥匙串实现可一次读出减少系统授权交互。
     func passwords(forKeys keys: [String]) throws -> [String: String]
     func setPassword(_ password: String, forKey key: String) throws
+    /// 批量写入多个键值对；单条聚合钥匙串实现在单把文件锁内一次读出、合并并原子写回，避免逐条弹窗与部分残留。
+    func setPasswords(_ passwords: [String: String]) throws
     /// key 不存在时不报错。
     func removePassword(forKey key: String) throws
+    /// 批量删除多个键；key 不存在时不报错。单条聚合钥匙串实现在单把文件锁内一次读出并原子写回。
+    func removePasswords(forKeys keys: [String]) throws
 }
 
 public extension CredentialStore {
@@ -21,6 +25,39 @@ public extension CredentialStore {
             }
         }
         return result
+    }
+
+    func setPasswords(_ passwords: [String: String]) throws {
+        guard !passwords.isEmpty else { return }
+        var attemptedKeys: [String] = []
+        attemptedKeys.reserveCapacity(passwords.count)
+        do {
+            for key in passwords.keys.sorted() {
+                guard let value = passwords[key] else { continue }
+                attemptedKeys.append(key)
+                try setPassword(value, forKey: key)
+            }
+        } catch {
+            for key in attemptedKeys.reversed() {
+                try? removePassword(forKey: key)
+            }
+            throw error
+        }
+    }
+
+    func removePasswords(forKeys keys: [String]) throws {
+        var seen = Set<String>()
+        var firstError: Error?
+        for key in keys where seen.insert(key).inserted {
+            do {
+                try removePassword(forKey: key)
+            } catch {
+                firstError = firstError ?? error
+            }
+        }
+        if let firstError {
+            throw firstError
+        }
     }
 }
 
@@ -37,16 +74,47 @@ public final class InMemoryCredentialStore: CredentialStore, @unchecked Sendable
         return storage[key]
     }
 
+    public func passwords(forKeys keys: [String]) throws -> [String: String] {
+        guard !keys.isEmpty else { return [:] }
+        lock.lock()
+        defer { lock.unlock() }
+        var result: [String: String] = [:]
+        for key in keys {
+            if let value = storage[key] {
+                result[key] = value
+            }
+        }
+        return result
+    }
+
     public func setPassword(_ password: String, forKey key: String) throws {
         lock.lock()
         defer { lock.unlock() }
         storage[key] = password
     }
 
+    public func setPasswords(_ passwords: [String: String]) throws {
+        guard !passwords.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        for (key, password) in passwords {
+            storage[key] = password
+        }
+    }
+
     public func removePassword(forKey key: String) throws {
         lock.lock()
         defer { lock.unlock() }
         storage[key] = nil
+    }
+
+    public func removePasswords(forKeys keys: [String]) throws {
+        guard !keys.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        for key in keys {
+            storage[key] = nil
+        }
     }
 }
 
@@ -219,23 +287,55 @@ public struct KeychainCredentialStore: CredentialStore {
     }
 
     public func setPassword(_ password: String, forKey key: String) throws {
+        try setPasswords([key: password])
+    }
+
+    public func setPasswords(_ passwords: [String: String]) throws {
+        guard !passwords.isEmpty else { return }
         try fileLock.withLock(exclusive: true, createIfMissing: true) {
             var vault = try readVault() ?? [:]
-            vault[key] = password
+            for (key, password) in passwords {
+                vault[key] = password
+            }
             try writeVault(vault)
-            if key != vaultAccount {
+            for key in passwords.keys where key != vaultAccount {
                 try? storage.delete(service: service, account: key)
             }
         }
     }
 
     public func removePassword(forKey key: String) throws {
+        try removePasswords(forKeys: [key])
+    }
+
+    public func removePasswords(forKeys keys: [String]) throws {
+        var uniqueKeys: [String] = []
+        var seen = Set<String>()
+        for key in keys where seen.insert(key).inserted {
+            uniqueKeys.append(key)
+        }
+        guard !uniqueKeys.isEmpty else { return }
+
         try fileLock.withLock(exclusive: true, createIfMissing: true) {
-            if var vault = try readVault(), vault.removeValue(forKey: key) != nil {
-                try writeVault(vault)
+            if var vault = try readVault() {
+                var removedAny = false
+                for key in uniqueKeys where vault.removeValue(forKey: key) != nil {
+                    removedAny = true
+                }
+                if removedAny {
+                    try writeVault(vault)
+                }
             }
-            if key != vaultAccount {
-                try storage.delete(service: service, account: key)
+            var firstLegacyDeleteError: Error?
+            for key in uniqueKeys where key != vaultAccount {
+                do {
+                    try storage.delete(service: service, account: key)
+                } catch {
+                    firstLegacyDeleteError = firstLegacyDeleteError ?? error
+                }
+            }
+            if let firstLegacyDeleteError {
+                throw firstLegacyDeleteError
             }
         }
     }

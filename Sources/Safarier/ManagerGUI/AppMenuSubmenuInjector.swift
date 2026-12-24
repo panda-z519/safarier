@@ -3,7 +3,8 @@ import SafarierCore
 
 /// 统一的 App 菜单二级子菜单注入器：
 /// SwiftUI 的 `Commands` 会将嵌套在 `.appInfo` 中的 `Menu` 摊平，且在状态变化时重建主菜单；
-/// 这里只注册**唯一一个** `NSApplication.didUpdateNotification` 观察者，集中维护「语言」「更新通道」等原生二级菜单，避免多个控制器各自扫描主菜单。
+/// 除在首次注册与启动阶段主动幂等注入（含主菜单延迟就绪时的主队列异步重试）外，
+/// 还集中维护唯一的通知观察者兜底，避免多个控制器各自扫描主菜单，也避免纯后台冷启动缺少事件流时漏注。
 @MainActor
 final class AppMenuSubmenuInjector {
     enum InsertionAnchor {
@@ -19,15 +20,50 @@ final class AppMenuSubmenuInjector {
         weak var delegate: NSMenuDelegate?
     }
 
+    struct Environment {
+        var appMenu: @MainActor () -> NSMenu?
+        var servicesMenu: @MainActor () -> NSMenu?
+        var notificationCenter: NotificationCenter
+        var retryDelays: [TimeInterval]
+        var scheduleRetry: @MainActor (_ delay: TimeInterval, _ action: @escaping @MainActor () -> Void) -> Void
+
+        static let defaultRetryDelays: [TimeInterval] = [0, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0]
+
+        static let live = Environment(
+            appMenu: { NSApp?.mainMenu?.items.first?.submenu },
+            servicesMenu: { NSApp?.servicesMenu },
+            notificationCenter: .default,
+            retryDelays: defaultRetryDelays,
+            scheduleRetry: { delay, action in
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                    MainActor.assumeIsolated { action() }
+                }
+            }
+        )
+    }
+
+    private final class InjectedItemMarker: NSObject {
+        let id: String
+        init(id: String) { self.id = id }
+    }
+
     static let shared = AppMenuSubmenuInjector()
 
+    private let environment: Environment
     private var entries: [Entry] = []
     private var installedItems: [String: NSMenuItem] = [:]
-    nonisolated(unsafe) private var observer: NSObjectProtocol?
+    nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+    private var isInstalling = false
+    private var retryGeneration: UInt64 = 0
+    private var isRetryScheduled = false
+
+    init(environment: Environment = .live) {
+        self.environment = environment
+    }
 
     deinit {
-        if let observer {
-            NotificationCenter.default.removeObserver(observer)
+        for observer in observers {
+            environment.notificationCenter.removeObserver(observer)
         }
     }
 
@@ -38,32 +74,111 @@ final class AppMenuSubmenuInjector {
             if let oldItem = installedItems.removeValue(forKey: entry.id) {
                 oldItem.menu?.removeItem(oldItem)
             }
+            if let appMenu = environment.appMenu() {
+                for existing in appMenu.items where (existing.representedObject as? InjectedItemMarker)?.id == entry.id {
+                    appMenu.removeItem(existing)
+                }
+            }
         } else {
             entries.append(entry)
         }
-        ensureAllInstalled()
-        guard observer == nil else { return }
-        observer = NotificationCenter.default.addObserver(
-            forName: NSApplication.didUpdateNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.ensureAllInstalled() }
+        install()
+    }
+
+    /// 首次注册或应用启动/主菜单就绪时调用：绑定兜底通知观察者并立即主动幂等注入；
+    /// 若此时主菜单尚未就绪，则按主队列退避计划异步重试直至落地，不依赖用户先触发窗口或键盘事件。
+    func install() {
+        installObserversIfNeeded()
+        if ensureAllInstalled() {
+            cancelPendingRetries()
+        } else if !entries.isEmpty {
+            scheduleRetriesIfNeeded()
         }
     }
 
-    private func ensureAllInstalled() {
-        guard let appMenu = NSApp?.mainMenu?.items.first?.submenu else { return }
-        ensureAllInstalled(in: appMenu, servicesMenu: NSApp?.servicesMenu)
+    private func installObserversIfNeeded() {
+        guard observers.isEmpty else { return }
+        let center = environment.notificationCenter
+        let didUpdate = center.addObserver(
+            forName: NSApplication.didUpdateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.ensureAllInstalled() {
+                    self.cancelPendingRetries()
+                }
+            }
+        }
+        let didBeginTracking = center.addObserver(
+            forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.ensureAllInstalled() {
+                    self.cancelPendingRetries()
+                }
+            }
+        }
+        observers = [didUpdate, didBeginTracking]
+    }
+
+    private func scheduleRetriesIfNeeded() {
+        guard !isRetryScheduled, !environment.retryDelays.isEmpty else { return }
+        isRetryScheduled = true
+        retryGeneration &+= 1
+        let generation = retryGeneration
+        scheduleRetryStep(at: 0, generation: generation)
+    }
+
+    private func scheduleRetryStep(at index: Int, generation: UInt64) {
+        guard index < environment.retryDelays.count else {
+            if retryGeneration == generation {
+                isRetryScheduled = false
+            }
+            return
+        }
+        let delay = environment.retryDelays[index]
+        environment.scheduleRetry(delay) { [weak self] in
+            guard let self, self.retryGeneration == generation else { return }
+            if self.ensureAllInstalled() {
+                self.cancelPendingRetries()
+            } else {
+                self.scheduleRetryStep(at: index + 1, generation: generation)
+            }
+        }
+    }
+
+    private func cancelPendingRetries() {
+        retryGeneration &+= 1
+        isRetryScheduled = false
+    }
+
+    @discardableResult
+    func ensureAllInstalled() -> Bool {
+        guard !entries.isEmpty else { return true }
+        guard let appMenu = environment.appMenu(), !appMenu.items.isEmpty else { return false }
+        ensureAllInstalled(in: appMenu, servicesMenu: environment.servicesMenu())
+        return true
     }
 
     /// 供运行时与单元测试共用：将所有已注册的二级菜单按锚点幂等注入指定 `appMenu`。
     func ensureAllInstalled(in appMenu: NSMenu, servicesMenu: NSMenu?) {
+        guard !isInstalling else { return }
+        isInstalling = true
+        defer { isInstalling = false }
+
         for entry in entries {
             if let existing = installedItems[entry.id],
                existing.menu === appMenu,
                appMenu.items.contains(where: { $0 === existing }) {
                 continue
             }
+            if let existing = appMenu.items.first(where: { ($0.representedObject as? InjectedItemMarker)?.id == entry.id }) {
+                installedItems[entry.id] = existing
+                continue
+            }
             let item = NSMenuItem(title: entry.title, action: nil, keyEquivalent: "")
+            item.representedObject = InjectedItemMarker(id: entry.id)
             let submenu = NSMenu(title: entry.title)
             submenu.autoenablesItems = entry.autoenablesItems
             submenu.delegate = entry.delegate

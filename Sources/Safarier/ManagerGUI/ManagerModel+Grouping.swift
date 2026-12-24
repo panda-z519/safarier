@@ -190,38 +190,51 @@ extension ManagerModel {
         }
     }
 
-    /// 侧边栏搜索匹配：按环境名、备注、代理/订阅/节点名、启动页签网址、时区或所属分组名不区分大小写过滤。
+    /// 侧边栏搜索匹配：与 `ProfileSearch` 搜索索引保持同一口径（名称、分组、备注、代理/订阅/节点、锁定物理网卡、有效时区、启用网址），
+    /// 并兼容尚未落盘的临时环境实例、暂停启动页签及缺失节点原名的字面匹配。
     func matchesSearch(_ profile: Profile, query: String) -> Bool {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
-        if profile.name.localizedCaseInsensitiveContains(trimmed) { return true }
-        if profile.notes.localizedCaseInsensitiveContains(trimmed) { return true }
-        let binding = proxyBinding(for: profile)
-        if DisplayText.proxyName(binding).localizedCaseInsensitiveContains(trimmed) { return true }
-        switch binding {
-        case .node(let subscription, _):
-            if subscription.name.localizedCaseInsensitiveContains(trimmed) { return true }
-        case .missingNode(let subscription, let node):
-            if subscription?.localizedCaseInsensitiveContains(trimmed) == true
-                || node.localizedCaseInsensitiveContains(trimmed) {
+        if !ProfileSearch.isBlank(query) {
+            if profiles.first(where: { $0.id == profile.id }) == profile {
+                if searchProfiles(query).contains(where: { $0.id == profile.id }) { return true }
+            } else if !ProfileSearch(items: [searchItem(for: profile)]).search(query).isEmpty {
                 return true
             }
-        default:
-            break
+        }
+        let binding = proxyBinding(for: profile)
+        if case .missingNode(let subscription, let node) = binding,
+           subscription?.localizedCaseInsensitiveContains(trimmed) == true
+            || node.localizedCaseInsensitiveContains(trimmed) {
+            return true
         }
         if profile.startupTabs.contains(where: { $0.url.absoluteString.localizedCaseInsensitiveContains(trimmed) }) {
             return true
         }
-        if DisplayText.shortTimeZone(of: profile).localizedCaseInsensitiveContains(trimmed)
-            || (!profile.followProxyTimeZone && profile.timeZoneIdentifier?.localizedCaseInsensitiveContains(trimmed) == true) {
-            return true
-        }
-        if let groupID = profile.groupID,
-           let groupName = profileGroups.first(where: { $0.id == groupID })?.name,
-           groupName.localizedCaseInsensitiveContains(trimmed) {
-            return true
-        }
         return false
+    }
+
+    /// 侧边栏当前可见环境的带高亮命中序列（搜索态按相关性排序并附带命中原因，非搜索态保持分组/折叠/胶囊展示顺序）。
+    func visibleSearchHits(
+        matching query: String = "",
+        sidebarStyle: ManagerSidebarStyle = .upstream,
+        groupFilter: SidebarGroupFilter = .all
+    ) -> [ProfileSearchHit] {
+        guard !ProfileSearch.isBlank(query) else {
+            return visibleProfiles(matching: "", sidebarStyle: sidebarStyle, groupFilter: groupFilter).map {
+                ProfileSearchHit(profile: $0, match: ProfileSearch.Result(id: $0.id, nameRanges: [], otherMatches: []))
+            }
+        }
+        let ranked = searchProfiles(query)
+        guard sidebarStyle == .pills, !profileGroups.isEmpty else { return ranked }
+        switch groupFilter {
+        case .all:
+            return ranked
+        case .group(let id):
+            return ranked.filter { effectiveGroupID(for: $0.profile) == id }
+        case .ungrouped:
+            return ranked.filter { effectiveGroupID(for: $0.profile) == nil }
+        }
     }
 
     /// 侧边栏当前可见环境的单一数据源（同时供列表渲染与键盘 ↑/↓ 导航复用，确保所见即所选）。
@@ -230,29 +243,29 @@ extension ManagerModel {
         sidebarStyle: ManagerSidebarStyle = .upstream,
         groupFilter: SidebarGroupFilter = .all
     ) -> [Profile] {
-        let isSearching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if !ProfileSearch.isBlank(query) {
+            return visibleSearchHits(matching: query, sidebarStyle: sidebarStyle, groupFilter: groupFilter).map(\.profile)
+        }
         if profileGroups.isEmpty {
-            return profiles.filter { matchesSearch($0, query: query) }
+            return profiles
         }
         if sidebarStyle == .pills {
-            let candidates: [Profile]
             switch groupFilter {
             case .all:
-                candidates = profiles
+                return profiles
             case .group(let id):
-                candidates = profiles(inGroup: id)
+                return profiles(inGroup: id)
             case .ungrouped:
-                candidates = profiles(inGroup: nil)
+                return profiles(inGroup: nil)
             }
-            return candidates.filter { matchesSearch($0, query: query) }
         }
         var ordered: [Profile] = []
         for group in profileGroups {
-            if !isSearching && isGroupCollapsed(group.id.uuidString) { continue }
-            ordered.append(contentsOf: profiles(inGroup: group.id).filter { matchesSearch($0, query: query) })
+            if isGroupCollapsed(group.id.uuidString) { continue }
+            ordered.append(contentsOf: profiles(inGroup: group.id))
         }
-        if isSearching || !isGroupCollapsed(Self.ungroupedCollapseKey) {
-            ordered.append(contentsOf: profiles(inGroup: nil).filter { matchesSearch($0, query: query) })
+        if !isGroupCollapsed(Self.ungroupedCollapseKey) {
+            ordered.append(contentsOf: profiles(inGroup: nil))
         }
         return ordered
     }

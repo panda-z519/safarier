@@ -145,6 +145,17 @@ final class BrowserExtensionTab: NSObject, WKWebExtensionTab {
             completionHandler(nil)
             return
         }
+        if BrowserExtensionBridge.isBlockedExtensionScheme(url) {
+            completionHandler(BrowserExtensionBridge.blockedSchemeError)
+            return
+        }
+        if let blockError = bridge?.extensionNavigationBlockError(for: url) {
+            if blockError === BrowserExtensionBridge.localNetworkBlockedError {
+                FileHandle.standardError.write(Data(LocalNetworkGuard.blockedNavigationLog.utf8))
+            }
+            completionHandler(blockError)
+            return
+        }
         guard controller.openURL(url, initiator: .content(source: nil)) else {
             completionHandler(BrowserExtensionBridge.localNetworkBlockedError)
             return
@@ -226,9 +237,11 @@ final class BrowserExtensionTab: NSObject, WKWebExtensionTab {
         } else {
             targetHost = controller
         }
-        if bridge.blocksExtensionNavigation(to: targetURL) {
-            FileHandle.standardError.write(Data(LocalNetworkGuard.blockedNavigationLog.utf8))
-            completionHandler(nil, BrowserExtensionBridge.localNetworkBlockedError)
+        if let blockError = bridge.extensionNavigationBlockError(for: targetURL) {
+            if blockError === BrowserExtensionBridge.localNetworkBlockedError {
+                FileHandle.standardError.write(Data(LocalNetworkGuard.blockedNavigationLog.utf8))
+            }
+            completionHandler(nil, blockError)
             return
         }
         let duplicatedTab = bridge.openConfiguredTab(
@@ -604,9 +617,11 @@ extension BrowserExtensionBridge {
         } else {
             host = session.frontmostController
         }
-        if blocksExtensionNavigation(to: configuration.url) {
-            FileHandle.standardError.write(Data(LocalNetworkGuard.blockedNavigationLog.utf8))
-            completionHandler(nil, Self.localNetworkBlockedError)
+        if let blockError = extensionNavigationBlockError(for: configuration.url) {
+            if blockError === Self.localNetworkBlockedError {
+                FileHandle.standardError.write(Data(LocalNetworkGuard.blockedNavigationLog.utf8))
+            }
+            completionHandler(nil, blockError)
             return
         }
         let openedTab = openOrDeduplicateExtensionTab(

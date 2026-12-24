@@ -308,102 +308,23 @@ public enum UserscriptParser {
     }
 }
 
-/// 标准 Userscript URL 匹配器（支持 `@match`、`@include`、`@exclude`、`@exclude-match`、黑名单与正则缓存）。
+/// 标准 Userscript URL 匹配器（兼容既有调用点，内部统一委托给线性安全实现 `UserScriptMatcher`）。
 public enum UserscriptMatcher {
-    private struct RegexCacheKey: Hashable { let pattern: String; let optionsRaw: UInt }
-
-    /// 线程安全的有界正则编译缓存，避免每次网页加载反复编译相同规则。
-    private final class RegexCache: @unchecked Sendable {
-        private let lock = NSLock()
-        private let maxEntries = 512
-        private var storage: [RegexCacheKey: NSRegularExpression?] = [:]
-
-        func regex(for pattern: String, options: NSRegularExpression.Options) -> NSRegularExpression? {
-            let key = RegexCacheKey(pattern: pattern, optionsRaw: options.rawValue)
-            lock.lock()
-            if let cached = storage[key] { lock.unlock(); return cached }
-            lock.unlock()
-            let compiled = try? NSRegularExpression(pattern: pattern, options: options)
-            lock.lock()
-            if storage.count >= maxEntries { storage.removeAll(keepingCapacity: true) }
-            storage[key] = compiled
-            lock.unlock()
-            return compiled
-        }
-    }
-
-    private static let regexCache = RegexCache()
-
     public static func matches(script: ParsedUserscriptFile, urlString: String, isTopFrame: Bool, blacklist: [String]) -> Bool {
-        guard !urlString.isEmpty, !isBlacklisted(urlString: urlString, blacklist: blacklist) else { return false }
-        if script.noframes && !isTopFrame { return false }
-        guard !script.matches.isEmpty || !script.includes.isEmpty else { return false }
-        let matched = script.matches.contains { matchPattern($0, urlString: urlString) }
-            || script.includes.contains { includeOrExcludePattern($0, urlString: urlString) }
-        guard matched else { return false }
-        if script.excludeMatches.contains(where: { matchPattern($0, urlString: urlString) }) { return false }
-        if script.excludes.contains(where: { includeOrExcludePattern($0, urlString: urlString) }) { return false }
-        return true
+        UserScriptMatcher.matches(script: script, urlString: urlString, isTopFrame: isTopFrame, blacklist: blacklist)
     }
 
     public static func isBlacklisted(urlString: String, blacklist: [String]) -> Bool {
-        blacklist.contains { raw in
-            let rule = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            return !rule.isEmpty && (matchPattern(rule, urlString: urlString) || includeOrExcludePattern(rule, urlString: urlString))
-        }
+        UserScriptMatcher.isBlacklisted(urlString: urlString, blacklist: blacklist)
     }
 
     /// 匹配 WebExtension / Userscript 标准 `@match` / `@exclude-match` 模式。
     public static func matchPattern(_ pattern: String, urlString: String) -> Bool {
-        let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let url = URL(string: urlString), let scheme = url.scheme?.lowercased() else { return false }
-        if trimmed == "<all_urls>" { return ["http", "https", "file", "ftp"].contains(scheme) }
-        guard let sep = trimmed.range(of: "://") else { return false }
-        let patternScheme = String(trimmed[..<sep.lowerBound]).lowercased()
-        let remainder = trimmed[sep.upperBound...]
-        guard let pathStart = remainder.firstIndex(of: "/") else { return false }
-        let patternHost = String(remainder[..<pathStart]).lowercased()
-        let patternPath = String(remainder[pathStart...])
-
-        if patternScheme == "*" { guard scheme == "http" || scheme == "https" else { return false } }
-        else if patternScheme != scheme { return false }
-
-        let urlHost = (url.host ?? "").lowercased()
-        if patternScheme == "file" {
-            if !patternHost.isEmpty && patternHost != "*" && patternHost != urlHost { return false }
-        } else if patternHost == "*" {
-            guard !urlHost.isEmpty else { return false }
-        } else if patternHost.hasPrefix("*.") {
-            let suffix = String(patternHost.dropFirst(2))
-            guard urlHost == suffix || urlHost.hasSuffix("." + suffix) else { return false }
-        } else {
-            guard urlHost == patternHost else { return false }
-        }
-
-        // 按标准 WebExtension / Userscript 规范，@match 仅匹配路径与查询串，不包含 #fragment。
-        var fullPath = url.path.isEmpty ? "/" : url.path
-        if let query = url.query { fullPath += "?" + query }
-        return wildcardMatch(pattern: patternPath, text: fullPath)
+        UserScriptMatcher.matchPattern(pattern, urlString: urlString)
     }
 
-    /// 匹配 `@include` / `@exclude` 模式（支持 `/regex/flags` 和 `*` 通配符）。
+    /// 匹配 `@include` / `@exclude` 模式（支持 `/regex/flags`、分段通配符与 `.tld` 公共后缀）。
     public static func includeOrExcludePattern(_ pattern: String, urlString: String) -> Bool {
-        let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        if trimmed == "*" || trimmed == "<all_urls>" { return true }
-        if trimmed.hasPrefix("/"), let lastSlash = trimmed.lastIndex(of: "/"), lastSlash > trimmed.startIndex {
-            let body = String(trimmed[trimmed.index(after: trimmed.startIndex)..<lastSlash])
-            let flags = String(trimmed[trimmed.index(after: lastSlash)...])
-            let options: NSRegularExpression.Options = flags.contains("i") ? [.caseInsensitive] : []
-            guard let regex = regexCache.regex(for: body, options: options) else { return false }
-            return regex.firstMatch(in: urlString, options: [], range: NSRange(urlString.startIndex..., in: urlString)) != nil
-        }
-        return wildcardMatch(pattern: trimmed, text: urlString)
-    }
-
-    private static func wildcardMatch(pattern: String, text: String) -> Bool {
-        let escaped = NSRegularExpression.escapedPattern(for: pattern).replacingOccurrences(of: "\\*", with: ".*")
-        guard let regex = regexCache.regex(for: "^\(escaped)$", options: []) else { return false }
-        return regex.firstMatch(in: text, options: [], range: NSRange(text.startIndex..., in: text)) != nil
+        UserScriptMatcher.includeOrExcludePattern(pattern, urlString: urlString)
     }
 }

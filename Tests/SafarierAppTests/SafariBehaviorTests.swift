@@ -1,5 +1,6 @@
 import XCTest
 import AppKit
+import Network
 import WebKit
 import SafarierCore
 import SafarierWebKit
@@ -89,6 +90,8 @@ final class SafariBehaviorTests: XCTestCase {
             (#selector(NSWindow.selectNextTab(_:)), "\t", .control, true),
             (#selector(NSWindow.selectPreviousTab(_:)), "\u{19}", [.control, .shift], true),
             (#selector(BrowserActions.toggleDownloads(_:)), "l", [.command, .option], false),
+            (#selector(BrowserActions.openManager(_:)), "0", [.command, .option], false),
+            (#selector(BrowserActions.quickSwitchEnvironment(_:)), "k", [.command, .option], false),
         ]
         for (action, key, modifiers, isHidden) in expected {
             guard let found = item(items, action, key, modifiers) else {
@@ -349,6 +352,161 @@ final class SafariBehaviorTests: XCTestCase {
         XCTAssertEqual(bare.items.filter { $0.title == L10n.text("后退") }.count, 1, "重复调用不会再加一遍")
     }
 
+    /// 代理环境下系统「共享」菜单会脱离代理后台抓取链接预览，因此链接与媒体链接右键移除该项，文字和直连保留。
+    func testShareIsNotOfferedForLinksInProxiedEnvironments() {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.websiteDataStore.proxyConfigurations = [ProxyConfiguration(socksv5Proxy: .hostPort(host: "127.0.0.1", port: 1))]
+        let proxied = BrowserWebView(frame: .zero, configuration: configuration)
+        func offersShare(_ identifiers: [String], in webView: BrowserWebView) -> Bool {
+            let entries = self.menu(identifiers + [ID.share])
+            BrowserContextMenu.customize(entries, target: webView)
+            return entries.items.contains { $0.identifier?.rawValue == ID.share }
+        }
+        XCTAssertFalse(offersShare([ID.openLink, ID.copyLink], in: proxied))
+        XCTAssertFalse(offersShare([ID.downloadMedia, ID.copyMediaLink], in: proxied))
+        XCTAssertTrue(offersShare([ID.copy, ID.searchWeb], in: proxied), "共享选中文字不触发网络请求")
+        XCTAssertTrue(offersShare([ID.openLink, ID.copyLink], in: makeWebView()), "直连环境无需移除共享项")
+    }
+
+    /// 静默窗口下通过 `ProxyBypassGuard.shareItem` 呼出系统共享面板，不得向目标地址发起任何直连请求，且窗口绝不抢前台焦点。
+    func testShareMenuDoesNotLoadThePage() async throws {
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let listener = try NWListener(using: parameters)
+        let queue = DispatchQueue(label: "SafariBehaviorTests.ShareProbe")
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.lock(); value += 1; lock.unlock() }
+            var count: Int { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        final class ReadyGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<UInt16?, Never>?
+            private var settled = false
+            private var resolvedPort: UInt16?
+
+            func attach(_ continuation: CheckedContinuation<UInt16?, Never>) {
+                lock.lock()
+                if settled {
+                    let port = resolvedPort
+                    lock.unlock()
+                    continuation.resume(returning: port)
+                } else {
+                    self.continuation = continuation
+                    lock.unlock()
+                }
+            }
+
+            func complete(port: UInt16?) {
+                lock.lock()
+                guard !settled else {
+                    lock.unlock()
+                    return
+                }
+                settled = true
+                resolvedPort = port
+                let pending = continuation
+                continuation = nil
+                lock.unlock()
+                pending?.resume(returning: port)
+            }
+        }
+        let connections = Counter()
+        let readyGate = ReadyGate()
+        listener.stateUpdateHandler = { [weak listener] state in
+            if case .ready = state { readyGate.complete(port: listener?.port?.rawValue) }
+            if case .failed = state { readyGate.complete(port: nil) }
+        }
+        listener.newConnectionHandler = { connection in
+            connections.increment()
+            connection.cancel()
+        }
+        listener.start(queue: queue)
+        defer { listener.cancel() }
+        let timeoutTask = Task {
+            try? await Task.sleep(for: .seconds(5))
+            readyGate.complete(port: nil)
+        }
+        let resolvedPort = await withCheckedContinuation { continuation in
+            readyGate.attach(continuation)
+        }
+        timeoutTask.cancel()
+        guard let port = resolvedPort else {
+            throw POSIXError(.EADDRNOTAVAIL)
+        }
+
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.websiteDataStore.proxyConfigurations = [ProxyConfiguration(socksv5Proxy: .hostPort(host: "127.0.0.1", port: 1))]
+        let proxiedWebView = BrowserWebView(frame: .zero, configuration: configuration)
+
+        TestWindowPresentation.setActivationPolicy(.regular)
+        let window = NSWindow(
+            contentRect: NSRect(x: 100, y: 200, width: 400, height: 300),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        TestWindowPresentation.present(window, makeKey: false)
+        defer { window.close() }
+        if TestWindowPresentation.isQuietTesting {
+            XCTAssertEqual(window.alphaValue, TestWindowPresentation.quietAlphaValue, accuracy: 0.0001)
+            XCTAssertFalse(window.hasShadow)
+            XCTAssertTrue(window.ignoresMouseEvents)
+        }
+
+        let view = try XCTUnwrap(window.contentView)
+        let page = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/share.html"))
+        let item = ProxyBypassGuard.shareItem(for: page, title: "Shared page", in: proxiedWebView)
+        let previewItem = try XCTUnwrap(item as? NSPreviewRepresentingActivityItem)
+        XCTAssertEqual(previewItem.item as? URL, page)
+        XCTAssertEqual(previewItem.title, "Shared page")
+
+        let picker = NSSharingServicePicker(items: [item])
+        picker.show(relativeTo: view.bounds, of: view, preferredEdge: .minY)
+        try await Task.sleep(nanoseconds: 800_000_000)
+        picker.close()
+        XCTAssertEqual(connections.count, 0, "代理窗口使用静态预览代理分享后，系统不得直连目标 URL")
+    }
+
+    /// 窗口菜单 ⌥⌘K 唤起快速切换器：校验菜单项启用状态、动作派发与跨进程通知负载（`quickSwitcherNotificationName` / `requesterKey`）。
+    func testQuickSwitcherMenuActionAndNotificationPayload() throws {
+        let menuItem = NSMenuItem(
+            title: L10n.text("快速切换环境…"),
+            action: #selector(BrowserActions.quickSwitchEnvironment(_:)),
+            keyEquivalent: "k"
+        )
+        menuItem.keyEquivalentModifierMask = [.command, .option]
+        XCTAssertTrue(session.validateMenuItem(menuItem))
+
+        var requestedWorkspaceRoot: URL?
+        session.onRequestQuickSwitcher = { workspace in
+            requestedWorkspaceRoot = workspace.root
+        }
+        session.quickSwitchEnvironment(menuItem)
+        XCTAssertEqual(requestedWorkspaceRoot, session.workspace.root)
+
+        let scope = "safarier.test.quickswitcher.\(UUID().uuidString)"
+        let received = expectation(description: "quick switcher notification")
+        var capturedRequester: Int?
+        let observer = DistributedNotificationCenter.default().addObserver(
+            forName: ManagerWakeup.quickSwitcherNotificationName,
+            object: scope,
+            queue: .main
+        ) { notification in
+            capturedRequester = notification.userInfo?[ManagerWakeup.requesterKey] as? Int
+            received.fulfill()
+        }
+        defer { DistributedNotificationCenter.default().removeObserver(observer) }
+
+        ManagerLauncher.requestQuickSwitcher(scope: scope, pid: -1, requester: 4242)
+        wait(for: [received], timeout: 5)
+        XCTAssertEqual(capturedRequester, 4242)
+    }
+
     func testEditableMenuGetsNoPageActions() {
         let editable = menu([ID.copy, ID.paste, ID.spellingMenu])
         BrowserContextMenu.customize(editable, target: makeWebView())
@@ -588,7 +746,12 @@ final class SafariBehaviorTests: XCTestCase {
         let controller = session.openWindow(url: nil)
         let html = "<!doctype html><!-- original --><p id=x>before</p><script>document.getElementById('x').textContent='after'</script>"
         controller.webView.loadHTMLString(html, baseURL: URL(string: "https://example.invalid/source"))
-        spin(1.5)
+        // 页面加载完成前 WebKit 会返回空主资源，高负载环境下不能仅靠固定短休眠。
+        let deadline = Date().addingTimeInterval(20)
+        while controller.webView.isLoading || controller.webView.url?.path != "/source", Date() < deadline {
+            spin(0.05)
+        }
+        XCTAssertFalse(controller.webView.isLoading, "测试页面未在超时前完成加载")
         let fetched = expectation(description: "source")
         var source: String?
         var dom: String?

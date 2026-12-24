@@ -161,7 +161,7 @@ public struct WebViewConfigurationFactory {
             try ProxyConfigurationBuilder.apply(proxy, password: password, to: store)
             effectiveOutboundProxy = Output.EffectiveOutboundProxy(proxy: proxy, password: password)
             report.set(
-                .active(L10n.text("%@ %@:%lld（DNS/WebRTC 泄漏见 M0-3、M0-4）", proxy.kind.rawValue, proxy.host, proxy.port)),
+                .active("\(proxy.kind.rawValue) \(proxy.host):\(proxy.port)"),
                 for: .proxy
             )
         } else {
@@ -216,6 +216,10 @@ public struct WebViewConfigurationFactory {
         )
         privacy.apply(to: configuration, for: profile, report: &report)
 
+        // 任何启用代理的环境（含本地物理网卡直连/两跳链 sing-box 入口）一律关闭会绕过代理的 WebKit 特性。
+        let bypassGuard: ProxyBypassGuard? = effectiveOutboundProxy == nil ? nil : ProxyBypassGuard()
+        report.set(bypassGuard?.apply(to: configuration) ?? .notRequested, for: .proxyBypassGuard)
+
         let effectiveLocalNetworkRules: WKContentRuleList?
         if profile.allowsLocalNetworkAccess {
             effectiveLocalNetworkRules = nil
@@ -224,6 +228,7 @@ public struct WebViewConfigurationFactory {
             effectiveLocalNetworkRules = localNetworkRules
             // 网页打开的弹窗沿用这份配置的 userContentController，一并受规则约束。
             configuration.userContentController.add(localNetworkRules)
+            LocalNetworkGuard.disableSpeculativePreconnect(on: configuration)
             report.set(.active(L10n.text("内容拦截规则 %@：公网网页和扩展不能访问本机、局域网地址", LocalNetworkGuard.identifier)), for: .localNetworkGuard)
         } else {
             effectiveLocalNetworkRules = nil
@@ -239,7 +244,8 @@ public struct WebViewConfigurationFactory {
                 workspace: extensionWorkspace,
                 store: store,
                 localNetworkRules: effectiveLocalNetworkRules,
-                to: configuration
+                to: configuration,
+                report: &report
             )
         } else {
             extensionMount = (nil, .notRequested)
@@ -260,6 +266,10 @@ public struct WebViewConfigurationFactory {
                 }
                 var popupReport = PrivacyCapabilityReport()
                 privacy.applyToPopup(popup, for: profile, report: &popupReport)
+                popupReport.set(bypassGuard?.apply(to: popup) ?? .notRequested, for: .proxyBypassGuard)
+                if effectiveLocalNetworkRules != nil {
+                    LocalNetworkGuard.disableSpeculativePreconnect(on: popup)
+                }
                 return popupReport
             },
             prepareNavigationPreferences: { preferences in

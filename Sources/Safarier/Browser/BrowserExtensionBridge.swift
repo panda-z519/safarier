@@ -68,7 +68,7 @@ final class BrowserExtensionBridge: NSObject, WKWebExtensionControllerDelegate {
     ) {
         self.session = session
         self.runtime = runtime
-        self.nativeMessagingHandlers = nativeMessagingHandlers ?? [UserscriptsNativeMessagingAdapter(session: session)]
+        self.nativeMessagingHandlers = nativeMessagingHandlers ?? [UserscriptsNativeMessagingAdapter(session: session, runtime: runtime)]
         super.init()
         popupController.bridge = self
         runtime.setDelegate(self)
@@ -289,10 +289,35 @@ final class BrowserExtensionBridge: NSObject, WKWebExtensionControllerDelegate {
         userInfo: [NSLocalizedDescriptionKey: "Local network addresses are blocked in this environment."]
     )
 
-    /// 预检扩展发起的目标 URL 是否应被本地网络拦截阻止（阻止在建窗/建标签之前，避免残留空白窗口或标签）。
+    /// 扩展尝试导航、新建标签或新建窗口访问受限协议（`file://`、`data:`、`javascript:`）时返回的统一错误。
+    static let blockedSchemeError = NSError(
+        domain: "SafarierWebExtensions",
+        code: 3,
+        userInfo: [NSLocalizedDescriptionKey: "Extensions are not allowed to navigate to file://, data:, or javascript: URLs."]
+    )
+
+    /// 扩展严禁通过标签或窗口导航 API 打开本地文件（`file://`）、内联数据页（`data:`）或脚本伪协议（`javascript:`）。
+    static func isBlockedExtensionScheme(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else { return false }
+        return scheme == "file" || scheme == "data" || scheme == "javascript"
+    }
+
+    /// 预检扩展发起的目标 URL 是否应被拦截（无条件拦截 `file://`、`data:` 与 `javascript:`，并按环境策略拦截本地网络地址）。
+    func extensionNavigationBlockError(for url: URL?) -> NSError? {
+        guard let url else { return nil }
+        if Self.isBlockedExtensionScheme(url) {
+            return Self.blockedSchemeError
+        }
+        if let session, session.blocksLocalNetwork,
+           !LocalNetworkGuard.allowsTopLevelNavigation(to: url, from: nil, browserInitiated: false, revisitsHistory: false) {
+            return Self.localNetworkBlockedError
+        }
+        return nil
+    }
+
+    /// 预检扩展发起的目标 URL 是否应被拦截（阻止在建窗/建标签之前，避免残留空白窗口或标签）。
     func blocksExtensionNavigation(to url: URL?) -> Bool {
-        guard let url, let session, session.blocksLocalNetwork else { return false }
-        return !LocalNetworkGuard.allowsTopLevelNavigation(to: url, from: nil, browserInitiated: false, revisitsHistory: false)
+        extensionNavigationBlockError(for: url) != nil
     }
 
     @discardableResult
@@ -301,8 +326,10 @@ final class BrowserExtensionBridge: NSObject, WKWebExtensionControllerDelegate {
         url: URL?,
         background: Bool
     ) -> BrowserWindowController? {
-        if blocksExtensionNavigation(to: url) {
-            FileHandle.standardError.write(Data(LocalNetworkGuard.blockedNavigationLog.utf8))
+        if let blockError = extensionNavigationBlockError(for: url) {
+            if blockError === Self.localNetworkBlockedError {
+                FileHandle.standardError.write(Data(LocalNetworkGuard.blockedNavigationLog.utf8))
+            }
             return nil
         }
         if let url, let extContext = runtime?.controller.extensionContext(for: url) {
@@ -351,6 +378,14 @@ final class BrowserExtensionBridge: NSObject, WKWebExtensionControllerDelegate {
     ) {
         guard let session else {
             completionHandler(nil, nil)
+            return
+        }
+        let urls = configuration.tabURLs
+        if let blockError = urls.lazy.compactMap({ self.extensionNavigationBlockError(for: $0) }).first {
+            if blockError === Self.localNetworkBlockedError {
+                FileHandle.standardError.write(Data(LocalNetworkGuard.blockedWindowLog.utf8))
+            }
+            completionHandler(nil, blockError)
             return
         }
         let requestedFrame = configuration.frame
@@ -430,12 +465,6 @@ final class BrowserExtensionBridge: NSObject, WKWebExtensionControllerDelegate {
             return
         }
 
-        let urls = configuration.tabURLs
-        if urls.contains(where: { blocksExtensionNavigation(to: $0) }) {
-            FileHandle.standardError.write(Data(LocalNetworkGuard.blockedWindowLog.utf8))
-            completionHandler(nil, Self.localNetworkBlockedError)
-            return
-        }
         let firstURL = urls.first
         let firstController: BrowserWindowController
         if let firstURL, let firstExtContext = controller.extensionContext(for: firstURL),

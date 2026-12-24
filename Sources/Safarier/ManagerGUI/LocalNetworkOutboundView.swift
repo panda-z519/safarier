@@ -149,8 +149,8 @@ struct LocalNetworkOutboundView: View {
                 .controlSize(.small)
                 .fixedSize()
                 .disabled(probeState.isRefreshingLocalNetworks)
-                .help("重新扫描本机物理网卡并刷新公网出口 IP")
-                .accessibilityLabel(Text("重新扫描本机物理网卡并刷新公网出口 IP"))
+                .help(L10n.text("重新扫描本机物理网卡并刷新公网出口 IP"))
+                .accessibilityLabel(L10n.text("重新扫描本机物理网卡并刷新公网出口 IP"))
             }
         }
     }

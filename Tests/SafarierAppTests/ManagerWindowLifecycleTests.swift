@@ -180,6 +180,18 @@ final class ManagerWindowLifecycleTests: XCTestCase {
         XCTAssertEqual(detectedPID, getpid())
     }
 
+    /// 浏览器发来的快速切换请求会等待管理器就绪，因此切语言失败后重新拿回锁时必须再次上报就绪状态。
+    func testManagerIsReadyAgainAfterFailedRelaunch() throws {
+        defer { ManagerGUI.releaseManagerLock() }
+        ManagerGUI.releaseManagerLock()
+        XCTAssertTrue(ManagerGUI.acquireManagerLock(for: workspace))
+        ManagerGUI.finishedStarting()
+        XCTAssertEqual(ManagerLock.readyPID(in: workspace.locksDirectory), getpid())
+        ManagerGUI.releaseManagerLock()
+        XCTAssertTrue(ManagerGUI.acquireManagerLock(for: workspace))
+        XCTAssertEqual(ManagerLock.readyPID(in: workspace.locksDirectory), getpid())
+    }
+
     func testBrowserMenuAndDockMenuExposeOpenManagerEntry() throws {
         _ = NSApplication.shared
         let mainMenu = BrowserMenu.make()
@@ -292,36 +304,64 @@ final class ManagerWindowLifecycleTests: XCTestCase {
         XCTAssertEqual(syntaxCheck.terminationStatus, 0, "重启脚本应通过 /bin/sh 语法检查")
     }
 
-    func testUILanguageApplyAtLaunchRelaunchesBeforeAcquiringLock() {
-        var launchedBundle: URL?
-        var launchedArgs: [String]?
-        let appBundle = URL(fileURLWithPath: "/Applications/Safarier.app", isDirectory: true)
-
-        let relaunched = UILanguage.applyAtLaunch(
-            selected: "en",
-            arguments: ["/Applications/Safarier.app/Contents/MacOS/Safarier"],
-            preferredLanguages: ["zh-Hans"],
-            bundleURL: appBundle,
-            launch: { bundle, args, _ in
-                launchedBundle = bundle
-                launchedArgs = args
-                return true
-            }
+    func testUILanguageLaunchPolicyRelaunchesOnlyWhenNeeded() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let relaunchDecision = UILanguageLaunchPolicy.decision(
+            stored: "en",
+            shipped: ["en", "zh-Hans"],
+            active: "zh-Hans",
+            requested: nil,
+            lastAttempt: nil,
+            now: now
         )
-        XCTAssertTrue(relaunched, "启动期语言不一致时应返回 true 让启动入口直接退出，不继续抢占单实例锁")
-        XCTAssertEqual(launchedBundle, appBundle)
-        XCTAssertEqual(launchedArgs, ["-AppleLanguages", "(en)"])
+        XCTAssertEqual(relaunchDecision, .relaunch("en"), "启动期语言与当前生效语言不一致时应触发握手重启")
 
-        let skipped = UILanguage.applyAtLaunch(
-            selected: "en",
-            arguments: ["/Applications/Safarier.app/Contents/MacOS/Safarier", "-AppleLanguages", "(en)"],
-            preferredLanguages: ["zh-Hans"],
-            bundleURL: appBundle,
-            launch: { _, _, _ in
-                XCTFail("已带 -AppleLanguages 时不应重复重启")
-                return true
-            }
+        let alreadyRequested = UILanguageLaunchPolicy.decision(
+            stored: "en",
+            shipped: ["en", "zh-Hans"],
+            active: "zh-Hans",
+            requested: UILanguageLaunchPolicy.requestedLanguage(in: ["/Applications/Safarier.app/Contents/MacOS/Safarier", "-AppleLanguages", "(en)"]),
+            lastAttempt: .init(language: "en", date: now.addingTimeInterval(-1), count: 1),
+            now: now
         )
-        XCTAssertFalse(skipped)
+        XCTAssertEqual(alreadyRequested, .proceed, "已携带目标 -AppleLanguages 参数时不应重复重启")
+    }
+
+    /// 3A 回归：GUI 侧全部 3 处新建持久环境入口（新建、复制、洁净重建）均自动打上 `.derivedPerProfile` 标记，
+    /// 存量老持久环境（含编辑保存）保持 `.legacyRecordID`，临时环境保持 `.ephemeralRandom`。
+    func testGUINewPersistentProfileEntriesMarkDerivedExtensionIdentityWithoutTouchingLegacy() async throws {
+        // 1. 存量老持久环境（直接写盘，未登记 3A）
+        var legacy = Profile(name: "存量老环境", mode: .persistent)
+        try workspace.profiles.insert(legacy)
+        XCTAssertEqual(workspace.extensionIdentityPolicy(for: legacy), .legacyRecordID)
+
+        let model = ManagerModel(workspace: workspace, syncInitialLocalNetworkSnapshot: true)
+
+        // 编辑存量老持久环境（isNew: false）绝不能误标为 .derivedPerProfile
+        legacy.notes = "已编辑备注"
+        try model.save(legacy, isNew: false)
+        XCTAssertEqual(workspace.extensionIdentityPolicy(for: legacy), .legacyRecordID, "编辑存量老持久环境不得改变其遗留扩展身份策略")
+
+        // 2. 入口一：save(..., isNew: true) 新建持久环境 -> .derivedPerProfile；新建临时环境 -> .ephemeralRandom
+        let createdPersistent = Profile(name: "GUI 新建持久", mode: .persistent)
+        try model.save(createdPersistent, isNew: true)
+        XCTAssertEqual(workspace.extensionIdentityPolicy(for: createdPersistent), .derivedPerProfile)
+
+        let createdEphemeral = Profile(name: "GUI 新建临时", mode: .ephemeral)
+        try model.save(createdEphemeral, isNew: true)
+        XCTAssertEqual(workspace.extensionIdentityPolicy(for: createdEphemeral), .ephemeralRandom)
+
+        // 3. 入口二：duplicate(...) 复制持久环境 -> 新副本为 .derivedPerProfile，老源环境不变
+        let duplicated = try XCTUnwrap(model.duplicate(legacy))
+        XCTAssertEqual(workspace.extensionIdentityPolicy(for: duplicated), .derivedPerProfile)
+        XCTAssertEqual(workspace.extensionIdentityPolicy(for: legacy), .legacyRecordID)
+
+        // 4. 入口三：performRecreateCleanDisposableProfile(...) 重建洁净持久环境 -> 新环境为 .derivedPerProfile
+        let disposable = Profile(name: "洁净试用", mode: .persistent, cleanDisposable: true)
+        try workspace.profiles.insert(disposable)
+        model.reload()
+        await model.performRecreateCleanDisposableProfile(disposable)
+        let recreated = try XCTUnwrap(model.profiles.first { $0.name == "洁净试用" && $0.id != disposable.id })
+        XCTAssertEqual(workspace.extensionIdentityPolicy(for: recreated), .derivedPerProfile)
     }
 }

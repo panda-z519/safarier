@@ -1,3 +1,4 @@
+import Darwin
 import XCTest
 @testable import SafarierCore
 
@@ -1537,5 +1538,544 @@ final class UserscriptsNativeHostTests: XCTestCase {
         let standardPreview = try host.previewUserscript(content: standardScript)
         XCTAssertEqual(standardPreview.scriptType, "js")
         XCTAssertTrue(standardPreview.unsupportedSafariGrants.isEmpty)
+    }
+
+    // MARK: - 安全补丁专项回归：SRI 校验和、Tampermonkey 版本比较、体积上限与依赖并发限流
+
+    func testRequireAndResourceSRIVerificationAndTamperedCacheInvalidation() async throws {
+        final class FetchBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var fetchCount = 0
+            var body = "window.__verifiedLib = true;"
+            func fetch() -> String {
+                lock.lock()
+                defer { lock.unlock() }
+                fetchCount += 1
+                return body
+            }
+            func count() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return fetchCount
+            }
+        }
+
+        let box = FetchBox()
+        let wsRoot = tempRoot.appendingPathComponent("ws-sri", isDirectory: true)
+        let host = UserscriptsNativeHost(
+            workspaceRoot: wsRoot,
+            remoteFetcher: { url in
+                switch url.lastPathComponent {
+                case "good.js":
+                    return box.fetch()
+                case "bad.js":
+                    return "window.__tampered = true;"
+                case "res.txt":
+                    return "hello"
+                default:
+                    throw URLError(.fileDoesNotExist)
+                }
+            }
+        )
+
+        let dir = try host.currentScriptsDirectory()
+        // "hello" 的标准 SHA-256 与 MD5
+        let helloSHA256 = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        box.body = "hello"
+
+        // 本地 @require 也支持 #sha256 核验
+        try Data("hello".utf8).write(to: dir.appendingPathComponent("local-ok.js"))
+        try Data("tampered".utf8).write(to: dir.appendingPathComponent("local-bad.js"))
+
+        let script = """
+        // ==UserScript==
+        // @name SRI Script
+        // @match https://example.com/*
+        // @require https://cdn.example.invalid/good.js#sha256=\(helloSHA256)
+        // @require https://cdn.example.invalid/bad.js#sha256=\(helloSHA256)
+        // @require local-ok.js#sha256=\(helloSHA256)
+        // @require local-bad.js#sha256=\(helloSHA256)
+        // @resource goodRes https://cdn.example.invalid/res.txt#sha256=\(helloSHA256)
+        // @resource badRes https://cdn.example.invalid/bad.js#sha256=\(helloSHA256)
+        // ==/UserScript==
+        /*MAIN*/
+        """
+        try Data(script.utf8).write(to: dir.appendingPathComponent("SRI Script.user.js"))
+
+        let req1 = try await sendDict(host, ["name": "REQ_USERSCRIPTS", "url": "https://example.com/a", "isTop": true])
+        let js1 = try XCTUnwrap((req1["files"] as? [String: Any])?["js"] as? [[String: Any]])
+        XCTAssertEqual(js1.count, 1)
+        let code1 = try XCTUnwrap(js1[0]["code"] as? String)
+        XCTAssertTrue(code1.hasPrefix("hello\nhello\n// ==UserScript=="), "仅通过 SRI 校验的远程与本地 @require 可拼接")
+        XCTAssertTrue(code1.contains("/*MAIN*/"))
+        XCTAssertFalse(code1.contains("__tampered"), "SRI 校验失败的远程 @require 绝不可拼接")
+        XCTAssertFalse(code1.contains("tampered"), "SRI 校验失败的本地 @require 绝不可拼接")
+        let resources1 = try XCTUnwrap((js1[0]["scriptObject"] as? [String: Any])?["resources"] as? [String: String])
+        XCTAssertEqual(resources1["goodRes"], "hello")
+        XCTAssertNil(resources1["badRes"], "SRI 校验失败的 @resource 绝不可注入")
+        XCTAssertEqual(box.count(), 1)
+
+        // 篡改磁盘缓存文件后再次请求：读取缓存时应因 SRI 校验失败自动失效并重新拉取
+        let cacheFiles = try FileManager.default.contentsOfDirectory(at: host.store.requireCacheDirectory, includingPropertiesForKeys: nil)
+        XCTAssertFalse(cacheFiles.isEmpty)
+        for cacheFile in cacheFiles where cacheFile.pathExtension == "cache" {
+            try Data("corrupted-on-disk".utf8).write(to: cacheFile)
+        }
+        let req2 = try await sendDict(host, ["name": "REQ_USERSCRIPTS", "url": "https://example.com/b", "isTop": true])
+        let js2 = try XCTUnwrap((req2["files"] as? [String: Any])?["js"] as? [[String: Any]])
+        let code2 = try XCTUnwrap(js2[0]["code"] as? String)
+        XCTAssertFalse(code2.contains("corrupted-on-disk"), "磁盘缓存被篡改后绝不可原样返回")
+        XCTAssertEqual(box.count(), 2, "篡改缓存失效后应重新从远端拉取并校验")
+    }
+
+    func testTampermonkeyVersionSemanticsPreventDowngradeAndDetectPreReleaseUpgrades() async throws {
+        final class RemoteBox: @unchecked Sendable {
+            var version = "1.1"
+        }
+        let remoteBox = RemoteBox()
+        let host = UserscriptsNativeHost(
+            workspaceRoot: tempRoot.appendingPathComponent("ws-tm-ver", isDirectory: true),
+            remoteFetcher: { _ in
+                """
+                // ==UserScript==
+                // @name TM Version
+                // @version \(remoteBox.version)
+                // @match https://example.com/*
+                // @downloadURL https://example.invalid/tm.user.js
+                // ==/UserScript==
+                console.log("\(remoteBox.version)");
+                """
+            }
+        )
+
+        let scriptPre = """
+        // ==UserScript==
+        // @name TM Version
+        // @version 1.1a
+        // @match https://example.com/*
+        // @downloadURL https://example.invalid/tm.user.js
+        // ==/UserScript==
+        console.log("1.1a");
+        """
+        _ = try await sendDict(host, ["name": "POPUP_INSTALL_SCRIPT", "content": scriptPre])
+
+        // 1.1 > 1.1a（Tampermonkey 规则：无文本后缀版本高于带文本后缀版本）
+        let check1 = try await sendDict(host, ["name": "POPUP_CHECK_UPDATES"])
+        let updates1 = try XCTUnwrap(check1["updates"] as? [[String: Any]])
+        XCTAssertEqual(updates1.count, 1)
+        XCTAssertEqual(updates1[0]["version"] as? String, "1.1")
+
+        // 升级到 1.10 > 1.9
+        remoteBox.version = "1.10"
+        let upResp = try await sendDict(host, ["name": "POPUP_UPDATE_SINGLE", "filename": "TM Version.user.js", "url": "https://example.com/", "frameUrls": []])
+        XCTAssertNil(upResp["error"])
+        XCTAssertEqual(try host.loadAllScripts().first?.version, "1.10")
+
+        // 1.10.0-alpha < 1.10，必须拒绝降级
+        remoteBox.version = "1.10.0-alpha"
+        let downResp = try await sendDict(host, ["name": "POPUP_UPDATE_SINGLE", "filename": "TM Version.user.js", "url": "https://example.com/", "frameUrls": []])
+        XCTAssertNotNil(downResp["error"], "1.10.0-alpha 低于 1.10，必须拒绝降级")
+        XCTAssertEqual(try host.loadAllScripts().first?.version, "1.10")
+    }
+
+    func testSizeLimitsAndDependencyDownloadConcurrencyCap() async throws {
+        final class ConcurrencyProbe: @unchecked Sendable {
+            private let lock = NSLock()
+            private var current = 0
+            private(set) var peak = 0
+
+            func enter() {
+                lock.lock()
+                current += 1
+                if current > peak { peak = current }
+                lock.unlock()
+            }
+
+            func leave() {
+                lock.lock()
+                current -= 1
+                lock.unlock()
+            }
+        }
+
+        let probe = ConcurrencyProbe()
+        let host = UserscriptsNativeHost(
+            workspaceRoot: tempRoot.appendingPathComponent("ws-limits", isDirectory: true),
+            remoteFetcher: { url in
+                if url.lastPathComponent == "oversized-dep.js" {
+                    return String(repeating: "x", count: 512)
+                }
+                if url.lastPathComponent == "oversized-update.user.js" {
+                    return "// ==UserScript==\n// @name Small\n// @version 2.0\n// @match https://example.com/*\n// ==/UserScript==\n" + String(repeating: "u", count: 1024)
+                }
+                probe.enter()
+                defer { probe.leave() }
+                try await Task.sleep(nanoseconds: 40_000_000)
+                return "/*\(url.lastPathComponent)*/"
+            },
+            maxConcurrentDependencyDownloads: 2,
+            maxScriptBytes: 512,
+            maxDependencyBytes: 128
+        )
+
+        // 1. 单脚本写盘体积上限：超过 maxScriptBytes 必须被 PAGE_SAVE / POPUP_INSTALL_SCRIPT / POPUP_INSTALL_CHECK 拒绝
+        let hugeScript = """
+        // ==UserScript==
+        // @name TooBig
+        // @version 1.0
+        // @match https://example.com/*
+        // ==/UserScript==
+        """ + "\n" + String(repeating: "a", count: 600)
+
+        let checkBig = try await sendDict(host, ["name": "POPUP_INSTALL_CHECK", "content": hugeScript])
+        XCTAssertNotNil(checkBig["error"])
+        let installBig = try await sendDict(host, ["name": "POPUP_INSTALL_SCRIPT", "content": hugeScript])
+        XCTAssertNotNil(installBig["error"])
+        let saveBig = try await sendDict(host, [
+            "name": "PAGE_SAVE",
+            "item": ["name": "TooBig", "filename": "TooBig.user.js", "type": "js", "temp": true],
+            "content": hugeScript,
+        ])
+        XCTAssertNotNil(saveBig["error"])
+        XCTAssertTrue((try host.loadAllScripts()).isEmpty)
+
+        // 远端更新响应超过 maxScriptBytes 时 PAGE_UPDATE / POPUP_UPDATE_SINGLE 必须拒绝
+        let smallUpdatable = """
+        // ==UserScript==
+        // @name Small
+        // @version 1.0
+        // @match https://example.com/*
+        // @downloadURL https://example.invalid/oversized-update.user.js
+        // ==/UserScript==
+        console.log(1);
+        """
+        let installSmall = try await sendDict(host, ["name": "POPUP_INSTALL_SCRIPT", "content": smallUpdatable])
+        XCTAssertEqual(installSmall["success"] as? Bool, true)
+        let pageUpdateBig = try await sendDict(host, ["name": "PAGE_UPDATE", "content": smallUpdatable])
+        XCTAssertNotNil(pageUpdateBig["error"])
+        let singleUpdateBig = try await sendDict(host, ["name": "POPUP_UPDATE_SINGLE", "filename": "Small.user.js", "url": "https://example.com/", "frameUrls": []])
+        XCTAssertNotNil(singleUpdateBig["error"])
+
+        // 2. 依赖下载并发上限（maxConcurrentDependencyDownloads == 2）+ 超限依赖（远程/本地）拒绝
+        let dir = try host.currentScriptsDirectory()
+        try Data(String(repeating: "L", count: 256).utf8).write(to: dir.appendingPathComponent("local-huge.js"))
+        let depScript = """
+        // ==UserScript==
+        // @name Conc
+        // @match https://conc.example/*
+        // @require https://cdn.example.invalid/d1.js
+        // @require https://cdn.example.invalid/d2.js
+        // @require https://cdn.example.invalid/d3.js
+        // @require https://cdn.example.invalid/d4.js
+        // @require https://cdn.example.invalid/d5.js
+        // @require https://cdn.example.invalid/oversized-dep.js
+        // @require local-huge.js
+        // ==/UserScript==
+        /*END*/
+        """
+        try Data(depScript.utf8).write(to: dir.appendingPathComponent("Conc.user.js"))
+
+        let req = try await sendDict(host, ["name": "REQ_USERSCRIPTS", "url": "https://conc.example/page", "isTop": true])
+        let jsList = try XCTUnwrap((req["files"] as? [String: Any])?["js"] as? [[String: Any]])
+        XCTAssertEqual(jsList.count, 1)
+        let code = try XCTUnwrap(jsList[0]["code"] as? String)
+        XCTAssertLessThanOrEqual(probe.peak, 2, "远程依赖并发下载数不得超过 maxConcurrentDependencyDownloads 上限")
+        XCTAssertGreaterThanOrEqual(probe.peak, 1)
+        XCTAssertTrue(code.hasPrefix("/*d1.js*/\n/*d2.js*/\n/*d3.js*/\n/*d4.js*/\n/*d5.js*/\n// ==UserScript=="), "限流并发下载后仍须按声明顺序拼接")
+        XCTAssertTrue(code.contains("/*END*/"))
+        XCTAssertFalse(code.contains(String(repeating: "x", count: 200)), "超过体积上限的远程 @require 不得拼接")
+        XCTAssertFalse(code.contains(String(repeating: "L", count: 200)), "超过体积上限的本地 @require 不得拼接")
+    }
+
+    // MARK: - 传输层 maxBytes 透传、目录限额、入口前置拦截、本地依赖有界读取与锁外匹配
+
+    func testBoundedRemoteFetcherReceivesExactMaxBytesAndEarlyBodyRejectionAndDirectoryQuotas() async throws {
+        final class FetchAudit: @unchecked Sendable {
+            private let lock = NSLock()
+            var recorded: [(url: String, maxBytes: Int)] = []
+            func append(_ url: URL, maxBytes: Int) {
+                lock.lock()
+                recorded.append((url.absoluteString, maxBytes))
+                lock.unlock()
+            }
+            func snapshot() -> [(url: String, maxBytes: Int)] {
+                lock.lock()
+                defer { lock.unlock() }
+                return recorded
+            }
+        }
+
+        struct SimulatedTransportLimitError: Error {}
+        let audit = FetchAudit()
+        let host = UserscriptsNativeHost(
+            workspaceRoot: tempRoot.appendingPathComponent("ws-bounded-quota", isDirectory: true),
+            maxScriptBytes: 300,
+            maxDependencyBytes: 96,
+            maxScriptCount: 2,
+            maxTotalScriptsBytes: 420,
+            boundedRemoteFetcher: { url, maxBytes in
+                audit.append(url, maxBytes: maxBytes)
+                if url.lastPathComponent == "too-large-dep.js" {
+                    // 模拟传输层在读取超限时立即截断抛错
+                    throw SimulatedTransportLimitError()
+                }
+                if url.lastPathComponent == "small-dep.js" {
+                    return "/*SMALL_DEP*/"
+                }
+                if url.lastPathComponent == "update.user.js" {
+                    return """
+                    // ==UserScript==
+                    // @name Alpha
+                    // @version 2.0
+                    // @match https://example.com/*
+                    // @downloadURL https://cdn.example.invalid/update.user.js
+                    // ==/UserScript==
+                    console.log("v2");
+                    """
+                }
+                throw URLError(.fileDoesNotExist)
+            }
+        )
+
+        // 1. PAGE_SAVE / POPUP_INSTALL_SCRIPT / PAGE_UPDATE 入口最前置拦截超限正文（不触发远端拉取）
+        let oversizedContent = """
+        // ==UserScript==
+        // @name TooLarge
+        // @version 1.0
+        // @match https://example.com/*
+        // @downloadURL https://cdn.example.invalid/update.user.js
+        // ==/UserScript==
+        """ + "\n" + String(repeating: "x", count: 350)
+
+        let saveOver = try await sendDict(host, [
+            "name": "PAGE_SAVE",
+            "item": ["name": "TooLarge", "filename": "TooLarge.user.js", "type": "js", "temp": true],
+            "content": oversizedContent,
+        ])
+        XCTAssertNotNil(saveOver["error"], "PAGE_SAVE 入口必须最前置拦截超限正文")
+
+        let installOver = try await sendDict(host, ["name": "POPUP_INSTALL_SCRIPT", "content": oversizedContent])
+        XCTAssertNotNil(installOver["error"], "POPUP_INSTALL_SCRIPT 入口必须最前置拦截超限正文")
+
+        let pageUpdateOver = try await sendDict(host, ["name": "PAGE_UPDATE", "content": oversizedContent])
+        XCTAssertNotNil(pageUpdateOver["error"], "PAGE_UPDATE 入口必须最前置拦截超限正文")
+        XCTAssertTrue(audit.snapshot().isEmpty, "入口前置拦截时绝不应发起远程拉取")
+
+        // 2. 安装第 1 个脚本并验证远程依赖与远程更新分别透传 maxDependencyBytes(96) 与 maxScriptBytes(300)
+        let scriptA = """
+        // ==UserScript==
+        // @name Alpha
+        // @version 1.0
+        // @match https://example.com/*
+        // @require https://cdn.example.invalid/small-dep.js
+        // @require https://cdn.example.invalid/too-large-dep.js
+        // @downloadURL https://cdn.example.invalid/update.user.js
+        // ==/UserScript==
+        /*A*/
+        """
+        let installA = try await sendDict(host, ["name": "POPUP_INSTALL_SCRIPT", "content": scriptA])
+        XCTAssertEqual(installA["success"] as? Bool, true)
+
+        let req = try await sendDict(host, ["name": "REQ_USERSCRIPTS", "url": "https://example.com/p", "isTop": true])
+        let jsList = try XCTUnwrap((req["files"] as? [String: Any])?["js"] as? [[String: Any]])
+        XCTAssertEqual(jsList.count, 1)
+        let code = try XCTUnwrap(jsList[0]["code"] as? String)
+        XCTAssertTrue(code.contains("/*SMALL_DEP*/"))
+
+        let checkUpdates = try await sendDict(host, ["name": "POPUP_CHECK_UPDATES"])
+        XCTAssertEqual((checkUpdates["updates"] as? [[String: Any]])?.count, 1)
+
+        let calls = audit.snapshot()
+        XCTAssertEqual(calls.first(where: { $0.url.hasSuffix("/small-dep.js") })?.maxBytes, 96, "远程依赖必须透传 maxDependencyBytes")
+        XCTAssertEqual(calls.first(where: { $0.url.hasSuffix("/too-large-dep.js") })?.maxBytes, 96)
+        XCTAssertEqual(calls.first(where: { $0.url.hasSuffix("/update.user.js") })?.maxBytes, 300, "远端脚本更新必须透传 maxScriptBytes")
+
+        // 3. 目录脚本总数上限（maxScriptCount == 2）与目录总大小上限（maxTotalScriptsBytes == 420）
+        let scriptB = """
+        // ==UserScript==
+        // @name Beta
+        // @match https://example.com/*
+        // ==/UserScript==
+        /*B*/
+        """
+        let installB = try await sendDict(host, ["name": "POPUP_INSTALL_SCRIPT", "content": scriptB])
+        XCTAssertEqual(installB["success"] as? Bool, true)
+
+        // 第 3 个脚本突破 maxScriptCount == 2，必须拒绝
+        let scriptC = """
+        // ==UserScript==
+        // @name Gamma
+        // @match https://example.com/*
+        // ==/UserScript==
+        /*C*/
+        """
+        let installC = try await sendDict(host, ["name": "POPUP_INSTALL_SCRIPT", "content": scriptC])
+        XCTAssertNotNil(installC["error"], "新增脚本突破 maxScriptCount 时必须拒绝")
+        XCTAssertEqual(try host.loadAllScripts().count, 2)
+
+        // 覆盖既有脚本 Beta 若体积膨胀突破 maxTotalScriptsBytes(420) 也必须拒绝，且保留旧内容
+        let expandedB = """
+        // ==UserScript==
+        // @name Beta
+        // @match https://example.com/*
+        // ==/UserScript==
+        """ + "\n" + String(repeating: "b", count: 160)
+        XCTAssertLessThanOrEqual(expandedB.utf8.count, 300)
+        let saveExpandedB = try await sendDict(host, [
+            "name": "PAGE_SAVE",
+            "item": ["name": "Beta", "filename": "Beta.user.js", "type": "js", "temp": false],
+            "content": expandedB,
+        ])
+        XCTAssertNotNil(saveExpandedB["error"], "覆盖脚本导致目录总字节数超过 maxTotalScriptsBytes 时必须拒绝")
+        let intactB = try XCTUnwrap((try host.loadAllScripts()).first(where: { $0.filename == "Beta.user.js" }))
+        XCTAssertTrue(intactB.content.contains("/*B*/"))
+    }
+
+    func testLocalRequireAndResourceRejectsSymlinkEscapeOversizedSymlinkAndNonRegularFiles() async throws {
+        let wsRoot = tempRoot.appendingPathComponent("ws-local-dep-sec", isDirectory: true)
+        let outsideSecret = tempRoot.appendingPathComponent("outside-secret.js")
+        try Data("window.__outsideSecret = true;".utf8).write(to: outsideSecret)
+
+        let host = UserscriptsNativeHost(
+            workspaceRoot: wsRoot,
+            maxDependencyBytes: 64
+        )
+        let dir = try host.currentScriptsDirectory()
+
+        // 1. 目录内合法文件 + 指向目录内合法文件的符号链接
+        let insideOK = dir.appendingPathComponent("inside-ok.js")
+        try Data("/*INSIDE_OK*/".utf8).write(to: insideOK)
+        let symlinkInsideOK = dir.appendingPathComponent("link-ok.js")
+        try FileManager.default.createSymbolicLink(at: symlinkInsideOK, withDestinationURL: insideOK)
+
+        // 2. 指向目录内超限文件的符号链接（必须解析后校验真实文件大小并拒绝）
+        let insideBig = dir.appendingPathComponent("inside-big.js")
+        try Data(String(repeating: "B", count: 200).utf8).write(to: insideBig)
+        let symlinkInsideBig = dir.appendingPathComponent("link-big.js")
+        try FileManager.default.createSymbolicLink(at: symlinkInsideBig, withDestinationURL: insideBig)
+
+        // 3. 指向目录外文件的符号链接逃逸（必须拒绝）
+        let symlinkEscape = dir.appendingPathComponent("link-escape.js")
+        try FileManager.default.createSymbolicLink(at: symlinkEscape, withDestinationURL: outsideSecret)
+
+        // 4. 非普通文件：子目录与 FIFO 命名管道（强校验 isRegularFile，绝不能阻塞挂死）
+        let subDir = dir.appendingPathComponent("subdir-as-dep.js")
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+        let fifoPath = dir.appendingPathComponent("pipe-dep.js").path
+        XCTAssertEqual(Darwin.mkfifo(fifoPath, 0o600), 0)
+
+        let script = """
+        // ==UserScript==
+        // @name LocalDepSec
+        // @match https://example.com/*
+        // @require link-ok.js
+        // @require link-big.js
+        // @require link-escape.js
+        // @require subdir-as-dep.js
+        // @require pipe-dep.js
+        // @require javascript:alert(1)
+        // @resource escapeRes link-escape.js
+        // @resource bigRes link-big.js
+        // ==/UserScript==
+        /*MAIN*/
+        """
+        try Data(script.utf8).write(to: dir.appendingPathComponent("LocalDepSec.user.js"))
+
+        let started = Date()
+        let req = try await sendDict(host, ["name": "REQ_USERSCRIPTS", "url": "https://example.com/page", "isTop": true])
+        XCTAssertLessThan(Date().timeIntervalSince(started), 3.0, "遇到 FIFO 命名管道本地依赖时绝不可阻塞挂死")
+
+        let jsList = try XCTUnwrap((req["files"] as? [String: Any])?["js"] as? [[String: Any]])
+        XCTAssertEqual(jsList.count, 1)
+        let code = try XCTUnwrap(jsList[0]["code"] as? String)
+        XCTAssertTrue(code.contains("/*INSIDE_OK*/"), "指向目录内合法小文件的符号链接应正常读取")
+        XCTAssertFalse(code.contains(String(repeating: "B", count: 64)), "指向目录内超限文件的符号链接必须被拒绝")
+        XCTAssertFalse(code.contains("__outsideSecret"), "指向目录外的符号链接绝不可被本地 @require 读取")
+
+        let resources = try XCTUnwrap((jsList[0]["scriptObject"] as? [String: Any])?["resources"] as? [String: String])
+        XCTAssertFalse(resources["escapeRes"]?.contains("__outsideSecret") == true, "目录外符号链接绝不可通过 @resource 泄露")
+        XCTAssertNil(resources["bigRes"], "超限本地 @resource 必须被拒绝")
+
+        // javascript: 伪协议作为 @downloadURL 必须被 PAGE_UPDATE 拒绝
+        let jsSchemeUpdate = """
+        // ==UserScript==
+        // @name JSScheme
+        // @version 1.0
+        // @match https://example.com/*
+        // @downloadURL javascript:alert(1)
+        // ==/UserScript==
+        console.log(1);
+        """
+        let jsSchemeResp = try await sendDict(host, ["name": "PAGE_UPDATE", "content": jsSchemeUpdate])
+        XCTAssertNotNil(jsSchemeResp["error"], "PAGE_UPDATE 必须拒绝 javascript: 伪协议")
+    }
+
+    func testPopupMatchesAndBadgeCountRunOutsideStoreLock() async throws {
+        let wsRoot = tempRoot.appendingPathComponent("ws-popup-unlocked", isDirectory: true)
+        let host = UserscriptsNativeHost(workspaceRoot: wsRoot)
+        let dir = try host.currentScriptsDirectory()
+
+        // 构造一个带慢回溯正则的脚本，使匹配阶段消耗约 100ms，用于实证锁已提前释放
+        let slowScript = """
+        // ==UserScript==
+        // @name SlowMatcher
+        // @include /^https:\\/\\/slow\\.example\\/(a+)+$/
+        // ==/UserScript==
+        console.log("slow");
+        """
+        let fastScript = """
+        // ==UserScript==
+        // @name FastMatcher
+        // @match https://slow.example/*
+        // ==/UserScript==
+        console.log("fast");
+        """
+        try Data(slowScript.utf8).write(to: dir.appendingPathComponent("SlowMatcher.user.js"))
+        try Data(fastScript.utf8).write(to: dir.appendingPathComponent("FastMatcher.user.js"))
+
+        // 预热脚本缓存，确保 POPUP_MATCHES / POPUP_BADGE_COUNT 在锁内快照极快完成
+        _ = try host.loadAllScripts()
+
+        let hostileURL = "https://slow.example/" + String(repeating: "a", count: 8_000) + "!"
+
+        // 并发在 POPUP_MATCHES 与 POPUP_BADGE_COUNT 执行期间尝试获取 store.withLock，验证锁不被匹配耗时长时间阻塞
+        let lockWaitSamples: [TimeInterval] = try await withThrowingTaskGroup(of: [TimeInterval].self) { group in
+            group.addTask {
+                let matchesResp = await host.handleMessage([
+                    "name": "POPUP_MATCHES",
+                    "url": hostileURL,
+                    "frameUrls": [],
+                ]) as? [String: Any]
+                let matches = matchesResp?["matches"] as? [[String: Any]] ?? []
+                XCTAssertEqual(matches.count, 1)
+                XCTAssertEqual(matches.first?["filename"] as? String, "FastMatcher.user.js")
+
+                let badgeResp = await host.handleMessage([
+                    "name": "POPUP_BADGE_COUNT",
+                    "url": hostileURL,
+                    "frameUrls": [],
+                ]) as? [String: Any]
+                XCTAssertEqual(badgeResp?["count"] as? Int, 1)
+                return []
+            }
+            group.addTask {
+                var durations: [TimeInterval] = []
+                for _ in 0..<6 {
+                    try await Task.sleep(nanoseconds: 25_000_000)
+                    let t0 = Date()
+                    _ = try host.store.withLock { () -> Int in 1 }
+                    durations.append(Date().timeIntervalSince(t0))
+                }
+                return durations
+            }
+            var collected: [TimeInterval] = []
+            for try await part in group {
+                collected.append(contentsOf: part)
+            }
+            return collected
+        }
+
+        let maxLockWait = lockWaitSamples.max() ?? 0
+        XCTAssertLessThan(maxLockWait, 0.08, "POPUP_MATCHES / POPUP_BADGE_COUNT 必须在锁外执行匹配，不应持锁阻塞 store.withLock（实测最大等待：\(maxLockWait)s）")
     }
 }

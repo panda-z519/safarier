@@ -117,6 +117,40 @@ final class SubscriptionParserTests: XCTestCase {
         XCTAssertEqual(nodes[1].serverPort, 1081)
     }
 
+    /// The server is the one in front of the path or name, and a line with two possible servers is an error, not a guess.
+    func testTextBehindTheServerNeverReplacesIt() throws {
+        for line in ["socks5://alice:secret@proxy.example:1080/x@other.example:2", "socks5://alice:secret@proxy.example:1080#x@other.example:2"] {
+            let node = try SubscriptionParser.parseLine(line)
+            XCTAssertEqual([node.server, node.username, node.password], ["proxy.example", "alice", "secret"], line)
+        }
+        let ss = try SubscriptionParser.parseLine("ss://aes-128-gcm:secret@s.example:8388/x@other.example:2#n")
+        XCTAssertEqual([ss.server, ss.password], ["s.example", "secret"])
+        XCTAssertEqual(try SubscriptionParser.parseLine("socks5://192.0.2.1:1080#HK@node.example:1").server, "192.0.2.1")
+
+        for line in ["socks5://alice:1080#secret@proxy.example:1080", "socks5://alice:1080/secret@proxy.example:1080",
+                     "socks5://alice:1080?secret@192.0.2.1:1080"] {
+            XCTAssertThrowsError(try SubscriptionParser.parseLine(line), line) {
+                guard case .invalidLine = $0 as? SubscriptionParseError else { return XCTFail("\(line): \($0)") }
+            }
+        }
+    }
+
+    func testPortAndAddressSyntaxIsStrict() {
+        for server in ["proxy.example:+80", "[not-an-address]:80", "[proxy.example]:80", "pro/xy:80", "a b:80"] {
+            XCTAssertThrowsError(try SubscriptionParser.parseLine("socks5://alice:secret@\(server)"), server)
+            XCTAssertThrowsError(try SubscriptionParser.parseLine("ss://aes-128-gcm:secret@\(server)"), server)
+        }
+    }
+
+    /// The name of a skipped protocol is shown after the import.
+    func testSkippedProtocolNameNeverContainsTheTextInFrontOfIt() throws {
+        let result = try SubscriptionParser.parseResult(
+            "socks5://192.0.2.1:1080\nalice:secret@192.0.2.2:80 https://x.example\nHK secret vless://x\n\u{5269}\u{4F59}\u{FF1A}://y"
+        )
+        XCTAssertEqual(result.nodes.count, 1)
+        XCTAssertEqual(result.skippedSchemes, ["https": 1, "?": 2])
+    }
+
     func testMalformedSOCKSEndpointsAreRejected() {
         for authority in ["example.com", "example.com:0", "example.com:65536", "example.com:noport",
                           "user:pass@2001:db8::1:1080", "user:pass@bad host:1080", "!!!notbase64"] {
@@ -531,6 +565,52 @@ final class SubscriptionParserTests: XCTestCase {
     func testUnsupportedSchemeStillReported() {
         XCTAssertThrowsError(try SubscriptionParser.parseLine("hysteria2://pw@h.example:443#x")) {
             XCTAssertEqual($0 as? SubscriptionParseError, .unsupportedScheme("hysteria2"))
+        }
+    }
+
+    func testDisplayableSchemeNeverEchoesPasswordContainingSchemeSeparator() throws {
+        for line in [
+            "alice:hunter2://evil@proxy.example:1080",
+            "user:p@ss://host:1080",
+            "192.0.2.1:1080:alice:secret://x",
+            String(repeating: "a", count: 17) + "://host:1080",
+            "123proto://host:1080",
+        ] {
+            XCTAssertThrowsError(try SubscriptionParser.parseLine(line), line) { error in
+                XCTAssertEqual(error as? SubscriptionParseError, .unsupportedScheme("?"), line)
+            }
+        }
+        let result = try SubscriptionParser.parseResult(
+            "socks5://192.0.2.1:1080\nalice:hunter2://evil@proxy.example:1080\nuser:p@ss://host:1080"
+        )
+        XCTAssertEqual(result.nodes.count, 1)
+        XCTAssertEqual(result.skippedSchemes, ["?": 2])
+    }
+
+    func testBracketedHostRejectsNonIPv6Literals() throws {
+        for server in ["[192.0.2.1]:1080", "[fe80::1%]:1080", "[fe80::1%bad zone]:1080", "[fe80::1%en0/1]:1080"] {
+            XCTAssertThrowsError(try SubscriptionParser.parseLine("socks5://alice:secret@\(server)"), server)
+            XCTAssertThrowsError(try SubscriptionParser.parseLine("ss://aes-128-gcm:secret@\(server)"), server)
+        }
+        let zoned = try SubscriptionParser.parseLine("socks5://[fe80::1%en0]:1080#link-local")
+        XCTAssertEqual(zoned.server, "fe80::1%en0")
+        XCTAssertEqual(zoned.serverPort, 1080)
+    }
+
+    func testSchemelessCredentialLinesNeverEchoPrefixAsUnsupportedScheme() {
+        for line in [
+            "hunter2:secret@192.0.2.1:1080",
+            "alice:password123@proxy.example:1080",
+            "mailto:alice@example.com",
+        ] {
+            XCTAssertThrowsError(try SubscriptionParser.parseLine(line), line) { error in
+                XCTAssertEqual(error as? SubscriptionParseError, .invalidLine(line), line)
+            }
+        }
+        // 混合订阅首行出现无 `://` 凭据行必须直接按 invalidLine 报错，不得被当作 unsupportedScheme 跳过并回显前缀。
+        let mixed = "hunter2:secret@192.0.2.1:1080\nsocks5://192.0.2.1:1080"
+        XCTAssertThrowsError(try SubscriptionParser.parseResult(mixed)) { error in
+            XCTAssertEqual(error as? SubscriptionParseError, .invalidLine("hunter2:secret@192.0.2.1:1080"))
         }
     }
 }

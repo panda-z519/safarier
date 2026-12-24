@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// 串行化异步更新任务（`POPUP_UPDATE_SINGLE` / `POPUP_UPDATE_ALL`），防止并发更新竞态且不在 `await` 期间持锁。
@@ -99,10 +100,57 @@ public struct UserscriptInstallPreview: Equatable, Sendable {
     }
 }
 
+/// 限制远程 `@require` / `@resource` 依赖下载并发数与等待队列长度，防止多标签或大脚本触发无界并发风暴。
+internal actor UserscriptsConcurrencyLimiter {
+    private var maxConcurrent: Int
+    private var maxPending: Int
+    private var activeCount = 0
+    private var waiters: [CheckedContinuation<Bool, Never>] = []
+
+    init(maxConcurrent: Int = 6, maxPending: Int = 128) {
+        self.maxConcurrent = max(1, maxConcurrent)
+        self.maxPending = max(0, maxPending)
+    }
+
+    func acquire() async -> Bool {
+        if activeCount < maxConcurrent {
+            activeCount += 1
+            return true
+        }
+        guard waiters.count < maxPending else {
+            return false
+        }
+        return await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func release() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.resume(returning: true)
+        } else {
+            activeCount = max(0, activeCount - 1)
+        }
+    }
+
+    /// 在并发许可保护下执行异步操作；超过最大等待队列上限时返回 `nil`，正常完成或抛错均保证成对释放许可。
+    nonisolated func withPermit<T>(_ operation: () async throws -> T) async rethrows -> T? {
+        guard await acquire() else { return nil }
+        do {
+            let value = try await operation()
+            await release()
+            return value
+        } catch {
+            await release()
+            throw error
+        }
+    }
+}
+
 /// Userscripts 原生消息宿主引擎：通过苹果公开 `WKWebExtensionControllerDelegate` 原生消息通道，
 /// 为 Userscripts 扩展提供完整的脚本目录管理、匹配注入、编辑保存、安装与更新能力。
 public final class UserscriptsNativeHost: @unchecked Sendable {
     public typealias RemoteTextFetcher = @Sendable (URL) async throws -> String
+    public typealias BoundedRemoteTextFetcher = @Sendable (URL, Int) async throws -> String
     public typealias OpenDirectoryHandler = @Sendable (URL) -> Bool
     public typealias ChooseDirectoryHandler = @Sendable (URL) async -> URL?
 
@@ -134,8 +182,10 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
     /// 可选绑定的浏览器环境 ID：非空时按该环境的独立策略与开关隔离读写；为空时按全局配置读写。
     public let profileID: UUID?
     internal let store: UserscriptsStore
+    internal let maxConcurrentDependencyDownloads: Int
+    internal let dependencyDownloadLimiter: UserscriptsConcurrencyLimiter
     private let updateGate = UserscriptsAsyncGate()
-    private let remoteFetcher: RemoteTextFetcher?
+    private let remoteFetcher: BoundedRemoteTextFetcher?
     private let openDirectoryHandler: OpenDirectoryHandler?
     private let chooseDirectoryHandler: ChooseDirectoryHandler?
 
@@ -155,7 +205,14 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         fileManager: FileManager = .default,
         remoteFetcher: RemoteTextFetcher? = nil,
         openDirectoryHandler: OpenDirectoryHandler? = nil,
-        chooseDirectoryHandler: ChooseDirectoryHandler? = nil
+        chooseDirectoryHandler: ChooseDirectoryHandler? = nil,
+        maxConcurrentDependencyDownloads: Int = 6,
+        maxPendingDependencyDownloads: Int = 128,
+        maxScriptBytes: Int = 5 * 1024 * 1024,
+        maxDependencyBytes: Int = 2 * 1024 * 1024,
+        maxScriptCount: Int = 500,
+        maxTotalScriptsBytes: Int = 100 * 1024 * 1024,
+        boundedRemoteFetcher: BoundedRemoteTextFetcher? = nil
     ) {
         let resolvedHome: URL
         if let homeDirectory {
@@ -165,9 +222,29 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         } else {
             resolvedHome = fileManager.homeDirectoryForCurrentUser
         }
+        let clampedConcurrency = max(1, maxConcurrentDependencyDownloads)
         self.profileID = profileID
-        self.store = UserscriptsStore(workspaceRoot: workspaceRoot, homeDirectory: resolvedHome, fileManager: fileManager)
-        self.remoteFetcher = remoteFetcher
+        self.store = UserscriptsStore(
+            workspaceRoot: workspaceRoot,
+            homeDirectory: resolvedHome,
+            fileManager: fileManager,
+            maxScriptBytes: maxScriptBytes,
+            maxDependencyBytes: maxDependencyBytes,
+            maxScriptCount: maxScriptCount,
+            maxTotalScriptsBytes: maxTotalScriptsBytes
+        )
+        self.maxConcurrentDependencyDownloads = clampedConcurrency
+        self.dependencyDownloadLimiter = UserscriptsConcurrencyLimiter(
+            maxConcurrent: clampedConcurrency,
+            maxPending: maxPendingDependencyDownloads
+        )
+        if let boundedRemoteFetcher {
+            self.remoteFetcher = boundedRemoteFetcher
+        } else if let remoteFetcher {
+            self.remoteFetcher = { url, _ in try await remoteFetcher(url) }
+        } else {
+            self.remoteFetcher = nil
+        }
         self.openDirectoryHandler = openDirectoryHandler
         self.chooseDirectoryHandler = chooseDirectoryHandler
     }
@@ -673,7 +750,7 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
             let blacklist = settings.effectiveBlacklist(for: profileID)
             var jsFiles: [UserscriptInjectableJSPayload] = [], cssFiles: [UserscriptInjectableCSSPayload] = [], menuFiles: [UserscriptInjectableJSPayload] = []
             for script in scripts where !script.isRequestRule && settings.isScriptEnabled(script.filename, for: profileID, nativeState: nativeState) {
-                guard UserscriptMatcher.matches(script: script, urlString: urlString, isTopFrame: isTop, blacklist: blacklist) else { continue }
+                guard UserScriptMatcher.matches(script: script, urlString: urlString, isTopFrame: isTop, blacklist: blacklist) else { continue }
                 if script.type == "css" {
                     cssFiles.append(.init(name: script.name, filename: script.filename, code: script.content, weight: script.weight))
                 } else {
@@ -701,18 +778,27 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
     }
 
     private func handlePopupMatches(urlString: String, frameUrls: [String]) -> [String: Any] {
-        do { return ["matches": UserscriptParser.encodeJSON(try store.withLock { try matchedPopupItemsUnlocked(urlString: urlString, frameUrls: frameUrls) })] }
-        catch { return ["error": "Failed to match userscripts: \(error.localizedDescription)"] }
+        do {
+            // 先在锁内快速快照必要元数据与脚本列表，释放锁后再执行正则/URL 匹配，避免慢匹配阻塞全局文件锁。
+            let snapshot = try loadPopupMatchSnapshot(skipScriptsWhenInactive: false)
+            let items = matchedPopupItems(snapshot: snapshot, urlString: urlString, frameUrls: frameUrls)
+            return ["matches": UserscriptParser.encodeJSON(items)]
+        } catch {
+            return ["error": "Failed to match userscripts: \(error.localizedDescription)"]
+        }
     }
 
     private func handlePopupBadgeCount(urlString: String, frameUrls: [String]) -> [String: Any] {
         do {
-            let count = try store.withLock { () -> Int in
-                (try store.loadSettingsStrictUnlocked()).effectiveIsActive(for: profileID)
-                    ? try matchedPopupItemsUnlocked(urlString: urlString, frameUrls: frameUrls).filter { !$0.disabled }.count : 0
-            }
+            let snapshot = try loadPopupMatchSnapshot(skipScriptsWhenInactive: true)
+            guard snapshot.isActive else { return ["count": 0] }
+            let count = matchedPopupItems(snapshot: snapshot, urlString: urlString, frameUrls: frameUrls)
+                .filter { !$0.disabled }
+                .count
             return ["count": count]
-        } catch { return ["error": "Failed to count userscripts: \(error.localizedDescription)"] }
+        } catch {
+            return ["error": "Failed to count userscripts: \(error.localizedDescription)"]
+        }
     }
 
     // MARK: - 配置与脚本编辑/安装消息处理
@@ -775,6 +861,9 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         guard let item = payload["item"] as? [String: Any], let content = payload["content"] as? String else {
             return ["error": "Missing item or content"]
         }
+        guard content.utf8.count <= store.maxScriptBytes else {
+            return ["error": "Userscript exceeds maximum allowed size"]
+        }
         let itemType = (item["type"] as? String)?.lowercased() == "css" ? "css" : "js"
         let isTemp = item["temp"] as? Bool ?? false
         let oldFilename = item["filename"] as? String
@@ -835,6 +924,9 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
     }
 
     private func handlePopupInstallCheck(content: String) -> [String: Any] {
+        guard content.utf8.count <= store.maxScriptBytes else {
+            return ["error": "Userscript exceeds maximum allowed size"]
+        }
         let isCSS = UserscriptParser.detectIsCSS(content)
         let info = UserscriptParser.parseMetadataSummary(from: content, isCSS: isCSS)
         guard !info.metadata.isEmpty, let name = info.name else { return ["error": "Invalid userscript metadata"] }
@@ -849,6 +941,9 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
     }
 
     private func handlePopupInstallScript(content: String) -> [String: Any] {
+        guard content.utf8.count <= store.maxScriptBytes else {
+            return ["error": "Userscript exceeds maximum allowed size"]
+        }
         let isCSS = UserscriptParser.detectIsCSS(content)
         let scriptType = isCSS ? "css" : "js"
         let info = UserscriptParser.parseMetadataSummary(from: content, isCSS: isCSS)
@@ -892,13 +987,15 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
     private func handleCheckUpdates() async -> [String: Any] {
         guard let remoteFetcher else { return ["updates": [Any]()] }
         do {
+            let maxBytes = store.maxScriptBytes
             var updates: [UserscriptUpdateEntryPayload] = []
             for script in try store.loadAllScripts() where script.canUpdate {
                 guard let urlStr = script.updateURL ?? script.downloadURL,
                       let url = UserscriptParser.validatedRemoteHTTPURL(urlStr),
-                      let text = try? await remoteFetcher(url) else { continue }
+                      let text = try? await remoteFetcher(url, maxBytes),
+                      text.utf8.count <= maxBytes else { continue }
                 let remote = UserscriptParser.parseMetadataSummary(from: text, isCSS: script.type == "css")
-                if !remote.version.isEmpty, ExtensionVersion.isNewer(remote.version, than: script.version) {
+                if !remote.version.isEmpty, UserScriptVersion.isNewer(remote.version, than: script.version) {
                     updates.append(.init(filename: script.filename, name: script.name, url: urlStr, version: remote.version))
                 }
             }
@@ -916,6 +1013,7 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         guard let remoteFetcher else { return ["error": "Remote script updates are unavailable in isolated network mode"] }
         let (response, didWrite): ([String: Any], Bool) = await updateGate.withPermit {
             do {
+                let maxBytes = store.maxScriptBytes
                 let snapshot: (filename: String, type: String, version: String, sourceURL: URL)? = try store.withLock {
                     guard let target = (try store.loadAllScriptsUnlocked()).first(where: { $0.filename == filename }),
                           let url = UserscriptParser.validatedRemoteHTTPURL(target.downloadURL ?? target.updateURL) else { return nil }
@@ -924,23 +1022,40 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
                 guard let snap = snapshot else {
                     return (["error": "Valid HTTP(S) update URL not found for \(filename)"], false)
                 }
-                let text = try await remoteFetcher(snap.sourceURL)
+                let text = try await remoteFetcher(snap.sourceURL, maxBytes)
+                guard text.utf8.count <= maxBytes else {
+                    return (["error": "Downloaded script exceeds maximum allowed size"], false)
+                }
                 let remote = UserscriptParser.parseMetadataSummary(from: text, isCSS: snap.type == "css")
                 if remote.name == nil {
                     return (["error": "Downloaded update is missing valid userscript metadata"], false)
                 }
-                if !snap.version.isEmpty && (remote.version.isEmpty || ExtensionVersion.compare(remote.version, snap.version) == .orderedAscending) {
+                if !snap.version.isEmpty && (remote.version.isEmpty || UserScriptVersion.compare(remote.version, snap.version) == .orderedAscending) {
                     return (["error": "Remote version is older than or incompatible with installed version \(snap.version)"], false)
                 }
-                return try store.withLock {
-                    switch try commitUpdateUnlocked(filename: snap.filename, content: text, remoteVersion: remote.version, fallbackVersion: snap.version, rejectDowngrade: true) {
-                    case .error(let err):
-                        return (["error": err], false)
-                    case .unchanged:
-                        return (["items": UserscriptParser.encodeJSON(try matchedPopupItemsUnlocked(urlString: urlString, frameUrls: frameUrls))], false)
-                    case .updated:
-                        return (["items": UserscriptParser.encodeJSON(try matchedPopupItemsUnlocked(urlString: urlString, frameUrls: frameUrls))], true)
+                let (commitOutcome, popupSnapshot): (CommitUpdateOutcome, PopupMatchSnapshot?) = try store.withLock {
+                    let outcome = try commitUpdateUnlocked(
+                        filename: snap.filename,
+                        content: text,
+                        remoteVersion: remote.version,
+                        fallbackVersion: snap.version,
+                        rejectDowngrade: true
+                    )
+                    if case .error = outcome {
+                        return (outcome, nil)
                     }
+                    let matchSnapshot = try loadPopupMatchSnapshotUnlocked(skipScriptsWhenInactive: false)
+                    return (outcome, matchSnapshot)
+                }
+                switch commitOutcome {
+                case .error(let err):
+                    return (["error": err], false)
+                case .unchanged:
+                    let items = popupSnapshot.map { matchedPopupItems(snapshot: $0, urlString: urlString, frameUrls: frameUrls) } ?? []
+                    return (["items": UserscriptParser.encodeJSON(items)], false)
+                case .updated:
+                    let items = popupSnapshot.map { matchedPopupItems(snapshot: $0, urlString: urlString, frameUrls: frameUrls) } ?? []
+                    return (["items": UserscriptParser.encodeJSON(items)], true)
                 }
             } catch {
                 return (["error": "Failed to update script: \(error.localizedDescription)"], false)
@@ -956,14 +1071,19 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         guard let remoteFetcher else { return ["updates": [Any]()] }
         let (response, didWriteAny): ([String: Any], Bool) = await updateGate.withPermit {
             do {
+                let maxBytes = store.maxScriptBytes
                 var remaining: [UserscriptUpdateEntryPayload] = []
                 var wroteAny = false
                 for script in try store.loadAllScripts() where script.canUpdate {
                     guard let urlStr = script.downloadURL ?? script.updateURL, let url = UserscriptParser.validatedRemoteHTTPURL(urlStr) else { continue }
                     do {
-                        let text = try await remoteFetcher(url)
+                        let text = try await remoteFetcher(url, maxBytes)
+                        guard text.utf8.count <= maxBytes else {
+                            remaining.append(.init(filename: script.filename, name: script.name, url: urlStr, version: nil))
+                            continue
+                        }
                         let remote = UserscriptParser.parseMetadataSummary(from: text, isCSS: script.type == "css")
-                        guard remote.name != nil, !remote.version.isEmpty, ExtensionVersion.isNewer(remote.version, than: script.version) else { continue }
+                        guard remote.name != nil, !remote.version.isEmpty, UserScriptVersion.isNewer(remote.version, than: script.version) else { continue }
                         let outcome = try store.withLock {
                             try commitUpdateUnlocked(filename: script.filename, content: text, remoteVersion: remote.version, fallbackVersion: script.version, rejectDowngrade: false)
                         }
@@ -991,10 +1111,10 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         let targetURL = try store.validatedChildURL(filename: filename, in: dir)
         guard store.fileManager.fileExists(atPath: targetURL.path) else { return .error("Script no longer exists: \(filename)") }
         let localVer = currentOnDiskVersionUnlocked(at: targetURL, filename: filename, fallback: fallbackVersion)
-        if !localVer.isEmpty, remoteVersion.isEmpty || ExtensionVersion.compare(remoteVersion, localVer) == .orderedAscending {
+        if !localVer.isEmpty, remoteVersion.isEmpty || UserScriptVersion.compare(remoteVersion, localVer) == .orderedAscending {
             return rejectDowngrade ? .error("Remote version is older than current installed version \(localVer)") : .unchanged
         }
-        if localVer.isEmpty || ExtensionVersion.isNewer(remoteVersion, than: localVer) {
+        if localVer.isEmpty || UserScriptVersion.isNewer(remoteVersion, than: localVer) {
             try store.writeScriptAtomicallyUnlocked(content, to: targetURL, in: dir)
             return .updated
         }
@@ -1002,6 +1122,9 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
     }
 
     private func handlePageUpdate(content: String) async -> [String: Any] {
+        guard content.utf8.count <= store.maxScriptBytes else {
+            return ["error": "Userscript exceeds maximum allowed size"]
+        }
         guard let remoteFetcher else { return ["error": "Remote script updates are unavailable in isolated network mode"] }
         let isCSS = UserscriptParser.detectIsCSS(content)
         let local = UserscriptParser.parseMetadataSummary(from: content, isCSS: isCSS)
@@ -1010,10 +1133,14 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
             return ["error": "Only http:// and https:// update URLs are allowed"]
         }
         do {
-            let text = try await remoteFetcher(remoteURL)
+            let maxBytes = store.maxScriptBytes
+            let text = try await remoteFetcher(remoteURL, maxBytes)
+            guard text.utf8.count <= maxBytes else {
+                return ["error": "Downloaded script exceeds maximum allowed size"]
+            }
             let remote = UserscriptParser.parseMetadataSummary(from: text, isCSS: isCSS)
             guard remote.name != nil else { return ["error": "Downloaded update is missing valid userscript metadata"] }
-            if !remote.version.isEmpty, !local.version.isEmpty, !ExtensionVersion.isNewer(remote.version, than: local.version) {
+            if !remote.version.isEmpty, !local.version.isEmpty, !UserScriptVersion.isNewer(remote.version, than: local.version) {
                 return ["info": "Script is already up to date"]
             }
             return ["content": text]
@@ -1021,6 +1148,13 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
     }
 
     // MARK: - 内部辅助方法
+
+    private struct PopupMatchSnapshot {
+        let isActive: Bool
+        let settings: UserscriptsHostSettings
+        let nativeState: NativeSafariUserscriptsState
+        let scripts: [ParsedUserscriptFile]
+    }
 
     private func loadActiveSnapshot() throws -> (UserscriptsHostSettings, NativeSafariUserscriptsState, URL, [ParsedUserscriptFile]) {
         try store.withLock {
@@ -1032,16 +1166,40 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         }
     }
 
-    private func matchedPopupItemsUnlocked(urlString: String, frameUrls: [String]) throws -> [UserscriptEditorItemPayload] {
+    private func loadPopupMatchSnapshot(skipScriptsWhenInactive: Bool) throws -> PopupMatchSnapshot {
+        try store.withLock {
+            try loadPopupMatchSnapshotUnlocked(skipScriptsWhenInactive: skipScriptsWhenInactive)
+        }
+    }
+
+    private func loadPopupMatchSnapshotUnlocked(skipScriptsWhenInactive: Bool) throws -> PopupMatchSnapshot {
         let settings = try store.loadSettingsStrictUnlocked()
+        let isActive = settings.effectiveIsActive(for: profileID)
+        if skipScriptsWhenInactive && !isActive {
+            return PopupMatchSnapshot(isActive: false, settings: settings, nativeState: .notAvailable, scripts: [])
+        }
         let nativeState = store.readNativeSafariScriptStateUnlocked(settings: settings)
-        let blacklist = settings.effectiveBlacklist(for: profileID)
-        return (try store.loadAllScriptsUnlocked()).compactMap { script in
+        let scripts = try store.loadAllScriptsUnlocked()
+        return PopupMatchSnapshot(isActive: isActive, settings: settings, nativeState: nativeState, scripts: scripts)
+    }
+
+    private func matchedPopupItems(
+        snapshot: PopupMatchSnapshot,
+        urlString: String,
+        frameUrls: [String]
+    ) -> [UserscriptEditorItemPayload] {
+        let blacklist = snapshot.settings.effectiveBlacklist(for: profileID)
+        return snapshot.scripts.compactMap { script in
             guard !script.isRequestRule else { return nil }
-            let top = UserscriptMatcher.matches(script: script, urlString: urlString, isTopFrame: true, blacklist: blacklist)
-            let sub = !top && frameUrls.contains { UserscriptMatcher.matches(script: script, urlString: $0, isTopFrame: false, blacklist: blacklist) }
+            let top = UserScriptMatcher.matches(script: script, urlString: urlString, isTopFrame: true, blacklist: blacklist)
+            let sub = !top && frameUrls.contains { UserScriptMatcher.matches(script: script, urlString: $0, isTopFrame: false, blacklist: blacklist) }
             guard top || sub else { return nil }
-            return UserscriptEditorItemPayload(script, disabled: !settings.isScriptEnabled(script.filename, for: profileID, nativeState: nativeState), includeContent: false, subframe: sub)
+            return UserscriptEditorItemPayload(
+                script,
+                disabled: !snapshot.settings.isScriptEnabled(script.filename, for: profileID, nativeState: snapshot.nativeState),
+                includeContent: false,
+                subframe: sub
+            )
         }
     }
 
@@ -1073,35 +1231,75 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         return preferred
     }
 
+    private enum DependencyLoadResult: Sendable {
+        case loaded(String)
+        case rejected
+        case unavailable
+    }
+
     private func buildInjectableJSObject(for script: ParsedUserscriptFile, in dir: URL) async -> UserscriptInjectableJSPayload {
+        enum DependencyWorkItem: Sendable {
+            case require(Int, String)
+            case resource(String, String)
+        }
         enum LoadedDependency: Sendable {
             case require(Int, String?)
-            case resource(String, String)
+            case resource(String, String?)
+        }
+
+        var workItems: [DependencyWorkItem] = []
+        workItems.reserveCapacity(script.requires.count + script.resources.count)
+        for (index, req) in script.requires.enumerated() {
+            workItems.append(.require(index, req))
+        }
+        for (key, value) in script.resources {
+            workItems.append(.resource(key, value))
         }
 
         var requiresByIndex: [Int: String] = [:]
         var loadedResources: [String: String] = [:]
+        let windowSize = max(1, maxConcurrentDependencyDownloads)
 
         await withTaskGroup(of: LoadedDependency.self) { group in
-            for (index, req) in script.requires.enumerated() {
+            var nextIndex = 0
+
+            func enqueueNext(into group: inout TaskGroup<LoadedDependency>, nextIndex: inout Int) {
+                guard nextIndex < workItems.count else { return }
+                let item = workItems[nextIndex]
+                nextIndex += 1
                 group.addTask {
-                    let loaded = await self.loadRequireCode(req, relativeTo: dir)
-                    return .require(index, loaded)
+                    switch item {
+                    case let .require(index, spec):
+                        if case let .loaded(code) = await self.loadDependencyCode(spec, relativeTo: dir) {
+                            return .require(index, code)
+                        }
+                        return .require(index, nil)
+                    case let .resource(key, spec):
+                        switch await self.loadDependencyCode(spec, relativeTo: dir) {
+                        case let .loaded(content):
+                            return .resource(key, content)
+                        case .rejected:
+                            return .resource(key, nil)
+                        case .unavailable:
+                            // 声明了 SRI 校验和却无法获取时绝不回退原始 URL；普通无校验资源保持兼容回退。
+                            return .resource(key, UserScriptIntegrity.hasSupportedChecksum(in: spec) ? nil : spec)
+                        }
+                    }
                 }
             }
-            for (key, value) in script.resources {
-                group.addTask {
-                    let loaded = await self.loadRequireCode(value, relativeTo: dir) ?? value
-                    return .resource(key, loaded)
-                }
+
+            for _ in 0..<min(windowSize, workItems.count) {
+                enqueueNext(into: &group, nextIndex: &nextIndex)
             }
+
             for await result in group {
                 switch result {
                 case let .require(index, code):
                     if let code { requiresByIndex[index] = code }
                 case let .resource(key, content):
-                    loadedResources[key] = content
+                    if let content { loadedResources[key] = content }
                 }
+                enqueueNext(into: &group, nextIndex: &nextIndex)
             }
         }
 
@@ -1115,18 +1313,112 @@ public final class UserscriptsNativeHost: @unchecked Sendable {
         return UserscriptInjectableJSPayload(script: script, combinedCode: combinedCode, loadedResources: loadedResources)
     }
 
-    private func loadRequireCode(_ spec: String, relativeTo dir: URL) async -> String? {
+    private func loadDependencyCode(_ spec: String, relativeTo dir: URL) async -> DependencyLoadResult {
         let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        if let url = UserscriptParser.validatedRemoteHTTPURL(trimmed) {
-            if let cached = store.readCachedRemoteRequire(for: url) { return cached }
-            guard let remoteFetcher, let fetched = try? await remoteFetcher(url) else { return nil }
-            store.writeCachedRemoteRequire(fetched, for: url)
-            return fetched
+        guard !trimmed.isEmpty else { return .unavailable }
+        let dependencyLimit = store.maxDependencyBytes
+
+        if let rawURL = UserscriptParser.validatedRemoteHTTPURL(trimmed) {
+            if let cached = store.readCachedRemoteRequire(for: rawURL) {
+                return .loaded(cached)
+            }
+            guard let remoteFetcher else { return .unavailable }
+            let fetchURL: URL
+            if rawURL.fragment != nil, var components = URLComponents(url: rawURL, resolvingAgainstBaseURL: false) {
+                components.fragment = nil
+                fetchURL = components.url ?? rawURL
+            } else {
+                fetchURL = rawURL
+            }
+            let permitResult: String?? = await dependencyDownloadLimiter.withPermit {
+                try? await remoteFetcher(fetchURL, dependencyLimit)
+            }
+            guard let fetched = permitResult ?? nil else { return .unavailable }
+            let data = Data(fetched.utf8)
+            guard data.count <= dependencyLimit, UserScriptIntegrity.accepts(data, for: trimmed) else {
+                return .rejected
+            }
+            store.writeCachedRemoteRequire(fetched, for: rawURL)
+            return .loaded(fetched)
         }
-        guard let localURL = try? store.validatedChildURL(filename: trimmed, in: dir),
-              let data = try? Data(contentsOf: localURL) else { return nil }
-        return UserscriptsStore.decodeUTF8StrippingBOM(data)
+
+        let localSpec: String
+        if let hashIndex = trimmed.firstIndex(of: "#") {
+            localSpec = String(trimmed[..<hashIndex])
+        } else {
+            localSpec = trimmed
+        }
+        guard !localSpec.isEmpty,
+              let localURL = try? store.validatedChildURL(filename: localSpec, in: dir) else {
+            return .unavailable
+        }
+        // 先解析符号链接并规范化路径，二次复核仍在脚本目录内，且强校验为常规文件与大小上限，防目录逃逸与 FIFO 阻塞。
+        let canonicalDir = dir.resolvingSymlinksInPath().standardizedFileURL
+        let resolvedURL = localURL.resolvingSymlinksInPath().standardizedFileURL
+        guard FileSystemSecurity.isWithinCanonicalRoot(resolvedURL, root: canonicalDir) else {
+            return .rejected
+        }
+        guard let values = try? resolvedURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true else {
+            return .unavailable
+        }
+        if let fileSize = values.fileSize, fileSize > dependencyLimit {
+            return .rejected
+        }
+        let data: Data
+        switch readBoundedRegularFile(at: resolvedURL, maxBytes: dependencyLimit) {
+        case let .data(readData):
+            data = readData
+        case .exceededLimit:
+            return .rejected
+        case .unavailable:
+            return .unavailable
+        }
+        guard data.count <= dependencyLimit, UserScriptIntegrity.accepts(data, for: trimmed) else {
+            return .rejected
+        }
+        guard let text = UserscriptsStore.decodeUTF8StrippingBOM(data) else { return .unavailable }
+        return .loaded(text)
+    }
+
+    private enum BoundedFileReadResult {
+        case data(Data)
+        case exceededLimit
+        case unavailable
+    }
+
+    /// 以 `O_NONBLOCK` + `O_NOFOLLOW` + `O_CLOEXEC` + `fstat(S_IFREG)` + `FileHandle` 有界读取本地依赖，防范符号链接竞态、FD 泄漏、FIFO/设备节点挂死与 TOCTOU 文件膨胀。
+    private func readBoundedRegularFile(at resolvedURL: URL, maxBytes: Int) -> BoundedFileReadResult {
+        let fd = Darwin.open(resolvedURL.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return .unavailable }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            Darwin.close(fd)
+            return .unavailable
+        }
+        if st.st_size > Int64(maxBytes) {
+            Darwin.close(fd)
+            return .exceededLimit
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        let cap = maxBytes == Int.max ? Int.max : maxBytes + 1
+        var buffer = Data()
+        buffer.reserveCapacity(min(Int(max(0, st.st_size)), maxBytes))
+        while buffer.count < cap {
+            let remaining = cap - buffer.count
+            let chunk: Data?
+            do {
+                chunk = try handle.read(upToCount: remaining)
+            } catch {
+                return .unavailable
+            }
+            guard let chunk, !chunk.isEmpty else { break }
+            buffer.append(chunk)
+        }
+        if buffer.count > maxBytes {
+            return .exceededLimit
+        }
+        return .data(buffer)
     }
 
     private func currentOnDiskVersionUnlocked(at fileURL: URL, filename: String, fallback: String) -> String {

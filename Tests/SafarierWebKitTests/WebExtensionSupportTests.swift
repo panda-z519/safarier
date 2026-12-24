@@ -172,7 +172,7 @@ final class WebExtensionSupportTests: XCTestCase {
             extensionWorkspace: workspace
         )
 
-        // 临时环境验证：hasAccessToPrivateData == true + 稳定标识 + 权限与匹配规则授予
+        // 临时环境验证：hasAccessToPrivateData == true + 3A 随机派生标识 + recordID(for:) 准确反查 + 权限与匹配规则授予
         let ephemeralProfile = Profile(name: "ephemeral-perm", mode: .ephemeral)
         try workspace.enableExtension(record.id, for: ephemeralProfile.id)
         let ephemeralOutput = try factory.make(profile: ephemeralProfile, proxy: nil, processLanguages: [])
@@ -184,8 +184,11 @@ final class WebExtensionSupportTests: XCTestCase {
         XCTAssertEqual(runtime.orderedLoadedContexts.map(\.id), [record.id])
 
         let context = try XCTUnwrap(runtime.context(for: record.id))
+        XCTAssertEqual(runtime.identityPolicy, .ephemeralRandom)
         XCTAssertEqual(runtime.recordID(for: context), record.id)
-        XCTAssertEqual(context.uniqueIdentifier, record.id.uuidString)
+        XCTAssertEqual(runtime.recordID(forUniqueIdentifier: context.uniqueIdentifier), record.id)
+        XCTAssertNotNil(UUID(uuidString: context.uniqueIdentifier))
+        XCTAssertNotEqual(context.uniqueIdentifier, record.id.uuidString, "临时无痕环境应使用随机派生 uniqueIdentifier")
         XCTAssertTrue(context.hasAccessToPrivateData)
 
         let ext = context.webExtension
@@ -1072,6 +1075,598 @@ final class WebExtensionSupportTests: XCTestCase {
         )
         XCTAssertEqual(context.permissionStatus(for: allowedPattern), .grantedExplicitly)
         XCTAssertNotEqual(context.permissionStatus(for: externalPattern), .grantedExplicitly)
+    }
+
+    // MARK: - 3A 渐进派生 uniqueIdentifier 与 recordID(for:) 跨轨道契约
+
+    func testProgressiveUniqueIdentifierDerivationAndRecordIDLookupAcrossAllThreeModes() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let root = try makeTempDirectory("webextension-3a-identity")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        try writeExtensionSource(
+            at: source,
+            manifest: #"{"manifest_version":3,"name":"Identity Probe","version":"1.0.0","permissions":["storage"]}"#
+        )
+
+        let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
+        let record = try workspace.importExtension(from: source)
+
+        let legacyPersistent = Profile(name: "legacy-persistent", mode: .persistent)
+        let derivedPersistentA = Profile(name: "derived-persistent-a", mode: .persistent)
+        let derivedPersistentB = Profile(name: "derived-persistent-b", mode: .persistent)
+        let ephemeralProfile = Profile(name: "ephemeral", mode: .ephemeral)
+
+        try workspace.markPersistentProfileForDerivedExtensionIdentity(derivedPersistentA.id)
+        try workspace.markPersistentProfileForDerivedExtensionIdentity(derivedPersistentB.id)
+        try workspace.setExtension(
+            record.id,
+            enabled: true,
+            for: [legacyPersistent.id, derivedPersistentA.id, derivedPersistentB.id, ephemeralProfile.id]
+        )
+
+        let factory = WebViewConfigurationFactory(
+            credentials: InMemoryCredentialStore(),
+            safariApplicationName: nil,
+            extensionWorkspace: workspace
+        )
+
+        // 1. 存量老持久环境（未标记）：必须继续沿用原 record.id.uuidString，防止清空老用户 storage.local
+        let legacyOutput = try factory.make(profile: legacyPersistent, proxy: nil, processLanguages: [])
+        let legacyRuntime = try XCTUnwrap(legacyOutput.extensionRuntime as? WebExtensionRuntime)
+        await legacyRuntime.waitUntilSettled()
+        let legacyContext = try XCTUnwrap(legacyRuntime.context(for: record.id))
+        XCTAssertEqual(legacyRuntime.identityPolicy, .legacyRecordID)
+        XCTAssertEqual(legacyContext.uniqueIdentifier, record.id.uuidString)
+        XCTAssertEqual(legacyRuntime.recordID(for: legacyContext), record.id)
+
+        // 2. 新建持久环境 A/B（已标记）：确定性 SHA256 UUID 派生，跨启动稳定、跨环境互异，且 recordID(for:) 准确反查
+        let derivedOutputA1 = try factory.make(profile: derivedPersistentA, proxy: nil, processLanguages: [])
+        let derivedRuntimeA1 = try XCTUnwrap(derivedOutputA1.extensionRuntime as? WebExtensionRuntime)
+        await derivedRuntimeA1.waitUntilSettled()
+        let derivedContextA1 = try XCTUnwrap(derivedRuntimeA1.context(for: record.id))
+
+        let derivedOutputA2 = try factory.make(profile: derivedPersistentA, proxy: nil, processLanguages: [])
+        let derivedRuntimeA2 = try XCTUnwrap(derivedOutputA2.extensionRuntime as? WebExtensionRuntime)
+        await derivedRuntimeA2.waitUntilSettled()
+        let derivedContextA2 = try XCTUnwrap(derivedRuntimeA2.context(for: record.id))
+
+        let derivedOutputB = try factory.make(profile: derivedPersistentB, proxy: nil, processLanguages: [])
+        let derivedRuntimeB = try XCTUnwrap(derivedOutputB.extensionRuntime as? WebExtensionRuntime)
+        await derivedRuntimeB.waitUntilSettled()
+        let derivedContextB = try XCTUnwrap(derivedRuntimeB.context(for: record.id))
+
+        let expectedA = WebExtensionSupport.contextIdentifier(recordID: record.id, profileID: derivedPersistentA.id)
+        let expectedB = WebExtensionSupport.contextIdentifier(recordID: record.id, profileID: derivedPersistentB.id)
+        XCTAssertEqual(derivedRuntimeA1.identityPolicy, .derivedPerProfile)
+        XCTAssertEqual(derivedContextA1.uniqueIdentifier, expectedA)
+        XCTAssertEqual(derivedContextA2.uniqueIdentifier, expectedA, "同一新建持久环境跨启动 uniqueIdentifier 必须稳定")
+        XCTAssertEqual(derivedContextB.uniqueIdentifier, expectedB)
+        XCTAssertNotEqual(expectedA, expectedB, "不同持久环境必须派生不同 uniqueIdentifier 防止跨环境关联")
+        XCTAssertNotEqual(expectedA, record.id.uuidString)
+        XCTAssertEqual(derivedRuntimeA1.recordID(for: derivedContextA1), record.id)
+        XCTAssertEqual(derivedRuntimeB.recordID(for: derivedContextB), record.id)
+        XCTAssertEqual(derivedRuntimeA1.recordID(forUniqueIdentifier: expectedA), record.id)
+
+        // 3. 临时无痕环境：每次启动均派生不同的随机 UUID，且 recordID(for:) 均能反查出真实 record.id
+        let ephemeralOutput1 = try factory.make(profile: ephemeralProfile, proxy: nil, processLanguages: [])
+        let ephemeralRuntime1 = try XCTUnwrap(ephemeralOutput1.extensionRuntime as? WebExtensionRuntime)
+        await ephemeralRuntime1.waitUntilSettled()
+        let ephemeralContext1 = try XCTUnwrap(ephemeralRuntime1.context(for: record.id))
+
+        let ephemeralOutput2 = try factory.make(profile: ephemeralProfile, proxy: nil, processLanguages: [])
+        let ephemeralRuntime2 = try XCTUnwrap(ephemeralOutput2.extensionRuntime as? WebExtensionRuntime)
+        await ephemeralRuntime2.waitUntilSettled()
+        let ephemeralContext2 = try XCTUnwrap(ephemeralRuntime2.context(for: record.id))
+
+        XCTAssertEqual(ephemeralRuntime1.identityPolicy, .ephemeralRandom)
+        XCTAssertNotEqual(ephemeralContext1.uniqueIdentifier, record.id.uuidString)
+        XCTAssertNotEqual(ephemeralContext1.uniqueIdentifier, ephemeralContext2.uniqueIdentifier, "临时环境每次启动应分配全新随机标识")
+        XCTAssertEqual(ephemeralRuntime1.recordID(for: ephemeralContext1), record.id)
+        XCTAssertEqual(ephemeralRuntime2.recordID(for: ephemeralContext2), record.id)
+    }
+
+    // MARK: - 组③-B：临时无痕禁授 DNR、已卸载存储清理、BackgroundWait
+
+    func testEphemeralProfileDeniesDeclarativeNetRequestWhilePersistentGrantsIt() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let root = try makeTempDirectory("webextension-ephemeral-dnr")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        try writeExtensionSource(
+            at: source,
+            manifest: """
+            {
+              "manifest_version": 3,
+              "name": "DNR Filter Ext",
+              "version": "1.0.0",
+              "permissions": [
+                "storage",
+                "declarativeNetRequest",
+                "declarativeNetRequestWithHostAccess",
+                "declarativeNetRequestFeedback"
+              ]
+            }
+            """
+        )
+
+        let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
+        let record = try workspace.importExtension(from: source)
+
+        let ephemeralRuntime = WebExtensionRuntime(
+            controller: WKWebExtensionController(configuration: .nonPersistent()),
+            workspace: workspace,
+            profileID: UUID(),
+            profileMode: .ephemeral,
+            records: []
+        )
+        await ephemeralRuntime.load(record)
+        let ephemeralContext = try XCTUnwrap(ephemeralRuntime.context(for: record.id))
+        XCTAssertEqual(
+            ephemeralContext.permissionStatus(for: WKWebExtension.Permission(rawValue: "storage")),
+            .grantedExplicitly
+        )
+        for dnr in ExtensionPermissionSummary.declarativeNetRequestPermissions {
+            XCTAssertNotEqual(
+                ephemeralContext.permissionStatus(for: WKWebExtension.Permission(rawValue: dnr)),
+                .grantedExplicitly,
+                "临时无痕环境严禁授予 \(dnr)"
+            )
+        }
+
+        let persistentRuntime = WebExtensionRuntime(
+            controller: WKWebExtensionController(configuration: .nonPersistent()),
+            workspace: workspace,
+            profileID: UUID(),
+            profileMode: .persistent,
+            records: []
+        )
+        await persistentRuntime.load(record)
+        let persistentContext = try XCTUnwrap(persistentRuntime.context(for: record.id))
+        XCTAssertEqual(
+            persistentContext.permissionStatus(for: WKWebExtension.Permission(rawValue: "declarativeNetRequest")),
+            .grantedExplicitly,
+            "持久环境应正常授予 declarativeNetRequest"
+        )
+    }
+
+    func testRemoveStorageOfUninstalledExtensionsKeepsInstalledAndSkipsFilesAndSymlinks() throws {
+        let root = try makeTempDirectory("webextension-storage-prune")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storageDir = root.appendingPathComponent("WebExtensionsStorage", isDirectory: true)
+        try FileManager.default.createDirectory(at: storageDir, withIntermediateDirectories: true)
+
+        let profileID = UUID()
+        let keptRecord = SafarierExtensionRecord(name: "Kept", version: "1.0", manifestVersion: 3)
+        let uninstalledID = UUID()
+        let derivedKeptID = WebExtensionSupport.contextIdentifier(recordID: keptRecord.id, profileID: profileID)
+        let derivedUninstalledID = WebExtensionSupport.contextIdentifier(recordID: uninstalledID, profileID: profileID)
+
+        let keptDir = storageDir.appendingPathComponent(derivedKeptID, isDirectory: true)
+        let uninstalledDir = storageDir.appendingPathComponent(derivedUninstalledID, isDirectory: true)
+        let plainFile = storageDir.appendingPathComponent(UUID().uuidString)
+        let externalTarget = root.appendingPathComponent("external-target", isDirectory: true)
+        let symlinkDir = storageDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let nonUUIDDir = storageDir.appendingPathComponent("not-a-uuid", isDirectory: true)
+
+        try FileManager.default.createDirectory(at: keptDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: uninstalledDir, withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: plainFile)
+        try FileManager.default.createDirectory(at: externalTarget, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: externalTarget)
+        try FileManager.default.createDirectory(at: nonUUIDDir, withIntermediateDirectories: true)
+
+        WebExtensionSupport.removeStorageOfUninstalledExtensions(
+            in: storageDir,
+            profileID: profileID,
+            installed: [keptRecord],
+            identityPolicy: .derivedPerProfile
+        )
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: keptDir.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: uninstalledDir.path), "已卸载扩展的存储目录必须被删除")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: plainFile.path), "普通文件不应被误删")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: symlinkDir.path), "符号链接不应被删除或跟随")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: externalTarget.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: nonUUIDDir.path))
+    }
+
+    func testBackgroundWaitUnblocksOnUnloadAndWaitUntilBackgroundReadyRespectsTimeout() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let root = try makeTempDirectory("webextension-bg-wait")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        try writeExtensionSource(
+            at: source,
+            manifest: """
+            {
+              "manifest_version": 3,
+              "name": "Slow Background Ext",
+              "version": "1.0.0",
+              "background": { "service_worker": "bg.js" }
+            }
+            """,
+            files: ["bg.js": "console.log('ready');"]
+        )
+
+        let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
+        let record = try workspace.importExtension(from: source)
+        let runtime = WebExtensionRuntime(
+            controller: WKWebExtensionController(configuration: .nonPersistent()),
+            workspace: workspace,
+            profileID: UUID(),
+            profileMode: .ephemeral,
+            records: []
+        )
+
+        // 模拟后台脚本迟迟不回调，验证超时返回 false 以及卸载后 BackgroundWait 立即唤醒 load 完成。
+        var releaseBackground: CheckedContinuation<(any Error)?, Never>?
+        runtime.loadBackgroundContentHook = { _ in
+            await withCheckedContinuation { cont in
+                releaseBackground = cont
+            }
+        }
+
+        let loadTask = Task { @MainActor in
+            await runtime.load(record)
+        }
+
+        // 等待进入 loadBackgroundContentHook
+        let waitDeadline = Date().addingTimeInterval(3)
+        while releaseBackground == nil && Date() < waitDeadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertNotNil(releaseBackground, "应已进入后台加载等待")
+
+        // 1. 后台未就绪时，waitUntilBackgroundReady(timeout:) 应在超时后返回 false 而不永久阻塞
+        let readyBeforeUnload = await runtime.waitUntilBackgroundReady(timeout: 0.1)
+        XCTAssertFalse(readyBeforeUnload)
+
+        // 2. 卸载扩展必须立即通过 BackgroundWait 唤醒挂起中的 loadTask
+        runtime.unload(record.id)
+        let unloadStart = Date()
+        await loadTask.value
+        XCTAssertLessThan(Date().timeIntervalSince(unloadStart), 0.5, "卸载上下文应立即结束 BackgroundWait")
+
+        // 释放悬挂的测试 continuation，避免泄漏告警
+        releaseBackground?.resume(returning: nil)
+
+        // 3. 空闲状态下 waitUntilBackgroundReady 应立即返回 true
+        let readyWhenIdle = await runtime.waitUntilBackgroundReady(timeout: 1.0)
+        XCTAssertTrue(readyWhenIdle)
+    }
+
+    func testRuntimeBlocksUpgradedExtensionWhenConsentedPermissionsExpand() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let root = try makeTempDirectory("webextension-2a-runtime")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let v1Dir = root.appendingPathComponent("ext-v1", isDirectory: true)
+        let v2Dir = root.appendingPathComponent("ext-v2", isDirectory: true)
+        try writeExtensionSource(
+            at: v1Dir,
+            manifest: #"{"manifest_version":3,"name":"Guarded Ext","version":"1.0.0","permissions":["storage"]}"#
+        )
+        try writeExtensionSource(
+            at: v2Dir,
+            manifest: #"{"manifest_version":3,"name":"Guarded Ext","version":"2.0.0","permissions":["storage","cookies"]}"#
+        )
+
+        let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
+        let profile = Profile(name: "consent-runtime", mode: .persistent)
+        let v1Record = try workspace.importOrUpgradeExtension(from: v1Dir, logicalID: "com.test.guarded").record
+        let v1Summary = try workspace.extensionPermissions(for: v1Record)
+        try workspace.enableExtension(v1Record.id, for: profile.id, consentedTo: v1Summary)
+
+        let v2Record = try workspace.importOrUpgradeExtension(from: v2Dir, logicalID: "com.test.guarded").record
+        let runtime = WebExtensionRuntime(
+            controller: WKWebExtensionController(configuration: .nonPersistent()),
+            workspace: workspace,
+            profileID: profile.id,
+            profileMode: profile.mode,
+            records: []
+        )
+
+        // 权限扩张未重新确认前，运行时必须拒绝静默加载
+        await runtime.load(v2Record)
+        guard case .failed = runtime.states[v2Record.id] else {
+            return XCTFail("权限扩张未重新确认时应拒绝加载，实际：\(String(describing: runtime.states[v2Record.id]))")
+        }
+        XCTAssertNil(runtime.context(for: v2Record.id))
+
+        // 重新确认新权限后再次重载，应正常加载成功
+        let v2Summary = try workspace.extensionPermissions(for: v2Record)
+        try workspace.recordProfileExtensionConsent(v2Record.id, for: profile.id, summary: v2Summary)
+        await runtime.reload(v2Record)
+        XCTAssertEqual(runtime.states[v2Record.id], .loaded)
+        XCTAssertNotNil(runtime.context(for: v2Record.id))
+    }
+
+    // MARK: - R1-T2 回归：高 7 双保留防误删、中 1 旁路合并与预连接、中 2 并发启动、中 3 取消唤醒
+
+    func testRemoveStorageOfUninstalledExtensionsAlwaysPreservesLegacyAndDerivedOnPolicyFallback() throws {
+        let root = try makeTempDirectory("webextension-storage-fallback")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storageDir = root.appendingPathComponent("WebExtensionsStorage", isDirectory: true)
+        try FileManager.default.createDirectory(at: storageDir, withIntermediateDirectories: true)
+
+        let profileID = UUID()
+        let installedRecord = SafarierExtensionRecord(name: "Installed Ext", version: "1.0", manifestVersion: 3)
+        let uninstalledID = UUID()
+        let installedDerivedID = WebExtensionSupport.contextIdentifier(recordID: installedRecord.id, profileID: profileID)
+        let uninstalledDerivedID = WebExtensionSupport.contextIdentifier(recordID: uninstalledID, profileID: profileID)
+
+        let installedLegacyDir = storageDir.appendingPathComponent(installedRecord.id.uuidString, isDirectory: true)
+        let installedDerivedDir = storageDir.appendingPathComponent(installedDerivedID, isDirectory: true)
+        let uninstalledLegacyDir = storageDir.appendingPathComponent(uninstalledID.uuidString, isDirectory: true)
+        let uninstalledDerivedDir = storageDir.appendingPathComponent(uninstalledDerivedID, isDirectory: true)
+
+        for dir in [installedLegacyDir, installedDerivedDir, uninstalledLegacyDir, uninstalledDerivedDir] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+
+        // 模拟身份注册表损坏导致 identityPolicy 回退为 .legacyRecordID：绝不可误删新建持久环境的 derived 存储目录。
+        WebExtensionSupport.removeStorageOfUninstalledExtensions(
+            in: storageDir,
+            profileID: profileID,
+            installed: [installedRecord],
+            identityPolicy: .legacyRecordID
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: installedLegacyDir.path), "已安装扩展 legacy 目录必须保留")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: installedDerivedDir.path), "策略回退 legacyRecordID 时绝不得误删已安装扩展 derived 目录")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: uninstalledLegacyDir.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: uninstalledDerivedDir.path))
+
+        // 反过来切换到 .derivedPerProfile 时同样同时保留 legacy 与 derived 目录。
+        let anotherUninstalledDir = storageDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: anotherUninstalledDir, withIntermediateDirectories: true)
+        WebExtensionSupport.removeStorageOfUninstalledExtensions(
+            in: storageDir,
+            profileID: profileID,
+            installed: [installedRecord],
+            identityPolicy: .derivedPerProfile
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: installedLegacyDir.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: installedDerivedDir.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: anotherUninstalledDir.path))
+    }
+
+    func testAttachMergesProxyBypassGuardIntoReportAndDisablesSpeculativePreconnect() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let root = try makeTempDirectory("webextension-bypass-preconnect")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = SafarierWorkspace(root: root)
+        let profile = Profile(name: "ext-bypass-test", mode: .ephemeral)
+        let proxy = ProxySettings(name: "socks", kind: .socks5, host: "127.0.0.1", port: 22080)
+        let rules = try await LocalNetworkGuard.load()
+
+        // 1. 正常代理 + 本地网络规则：report[.proxyBypassGuard] 保持 .active，且扩展配置已关闭链接预连接特性
+        let okStore = WKWebsiteDataStore.nonPersistent()
+        try ProxyConfigurationBuilder.apply(proxy, password: nil, to: okStore)
+        let okConfig = WKWebViewConfiguration()
+        okConfig.websiteDataStore = okStore
+
+        var okReport = PrivacyCapabilityReport()
+        okReport.set(.active("socks5 127.0.0.1:22080"), for: .proxy)
+        okReport.set(.active("main ok"), for: .proxyBypassGuard)
+        okReport.set(.active("off"), for: .webRTCDisabled)
+
+        let okMount = WebExtensionSupport.attach(
+            profile: profile,
+            workspace: workspace,
+            store: okStore,
+            localNetworkRules: rules,
+            to: okConfig,
+            report: &okReport
+        )
+        XCTAssertNotNil(okMount.runtime)
+        XCTAssertEqual(okReport[.proxyBypassGuard].name, "active")
+        XCTAssertNil(ProxyBypassGuard.reasonNotToStart(okReport))
+
+        let extConfig = try XCTUnwrap(okConfig.webExtensionController?.configuration.webViewConfiguration)
+        let symbols = SPIPrivacyAdapter.Symbols.webKit
+        let preconnectKey = SFRSymbolDecoder.decode([
+            0x16, 0x33, 0x34, 0x31, 0x0A, 0x28, 0x3F, 0x39, 0x35, 0x34, 0x34, 0x3F, 0x39, 0x2E,
+        ])
+        if let cls = (type(of: extConfig.preferences) as AnyObject) as? NSObject,
+           case .success(let value?) = SPIRuntimeBridge.getObject(symbols.featuresGetter, on: cls),
+           let list = value as? [NSObject],
+           let feature = list.first(where: { item in
+               guard case .success(let key?) = SPIRuntimeBridge.getObject(symbols.featureKeyGetter, on: item) else {
+                   return false
+               }
+               return key as? String == preconnectKey
+           }) {
+            XCTAssertFalse(
+                try SPIRuntimeBridge.getBool(symbols.featureGetter, with: feature, on: extConfig.preferences).get(),
+                "扩展基础配置启用本地网络拦截时必须关闭链接预连接特性"
+            )
+        }
+
+        // 2. 扩展配置 ProxyBypassGuard 失败时：必须合并降级状态入 report[.proxyBypassGuard] 并 Fail-Closed 拒绝挂载控制器
+        let failStore = WKWebsiteDataStore.nonPersistent()
+        try ProxyConfigurationBuilder.apply(proxy, password: nil, to: failStore)
+        let failConfig = WKWebViewConfiguration()
+        failConfig.websiteDataStore = failStore
+
+        var failingSymbols = ProxyBypassGuard.Symbols.webKit
+        failingSymbols.clickMeasurementSetter = "safarierNoSuchClickSetter:"
+        let failingGuard = ProxyBypassGuard(symbols: failingSymbols)
+
+        var failReport = PrivacyCapabilityReport()
+        failReport.set(.active("socks5 127.0.0.1:22080"), for: .proxy)
+        failReport.set(.active("main ok"), for: .proxyBypassGuard)
+
+        let failMount = WebExtensionSupport.attach(
+            profile: profile,
+            workspace: workspace,
+            store: failStore,
+            localNetworkRules: rules,
+            to: failConfig,
+            proxyBypassGuard: failingGuard,
+            report: &failReport
+        )
+        XCTAssertNil(failMount.runtime, "扩展配置无法关闭代理旁路通道时应 Fail-Closed 拒绝挂载运行时")
+        XCTAssertNil(failConfig.webExtensionController)
+        XCTAssertEqual(failReport[.proxyBypassGuard].name, "degraded")
+        XCTAssertNotNil(ProxyBypassGuard.reasonNotToStart(failReport))
+    }
+
+    func testStartLoadsAllContextsBeforeConcurrentlyAwaitingBackgroundContent() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let root = try makeTempDirectory("webextension-concurrent-start")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let srcA = root.appendingPathComponent("extA", isDirectory: true)
+        let srcB = root.appendingPathComponent("extB", isDirectory: true)
+        try writeExtensionSource(
+            at: srcA,
+            manifest: """
+            {
+              "manifest_version": 3,
+              "name": "Concurrent BG A",
+              "version": "1.0.0",
+              "background": { "service_worker": "bg.js" }
+            }
+            """,
+            files: ["bg.js": "console.log('A');"]
+        )
+        try writeExtensionSource(
+            at: srcB,
+            manifest: """
+            {
+              "manifest_version": 3,
+              "name": "Concurrent BG B",
+              "version": "1.0.0",
+              "background": { "service_worker": "bg.js" }
+            }
+            """,
+            files: ["bg.js": "console.log('B');"]
+        )
+
+        let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
+        let recordA = try workspace.importExtension(from: srcA)
+        let recordB = try workspace.importExtension(from: srcB)
+        let profile = Profile(name: "concurrent-start", mode: .ephemeral)
+        try workspace.setExtension(recordA.id, enabled: true, for: [profile.id])
+        try workspace.setExtension(recordB.id, enabled: true, for: [profile.id])
+
+        let runtime = WebExtensionRuntime(
+            controller: WKWebExtensionController(configuration: .nonPersistent()),
+            workspace: workspace,
+            profileID: profile.id,
+            profileMode: profile.mode,
+            records: [recordA, recordB]
+        )
+
+        var startedContextIDs: [String] = []
+        var pendingContinuations: [CheckedContinuation<(any Error)?, Never>] = []
+        runtime.loadBackgroundContentHook = { context in
+            startedContextIDs.append(context.uniqueIdentifier)
+            return await withCheckedContinuation { cont in
+                pendingContinuations.append(cont)
+            }
+        }
+
+        runtime.start()
+
+        // 即使两个扩展后台均未返回，二者都必须先完成 controller.load 并同时进入后台启动阶段（并发等待，互不阻塞）
+        let deadline = Date().addingTimeInterval(3)
+        while startedContextIDs.count < 2 && Date() < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(runtime.states[recordA.id], .loaded)
+        XCTAssertEqual(runtime.states[recordB.id], .loaded)
+        XCTAssertEqual(
+            startedContextIDs.count,
+            2,
+            "start() 必须先全部 load 再并发等待后台脚本，单个慢扩展不得阻塞后续扩展启动"
+        )
+
+        // 放行全部后台脚本等待后，waitUntilSettled 应迅速完成
+        let continuations = pendingContinuations
+        pendingContinuations.removeAll()
+        for cont in continuations {
+            cont.resume(returning: nil)
+        }
+        await runtime.waitUntilSettled()
+        XCTAssertEqual(runtime.loadedRecordIDs().count, 2)
+    }
+
+    func testWaitUntilBackgroundReadyRespondsToTaskCancellationPromptly() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let root = try makeTempDirectory("webextension-bg-ready-cancel")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        try writeExtensionSource(
+            at: source,
+            manifest: """
+            {
+              "manifest_version": 3,
+              "name": "Cancellable BG Ext",
+              "version": "1.0.0",
+              "background": { "service_worker": "bg.js" }
+            }
+            """,
+            files: ["bg.js": "console.log('slow');"]
+        )
+
+        let workspace = SafarierWorkspace(root: root.appendingPathComponent("store", isDirectory: true))
+        let record = try workspace.importExtension(from: source)
+        let runtime = WebExtensionRuntime(
+            controller: WKWebExtensionController(configuration: .nonPersistent()),
+            workspace: workspace,
+            profileID: UUID(),
+            profileMode: .ephemeral,
+            records: []
+        )
+
+        var releaseBackground: CheckedContinuation<(any Error)?, Never>?
+        runtime.loadBackgroundContentHook = { _ in
+            await withCheckedContinuation { cont in
+                releaseBackground = cont
+            }
+        }
+
+        let loadTask = Task { @MainActor in
+            await runtime.load(record)
+        }
+        let enterDeadline = Date().addingTimeInterval(3)
+        while releaseBackground == nil && Date() < enterDeadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertNotNil(releaseBackground)
+
+        // 1. 等待期间取消任务：必须立刻唤醒返回 false，绝不能等到 30 秒超时
+        let waitTask = Task { @MainActor in
+            await runtime.waitUntilBackgroundReady(timeout: 30)
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let cancelStart = Date()
+        waitTask.cancel()
+        let cancelledResult = await waitTask.value
+        let cancelElapsed = Date().timeIntervalSince(cancelStart)
+        XCTAssertFalse(cancelledResult)
+        XCTAssertLessThan(cancelElapsed, 0.5, "取消 waitUntilBackgroundReady 后应立即返回，实际耗时：\(cancelElapsed)s")
+
+        // 2. 已取消的任务调用 waitUntilBackgroundReady 应立即返回 false
+        let preCancelledTask = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await runtime.waitUntilBackgroundReady(timeout: 30)
+        }
+        let preCancelledStart = Date()
+        let preCancelledResult = await preCancelledTask.value
+        XCTAssertFalse(preCancelledResult)
+        XCTAssertLessThan(Date().timeIntervalSince(preCancelledStart), 0.5)
+
+        runtime.unload(record.id)
+        await loadTask.value
+        releaseBackground?.resume(returning: nil)
     }
 }
 

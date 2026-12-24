@@ -9,6 +9,7 @@ enum ProxyManagementError: Error, LocalizedError {
     case emptyHost
     case emptyUsername
     case missingPassword
+    case passwordForChangedLogin
     case invalidPort
     case inUse([String])
     case usedAsUpstream([String])
@@ -16,6 +17,7 @@ enum ProxyManagementError: Error, LocalizedError {
     case invalidMigrationTarget
     case subscriptionRefreshing
     case credentialRollbackFailed
+    case credentialCleanupFailed(count: Int, reason: String)
 
     var errorDescription: String? {
         switch self {
@@ -23,6 +25,7 @@ enum ProxyManagementError: Error, LocalizedError {
         case .emptyHost: return L10n.text("请填写服务器主机名或 IP 地址。")
         case .emptyUsername: return L10n.text("开启认证后请填写用户名。")
         case .missingPassword: return L10n.text("请填写认证密码。编辑已有代理时留空可保留原密码。")
+        case .passwordForChangedLogin: return L10n.text("服务器或用户名已更换，请重新填写密码。")
         case .invalidPort: return L10n.text("端口必须是 1–65535 之间的整数。")
         case .inUse(let names):
             return L10n.text("这些环境仍在使用此代理：%@。请先在环境中更换出站。",
@@ -37,7 +40,174 @@ enum ProxyManagementError: Error, LocalizedError {
         case .subscriptionRefreshing:
             return L10n.text("该订阅正在刷新节点，请等待刷新完成后再操作。")
         case .credentialRollbackFailed: return L10n.text("配置保存失败，且原密码未能恢复。请重新设置该代理的认证密码。")
+        case .credentialCleanupFailed(let count, let reason):
+            return reason + " " + L10n.text("此外，本次临时写入的 %lld 条凭据未能自动清理；已有代理不受影响，请勿手动删除整个钥匙串条目。", count)
         }
+    }
+
+    /// 并发跳过项的临时凭据清理失败时的安全提示（严禁引导删除聚合钥匙串条目）。
+    static func unusedCredentialsCleanupWarning(count: Int) -> String {
+        L10n.text("另外，%lld 条已跳过代理的临时凭据未能自动清理；已有代理不受影响，请勿手动删除整个钥匙串条目。", count)
+    }
+}
+
+/// 代理表单登录态：凭据只属于录入时的服务器，更换服务器或用户名后禁止静默沿用已保存或已填写的密码。
+struct ProxyFormLogin: Equatable {
+    var isOn: Bool
+    var username: String
+    var password = ""
+    /// 已保存的密码属于旧服务器或旧用户名，留空时不得继续代表原密码。
+    private(set) var needsNewPassword = false
+    /// 最近一次自动填充或切换服务器清除了哪些旧凭据，用于在表单内提示用户。
+    private(set) var cleared: Cleared?
+    /// 当前表单凭据（已保存或已填写密码）所归属的规范化服务器地址。
+    private(set) var ownerHost: String?
+
+    let originalHost: String?
+    let originalUsername: String?
+    private let hasSavedPassword: Bool
+
+    enum Cleared { case login, password }
+
+    init(host: String? = nil, username: String?) {
+        let normalizedHost = host.flatMap(Self.normalizedNonEmptyHost)
+        let normalizedUser = username.flatMap(Self.normalizedNonEmptyUsername)
+        originalHost = normalizedHost
+        originalUsername = normalizedUser
+        hasSavedPassword = normalizedUser != nil
+        isOn = normalizedUser != nil
+        self.username = username ?? ""
+        ownerHost = normalizedUser != nil ? normalizedHost : nil
+    }
+
+    /// 接管解析出的完整代理条目；`previousHost` 为兜底参照服务器，优先使用已追踪的 `ownerHost`。
+    mutating func fill(from parsed: ParsedProxyString, previousHost: String? = nil) {
+        cleared = nil
+        let hadLogin = isOn && !username.isEmpty
+        let normalizedParsedHost = Self.normalizeHost(parsed.host)
+        let referenceHost = ownerHost
+            ?? previousHost.flatMap(Self.normalizedNonEmptyHost)
+            ?? (hasSavedPassword ? originalHost : nil)
+        let isOtherHost = referenceHost.map { $0 != normalizedParsedHost } ?? false
+        if hasSavedPassword, let originalHost, normalizedParsedHost != originalHost {
+            needsNewPassword = true
+        }
+        guard let newUsername = parsed.username else {
+            guard isOtherHost else { return }
+            if hadLogin || !password.isEmpty { cleared = .login }
+            (isOn, username, password, needsNewPassword, ownerHost) = (false, "", "", true, nil)
+            return
+        }
+        let isOtherUser = Self.normalizeUsername(username) != Self.normalizeUsername(newUsername)
+        if hasSavedPassword, let originalUsername, Self.normalizeUsername(newUsername) != originalUsername {
+            needsNewPassword = true
+        }
+        isOn = true
+        username = newUsername
+        if isOtherHost || isOtherUser { needsNewPassword = true }
+        if let newPassword = parsed.password, !newPassword.isEmpty {
+            password = newPassword
+            ownerHost = normalizedParsedHost
+        } else if isOtherHost || isOtherUser {
+            if hadLogin || !password.isEmpty { cleared = .password }
+            password = ""
+            ownerHost = nil
+        } else if !password.isEmpty || (hasSavedPassword && !needsNewPassword) {
+            ownerHost = normalizedParsedHost
+        }
+    }
+
+    /// 手动修改服务器地址或粘贴纯域名时校验凭据归属，跨主机立即清空已有密码并禁止静默沿用旧密码。
+    mutating func hostDidChange(to newHost: String) {
+        guard let normalized = Self.normalizedNonEmptyHost(newHost) else { return }
+        if hasSavedPassword, let originalHost, normalized != originalHost {
+            needsNewPassword = true
+        }
+        if let ownerHost, normalized != ownerHost {
+            if hasSavedPassword { needsNewPassword = true }
+            if !password.isEmpty {
+                password = ""
+                cleared = .password
+                self.ownerHost = nil
+            } else if hasSavedPassword && isOn {
+                cleared = .password
+                self.ownerHost = nil
+            } else if !isOn {
+                self.ownerHost = nil
+            }
+        } else if !password.isEmpty {
+            self.ownerHost = normalized
+        }
+    }
+
+    /// 手动修改用户名时与原记录比对；若偏离原用户名则禁止留空复用旧钥匙串密码。
+    mutating func usernameDidChange(to newUsername: String) {
+        if hasSavedPassword, let originalUsername, Self.normalizeUsername(newUsername) != originalUsername {
+            needsNewPassword = true
+        }
+    }
+
+    /// 密码输入变化时同步追踪当前凭据归属主机。
+    mutating func passwordDidChange(forHost currentHost: String) {
+        if !password.isEmpty {
+            ownerHost = Self.normalizedNonEmptyHost(currentHost)
+            cleared = nil
+        } else if !hasSavedPassword || needsNewPassword {
+            ownerHost = nil
+        } else {
+            ownerHost = originalHost
+        }
+    }
+
+    /// 当前是否必须重新填写密码（用于界面提示与底层 `allowExistingPassword` 判定）。
+    func requiresNewPassword(forHost currentHost: String) -> Bool {
+        guard hasSavedPassword else { return true }
+        if needsNewPassword { return true }
+        if let originalHost, Self.normalizeHost(currentHost) != originalHost {
+            return true
+        }
+        if let originalUsername, Self.normalizeUsername(username) != originalUsername {
+            return true
+        }
+        return false
+    }
+
+    /// 返回应保存的密码；返回 `nil` 表示留空保留原密码（或未开启认证）。
+    func passwordToSave(forHost currentHost: String? = nil) throws -> String? {
+        guard isOn else { return nil }
+        let normalizedCurrentHost = currentHost.flatMap(Self.normalizedNonEmptyHost)
+        if password.isEmpty {
+            let hostChanged = normalizedCurrentHost.flatMap { current in
+                originalHost.map { current != $0 }
+            } ?? false
+            let userChanged = originalUsername.map { Self.normalizeUsername(username) != $0 } ?? false
+            if hasSavedPassword && (needsNewPassword || hostChanged || userChanged) {
+                throw ProxyManagementError.passwordForChangedLogin
+            }
+            return nil
+        }
+        if let ownerHost, let normalizedCurrentHost, ownerHost != normalizedCurrentHost {
+            throw ProxyManagementError.passwordForChangedLogin
+        }
+        return password
+    }
+
+    private static func normalizeHost(_ host: String) -> String {
+        host.trimmingCharacters(in: .whitespacesAndNewlines).withoutIPv6Brackets.lowercased()
+    }
+
+    private static func normalizedNonEmptyHost(_ host: String) -> String? {
+        let normalized = normalizeHost(host)
+        return normalized.isEmpty ? nil : normalized
+    }
+
+    private static func normalizeUsername(_ username: String) -> String {
+        username.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func normalizedNonEmptyUsername(_ username: String) -> String? {
+        let normalized = normalizeUsername(username)
+        return normalized.isEmpty ? nil : normalized
     }
 }
 
@@ -98,14 +268,10 @@ struct ProxyEditorView: View {
     @State private var kind: ProxyKind
     @State private var host: String
     @State private var port: String
-    @State private var authenticated: Bool
-    @State private var username: String
-    @State private var password = ""
+    @State private var login: ProxyFormLogin
     @State private var showPassword = false
     @State private var errorText: String?
     @State private var autoFillNotice: String?
-    /// 编辑已有带密码代理时，一旦自动填充或手动修改了用户名且未提供新密码，禁止静默复用旧钥匙串密码。
-    @State private var requireExplicitPassword = false
     @State private var upstreamEnabled: Bool
     @State private var upstreamKind: UpstreamKind
     @State private var upstreamProxyID: UUID?
@@ -119,13 +285,7 @@ struct ProxyEditorView: View {
     @State private var draftTestState: ManagerModel.ProxyTestState?
     @State private var draftTestTask: Task<Void, Never>?
     @State private var draftTestGeneration: UInt64 = 0
-
-    // 批量导入态
-    @State private var batchText = ""
-    @State private var cachedBatchLines: [BatchProxyParseLine] = []
-    @State private var batchDefaultKind: ProxyKind = .socks5
-    @State private var batchReportText: String?
-    @State private var preserveBatchReportOnNextTextChange = false
+    @StateObject private var batch = BatchProxyImportSession()
     @State private var filePickerLifecycle = BatchFilePickerLifecycle()
 
     init(
@@ -144,8 +304,7 @@ struct ProxyEditorView: View {
         _kind = State(initialValue: original?.kind ?? .socks5)
         _host = State(initialValue: original?.host ?? "127.0.0.1")
         _port = State(initialValue: original.map { String($0.port) } ?? "1080")
-        _authenticated = State(initialValue: original?.username != nil)
-        _username = State(initialValue: original?.username ?? "")
+        _login = State(initialValue: ProxyFormLogin(host: original?.host, username: original?.username))
         _upstreamEnabled = State(initialValue: original?.upstream != nil)
         var kind: UpstreamKind = .proxy
         var proxyID: UUID?
@@ -171,36 +330,8 @@ struct ProxyEditorView: View {
     private var trimmedPort: String { port.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var isDraftTesting: Bool { draftTestState == .running }
     private var isBusy: Bool { isSaving || isImportingBatch }
-
-    static func isBatchLineReady(_ line: BatchProxyParseLine) -> Bool {
-        guard let parsed = line.parsed else { return false }
-        let trimmedHost = parsed.host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedHost.isEmpty,
-              !trimmedHost.contains(where: \.isWhitespace),
-              !trimmedHost.contains("://"),
-              !trimmedHost.contains("/"),
-              (1...65535).contains(parsed.port) else {
-            return false
-        }
-        if let rawUsername = parsed.username {
-            let trimmedUsername = rawUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmedUsername.isEmpty, parsed.password?.isEmpty == false else {
-                return false
-            }
-        }
-        return true
-    }
-
-    static func isBatchLineMissingPassword(_ line: BatchProxyParseLine) -> Bool {
-        guard let parsed = line.parsed,
-              let rawUsername = parsed.username else { return false }
-        let trimmedUsername = rawUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedUsername.isEmpty else { return false }
-        return parsed.password?.isEmpty ?? true
-    }
-
-    private func isBatchLineReady(_ line: BatchProxyParseLine) -> Bool {
-        Self.isBatchLineReady(line)
+    private var needsNewPasswordPrompt: Bool {
+        login.requiresNewPassword(forHost: host)
     }
 
     private var sheetHeight: CGFloat {
@@ -214,7 +345,7 @@ struct ProxyEditorView: View {
     }
 
     private var hasUnsavedBatchInput: Bool {
-        !batchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !batch.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || batch.isLoadingFile
     }
 
     private var hasUnsavedSingleInput: Bool {
@@ -223,9 +354,9 @@ struct ProxyEditorView: View {
                 || kind != original.kind
                 || trimmedHost != original.host
                 || trimmedPort != String(original.port)
-                || authenticated != (original.username != nil)
-                || (authenticated && username != (original.username ?? ""))
-                || !password.isEmpty {
+                || login.isOn != (original.username != nil)
+                || (login.isOn && login.username != (original.username ?? ""))
+                || !login.password.isEmpty {
                 return true
             }
             let initialUpstreamEnabled = (original.upstream != nil)
@@ -250,9 +381,9 @@ struct ProxyEditorView: View {
                 || trimmedHost != "127.0.0.1"
                 || trimmedPort != "1080"
                 || kind != .socks5
-                || authenticated
-                || !username.isEmpty
-                || !password.isEmpty
+                || login.isOn
+                || !login.username.isEmpty
+                || !login.password.isEmpty
                 || upstreamEnabled
         }
     }
@@ -299,24 +430,32 @@ struct ProxyEditorView: View {
         .onDisappear {
             filePickerLifecycle.isActive = false
             filePickerLifecycle.generation &+= 1
+            batch.cancelLoading()
+            batch.cancelParsing()
             cancelDraftTest()
         }
-        .onChange(of: editorMode) {
+        .onChange(of: editorMode) { _, nextMode in
             filePickerLifecycle.generation &+= 1
+            batch.cancelLoading()
+            if nextMode == .batch {
+                batch.reparseIfNeeded()
+            } else {
+                batch.cancelParsing()
+            }
             cancelDraftTest()
         }
-        .onChange(of: username) { _, nextUsername in
-            if let originalUsername = original?.username,
-               nextUsername.trimmingCharacters(in: .whitespacesAndNewlines) != originalUsername {
-                requireExplicitPassword = true
-            }
+        .onChange(of: login.username) { _, nextUsername in
+            login.usernameDidChange(to: nextUsername)
         }
-        .onChange(of: [name, host, port, username, password]) {
+        .onChange(of: login.password) { _, _ in
+            login.passwordDidChange(forHost: host)
+        }
+        .onChange(of: [name, host, port, login.username, login.password]) {
             errorText = nil
             clearDraftTestResult()
         }
         .onChange(of: kind) { clearDraftTestResult() }
-        .onChange(of: authenticated) { clearDraftTestResult() }
+        .onChange(of: login.isOn) { clearDraftTestResult() }
         .onChange(of: subscriptionID) { _, nextID in
             if let nextID, let sub = model.subscription(nextID) {
                 let runnableNodes = sub.nodes.filter { (try? $0.validateForRuntime()) != nil }
@@ -332,14 +471,6 @@ struct ProxyEditorView: View {
         .onChange(of: upstreamProxyID) { errorText = nil; clearDraftTestResult() }
         .onChange(of: nodeName) { errorText = nil; clearDraftTestResult() }
         .onChange(of: customJSON) { errorText = nil; clearDraftTestResult() }
-        .onChange(of: batchText) { _, next in
-            cachedBatchLines = ProxyStringParser.parseBatch(next)
-            if preserveBatchReportOnNextTextChange {
-                preserveBatchReportOnNextTextChange = false
-            } else {
-                batchReportText = nil
-            }
-        }
         .sheet(isPresented: $showNewProxy) {
             ManagerAppearanceProvider(
                 sidebarStyle: ManagerSidebarStyle.resolve(sidebarStyleRaw),
@@ -396,7 +527,12 @@ struct ProxyEditorView: View {
                     TextField("服务器", text: $host, prompt: Text("主机名或 IP 地址"))
                         .autocorrectionDisabled()
                         .onChange(of: host) { oldValue, newValue in
-                            applyParsedProxyIfNeeded(oldValue: oldValue, newValue: newValue)
+                            if !applyParsedProxyIfNeeded(oldValue: oldValue, newValue: newValue) {
+                                login.hostDidChange(to: newValue)
+                                if login.cleared != nil {
+                                    autoFillNotice = nil
+                                }
+                            }
                         }
                     TextField("端口", text: $port)
                         .autocorrectionDisabled()
@@ -416,24 +552,32 @@ struct ProxyEditorView: View {
                     }
                 }
                 Section {
-                    Toggle("用户名和密码认证", isOn: $authenticated)
-                    if authenticated {
-                        TextField("用户名", text: $username)
+                    Toggle("用户名和密码认证", isOn: $login.isOn)
+                    if let cleared = login.cleared, login.password.isEmpty {
+                        Text(cleared == .login
+                             ? L10n.text("服务器已更换，原来的用户名和密码已清除。")
+                             : L10n.text("服务器或用户名已更换，请重新填写密码。"))
+                            .font(.caption)
+                            .foregroundStyle(palette.warningBadgeText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if login.isOn {
+                        TextField("用户名", text: $login.username)
                             .autocorrectionDisabled()
                         LabeledContent("密码") {
                             HStack(spacing: 6) {
                                 Group {
                                     if showPassword {
-                                        TextField("", text: $password, prompt: Text(
-                                            (original?.username == nil || requireExplicitPassword)
+                                        TextField("", text: $login.password, prompt: Text(
+                                            needsNewPasswordPrompt
                                                 ? L10n.text("请输入密码")
                                                 : L10n.text("留空保留原密码")
                                         ))
                                         .autocorrectionDisabled()
                                         .focused($focusedField, equals: .passwordPlain)
                                     } else {
-                                        SecureField("", text: $password, prompt: Text(
-                                            (original?.username == nil || requireExplicitPassword)
+                                        SecureField("", text: $login.password, prompt: Text(
+                                            needsNewPasswordPrompt
                                                 ? L10n.text("请输入密码")
                                                 : L10n.text("留空保留原密码")
                                         ))
@@ -572,82 +716,68 @@ struct ProxyEditorView: View {
     }
 
     private var batchImportBody: some View {
-        let parsedLines = cachedBatchLines
-        let validLines = parsedLines.filter(isBatchLineReady)
-        let invalidCount = parsedLines.count - validLines.count
-        let draftNames = validLines.compactMap { $0.parsed?.defaultDisplayName(fallbackKind: batchDefaultKind) }
-        let resolvedNames = ManagerModel.resolveBatchProxyNames(
-            draftNames: draftNames,
-            existingNames: model.proxies.map(\.name)
-        )
-        let previewNameByLineID = Dictionary(uniqueKeysWithValues: zip(validLines.map(\.id), resolvedNames))
+        let preview = batch.preview(existingNames: model.proxies.map(\.name))
+        let rows = preview.rows
+        let readyCount = preview.readyCount
+        let rejectedCount = preview.rejectedCount
+        let isWorking = batch.isLoadingFile || batch.isParsing
+
         return VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 10) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Picker("未标明协议时默认", selection: $batchDefaultKind) {
-                        Text("SOCKS5").tag(ProxyKind.socks5)
-                        Text("HTTP CONNECT").tag(ProxyKind.httpConnect)
+                Picker("未标明协议时默认", selection: $batch.defaultKind) {
+                    Text("SOCKS5").tag(ProxyKind.socks5)
+                    Text("HTTP CONNECT").tag(ProxyKind.httpConnect)
+                }
+                .disabled(isBusy)
+
+                HStack(spacing: 8) {
+                    Button { chooseBatchFile() } label: { Label("选择文件…", systemImage: "doc.text") }
+                        .fixedSize()
+                        .disabled(isBusy || batch.isLoadingFile)
+                    Button {
+                        if let raw = NSPasteboard.general.string(forType: .string) { batch.setText(raw) }
+                    } label: {
+                        Label("粘贴剪贴板", systemImage: "doc.on.clipboard")
                     }
-                    .disabled(isBusy)
-
-                    HStack(spacing: 8) {
-                        Button {
-                            chooseBatchFile()
-                        } label: {
-                            Label("选择文件…", systemImage: "doc.text")
-                                .font(.caption)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .disabled(isBusy)
-
-                        Button {
-                            if let raw = NSPasteboard.general.string(forType: .string) {
-                                batchText = raw
-                                batchReportText = nil
-                            }
-                        } label: {
-                            Label("粘贴剪贴板", systemImage: "doc.on.clipboard")
-                                .font(.caption)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .disabled(isBusy)
-
-                        Spacer(minLength: 8)
-
-                        if !batchText.isEmpty {
-                            Button("清空") {
-                                batchText = ""
-                                batchReportText = nil
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .disabled(isBusy)
-                        }
+                    .fixedSize()
+                    .disabled(isBusy || batch.isLoadingFile)
+                    if isWorking {
+                        ProgressView().controlSize(.small).accessibilityLabel(L10n.text("正在读取代理列表"))
+                    }
+                    if batch.isLoadingFile {
+                        Button("停止读取") { batch.cancelLoading() }.fixedSize()
+                    }
+                    Spacer(minLength: 8)
+                    if !batch.text.isEmpty {
+                        Button("清空") { batch.setText("") }
+                            .fixedSize()
+                            .disabled(isBusy || batch.isLoadingFile)
                     }
                 }
+                .font(.caption)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
 
                 ZStack(alignment: .topLeading) {
-                    TextEditor(text: $batchText)
+                    TextEditor(text: Binding(get: { batch.text }, set: { batch.setText($0) }))
                         .font(.system(.callout, design: .monospaced))
+                        .autocorrectionDisabled()
                         .scrollContentBackground(.hidden)
                         .padding(6)
                         .background(RoundedRectangle(cornerRadius: 8).fill(palette.cardBackground))
                         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.strongBorderColor, lineWidth: 1))
                         .frame(height: 146)
-                        .disabled(isBusy)
+                        .disabled(isBusy || batch.isLoadingFile)
+                        .accessibilityLabel(L10n.text("代理列表，每行一条"))
 
-                    if batchText.isEmpty {
-                        Text("每行一条代理，支持：\nsocks5://user:pass@1.2.3.4:1080#US-1\n192.168.1.10:8080:alice:secret\nhttp://10.0.0.2:3128")
+                    if batch.text.isEmpty {
+                        Text("每行一条代理，支持：\nsocks5://user:pass@198.51.100.10:1080#US-1\n192.0.2.10:8080:alice:secret\n192.0.2.11, 8080, alice, secret, US-2\nhttp://203.0.113.2:3128")
                             .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(.tertiary)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 10)
                             .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                     }
                 }
 
@@ -657,27 +787,23 @@ struct ProxyEditorView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         Spacer()
-                        if !parsedLines.isEmpty {
-                            Text(L10n.text("有效 %lld 条", validLines.count))
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(palette.positiveBadgeText)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(palette.positiveBadgeBackground))
-                                .fixedSize()
-                            if invalidCount > 0 {
-                                Text(L10n.text("无法识别 %lld 行", invalidCount))
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(palette.dangerBadgeText)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(Capsule().fill(palette.dangerBadgeFill))
-                                    .fixedSize()
+                        if !rows.isEmpty {
+                            batchBadge(
+                                L10n.text("有效 %lld 条", readyCount),
+                                foreground: palette.positiveBadgeText,
+                                background: palette.positiveBadgeBackground
+                            )
+                            if rejectedCount > 0 {
+                                batchBadge(
+                                    L10n.text("无法识别 %lld 行", rejectedCount),
+                                    foreground: palette.dangerBadgeText,
+                                    background: palette.dangerBadgeFill
+                                )
                             }
                         }
                     }
 
-                    if parsedLines.isEmpty {
+                    if rows.isEmpty {
                         Text("粘贴或输入多行代理后，这里会实时显示解析结果与重名自动编号预览。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -688,58 +814,7 @@ struct ProxyEditorView: View {
                     } else {
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 6) {
-                                ForEach(parsedLines) { line in
-                                    if let parsed = line.parsed, isBatchLineReady(line) {
-                                        let effectiveKind = parsed.kind ?? batchDefaultKind
-                                        let resolvedDisplayName = previewNameByLineID[line.id]
-                                            ?? parsed.defaultDisplayName(fallbackKind: batchDefaultKind)
-                                        HStack(spacing: 8) {
-                                            Image(systemName: "checkmark.circle.fill")
-                                                .foregroundStyle(palette.positiveBadgeText)
-                                                .font(.caption)
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(resolvedDisplayName)
-                                                    .font(.callout.weight(.medium))
-                                                    .lineLimit(1)
-                                                Text(verbatim: "\(DisplayText.proxyKind(effectiveKind)) · \(parsed.host):\(parsed.port)")
-                                                    .font(.caption)
-                                                    .foregroundStyle(.secondary)
-                                                    .monospacedDigit()
-                                            }
-                                            Spacer()
-                                            if parsed.username != nil {
-                                                Text("含认证")
-                                                    .font(.caption2.weight(.medium))
-                                                    .foregroundStyle(palette.secondaryText)
-                                                    .padding(.horizontal, 6)
-                                                    .padding(.vertical, 2)
-                                                    .background(Capsule().fill(palette.cardSecondaryBackground))
-                                                    .fixedSize()
-                                            }
-                                        }
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                        .background(RoundedRectangle(cornerRadius: 6).fill(palette.cardBackground))
-                                    } else {
-                                        let failureMessage = Self.isBatchLineMissingPassword(line)
-                                            ? L10n.text("第 %lld 行缺少认证密码：%@", line.lineNumber, line.rawLine)
-                                            : L10n.text("第 %lld 行无法识别：%@", line.lineNumber, line.rawLine)
-                                        HStack(spacing: 8) {
-                                            Image(systemName: "exclamationmark.triangle.fill")
-                                                .foregroundStyle(palette.dangerBadgeText)
-                                                .font(.caption)
-                                            Text(failureMessage)
-                                                .font(.caption)
-                                                .foregroundStyle(palette.dangerBadgeText)
-                                                .lineLimit(1)
-                                                .truncationMode(.tail)
-                                            Spacer()
-                                        }
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                        .background(RoundedRectangle(cornerRadius: 6).fill(palette.dangerBadgeFill.opacity(0.5)))
-                                    }
-                                }
+                                ForEach(rows) { BatchProxyRowView(row: $0) }
                             }
                             .padding(8)
                         }
@@ -749,10 +824,12 @@ struct ProxyEditorView: View {
                     }
                 }
 
-                if let batchReportText {
-                    Text(batchReportText)
+                if let report = batch.report {
+                    Text(report)
                         .font(.caption)
                         .foregroundStyle(palette.warningBadgeText)
+                        .lineLimit(3)
+                        .help(report)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -768,20 +845,32 @@ struct ProxyEditorView: View {
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
+                if isImportingBatch { ProgressView().controlSize(.small) }
+                // 读取文件期间保持可用，关闭弹窗会自动取消读取。
                 Button("取消", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .fixedSize()
                     .disabled(isBusy)
-                Button(L10n.text("导入 %lld 条代理", validLines.count)) {
-                    importBatch(validLines)
-                }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
-                .fixedSize(horizontal: true, vertical: false)
-                .disabled(validLines.isEmpty || isBusy)
+                // TextEditor 内回车需保留换行，导入快捷键使用 ⌘↩。
+                Button(L10n.text("导入 %lld 条代理", readyCount)) { importBatch() }
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .buttonStyle(.borderedProminent)
+                    .fixedSize()
+                    .help("按 ⌘↩ 导入")
+                    .disabled(readyCount == 0 || isBusy || isWorking)
             }
             .padding(16)
         }
+    }
+
+    private func batchBadge(_ text: String, foreground: Color, background: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(foreground)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(background))
+            .fixedSize()
     }
 
     private func chooseBatchFile() {
@@ -796,120 +885,19 @@ struct ProxyEditorView: View {
                   !isBusy else {
                 return
             }
-            loadBatchFile(at: url)
+            batch.load(url)
         }
     }
 
-    private func loadBatchFile(at url: URL) {
-        do {
-            try ManagerModel.validateImportFileSize(at: url)
-            let data = try Data(contentsOf: url)
-            guard let content = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf16) else {
-                batchReportText = L10n.text("无法将所选文件解析为文本，请使用 UTF-8 编码的文本文件。")
-                return
-            }
-            batchText = content
-            batchReportText = nil
-        } catch {
-            batchReportText = DisplayText.describe(error)
-        }
-    }
-
-    /// 按提交顺序与 `result.imported` 逐条对齐，定位本次成功落盘的原始物理行号（1-based）。
-    static func importedLineNumbers(
-        submitted: [(lineNumber: Int, proxy: ProxySettings, password: String?)],
-        imported: [ProxySettings]
-    ) -> Set<Int> {
-        guard !imported.isEmpty else { return [] }
-        var matched: Set<Int> = []
-        var importIndex = 0
-        for entry in submitted where importIndex < imported.count {
-            let candidateHost = entry.proxy.host.trimmingCharacters(in: .whitespacesAndNewlines)
-            let candidateUser = entry.proxy.username?.trimmingCharacters(in: .whitespacesAndNewlines)
-            if candidateUser?.isEmpty == true { continue }
-            if candidateUser != nil, entry.password?.isEmpty != false { continue }
-
-            let saved = imported[importIndex]
-            guard entry.proxy.kind == saved.kind,
-                  candidateHost == saved.host,
-                  entry.proxy.port == saved.port,
-                  candidateUser == saved.username else {
-                continue
-            }
-
-            let baseName = entry.proxy.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            let expectedBaseName = baseName.isEmpty
-                ? "\(DisplayText.proxyKind(entry.proxy.kind)) · \(candidateHost)"
-                : baseName
-            guard saved.name == expectedBaseName || saved.name.hasPrefix("\(expectedBaseName) (") else {
-                continue
-            }
-
-            matched.insert(entry.lineNumber)
-            importIndex += 1
-        }
-        return matched
-    }
-
-    /// 按与 `ProxyStringParser.parseBatch` 一致的物理行号切分，精准剔除指定行并保留注释与失败行。
-    static func removingPhysicalLines(_ lineNumbers: Set<Int>, from raw: String) -> String {
-        guard !lineNumbers.isEmpty else { return raw }
-        var text = raw
-        while text.hasPrefix("\u{FEFF}") {
-            text.removeFirst()
-        }
-        let normalized = text
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-            .replacingOccurrences(of: "\u{0085}", with: "\n")
-            .replacingOccurrences(of: "\u{2028}", with: "\n")
-            .replacingOccurrences(of: "\u{2029}", with: "\n")
-        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        let remaining = lines.enumerated().compactMap { index, line in
-            lineNumbers.contains(index + 1) ? nil : line
-        }
-        return remaining.joined(separator: "\n")
-    }
-
-    private func importBatch(_ validLines: [BatchProxyParseLine]) {
+    private func importBatch() {
         guard !isBusy else { return }
         isImportingBatch = true
-        let submitted: [(lineNumber: Int, proxy: ProxySettings, password: String?)] = validLines.compactMap { line in
-            guard let parsed = line.parsed else { return nil }
-            let effectiveKind = parsed.kind ?? batchDefaultKind
-            let proxy = ProxySettings(
-                name: parsed.defaultDisplayName(fallbackKind: batchDefaultKind),
-                kind: effectiveKind,
-                host: parsed.host,
-                port: parsed.port,
-                username: parsed.username
-            )
-            return (lineNumber: line.lineNumber, proxy: proxy, password: parsed.password)
-        }
-        let result = model.importProxiesBatch(
-            submitted.map { (proxy: $0.proxy, password: $0.password) },
-            selectFirstImported: true
-        )
-        if result.skipped.isEmpty {
-            dismiss()
-        } else {
+        Task { @MainActor in
+            // 先让进度指示器渲染出来，再执行批量落盘与钥匙串写入。
+            await Task.yield()
+            let isFinished = batch.importAll(into: model)
             isImportingBatch = false
-            if !result.imported.isEmpty {
-                let importedLines = Self.importedLineNumbers(submitted: submitted, imported: result.imported)
-                let updatedText = Self.removingPhysicalLines(importedLines, from: batchText)
-                if updatedText != batchText {
-                    preserveBatchReportOnNextTextChange = true
-                    batchText = updatedText
-                    cachedBatchLines = ProxyStringParser.parseBatch(updatedText)
-                }
-            }
-            let details = result.skipped.prefix(3)
-                .map { L10n.text("%@：%@", $0.name, $0.reason) }
-                .joined(separator: L10n.text("；"))
-            batchReportText = L10n.text("已导入 %lld 条，跳过 %lld 条（%@）。",
-                                        result.imported.count,
-                                        result.skipped.count,
-                                        details)
+            if isFinished { dismiss() }
         }
     }
 
@@ -1039,15 +1027,19 @@ struct ProxyEditorView: View {
             errorText = L10n.text("剪贴板中没有可识别的代理字符串（支持 ip:端口:用户名:密码 或 socks5://…）。")
             return
         }
-        applyParsedProxy(parsed)
+        let previousHost = trimmedHost.isEmpty ? original?.host : host
+        fill(from: parsed, previousHost: previousHost)
     }
 
-    private func applyParsedProxyIfNeeded(oldValue: String, newValue: String) {
-        guard let parsed = ProxyStringParser.parseForAutoFill(oldValue: oldValue, newValue: newValue) else { return }
-        applyParsedProxy(parsed)
+    private func applyParsedProxyIfNeeded(oldValue: String, newValue: String) -> Bool {
+        guard let parsed = ProxyStringParser.parseForAutoFill(oldValue: oldValue, newValue: newValue) else { return false }
+        // 清空输入框后再粘贴不能令原登录态失去归属服务器。
+        let previousHost = oldValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? original?.host : oldValue
+        fill(from: parsed, previousHost: previousHost)
+        return true
     }
 
-    private func applyParsedProxy(_ parsed: ParsedProxyString) {
+    private func fill(from parsed: ParsedProxyString, previousHost: String?) {
         if host != parsed.host {
             host = parsed.host
         }
@@ -1059,25 +1051,16 @@ struct ProxyEditorView: View {
         if trimmedName.isEmpty {
             name = parsed.defaultDisplayName(fallbackKind: effectiveKind)
         }
-        let hasAuth: Bool
-        if let parsedUser = parsed.username {
-            authenticated = true
-            username = parsedUser
-            password = parsed.password ?? ""
-            requireExplicitPassword = (original?.username != nil) && (parsed.password?.isEmpty != false)
-            hasAuth = true
-        } else {
-            authenticated = false
-            username = ""
-            password = ""
-            requireExplicitPassword = false
-            hasAuth = false
-        }
+        login.fill(from: parsed, previousHost: previousHost)
         errorText = nil
-        let kindLabel = DisplayText.proxyKind(effectiveKind)
-        autoFillNotice = hasAuth
-            ? L10n.text("已自动识别 %@ · %@:%lld（含认证）", kindLabel, parsed.host, parsed.port)
-            : L10n.text("已自动识别 %@ · %@:%lld", kindLabel, parsed.host, parsed.port)
+        if login.cleared != nil {
+            autoFillNotice = nil
+        } else {
+            let kindLabel = DisplayText.proxyKind(effectiveKind)
+            autoFillNotice = login.isOn
+                ? L10n.text("已自动识别 %@ · %@:%lld（含认证）", kindLabel, parsed.host, parsed.port)
+                : L10n.text("已自动识别 %@ · %@:%lld", kindLabel, parsed.host, parsed.port)
+        }
     }
 
     private func buildDraftProxy() throws -> ProxySettings {
@@ -1089,7 +1072,7 @@ struct ProxyEditorView: View {
         proxy.kind = kind
         proxy.host = trimmedHost
         proxy.port = parsedPort
-        proxy.username = authenticated ? username : nil
+        proxy.username = login.isOn ? login.username : nil
         if !upstreamEnabled || !allowUpstream {
             proxy.upstream = nil
         } else {
@@ -1109,12 +1092,17 @@ struct ProxyEditorView: View {
 
     private func runDraftTest() {
         guard !isBusy else { return }
+        // 逐字输入不会触发自动识别，测试前若服务器栏内是完整代理字符串则先拆解填充。
+        if let parsed = ProxyStringParser.parse(host) {
+            fill(from: parsed, previousHost: original?.host)
+            if login.cleared != nil { return }
+        }
         cancelDraftTest()
         errorText = nil
         do {
             let draft = try buildDraftProxy()
-            let secret = password.isEmpty ? nil : password
-            let allowExisting = !requireExplicitPassword
+            let secret = try login.passwordToSave(forHost: draft.host)
+            let allowExisting = !login.requiresNewPassword(forHost: draft.host)
             let isNew = (original == nil)
             draftTestGeneration &+= 1
             let gen = draftTestGeneration
@@ -1163,10 +1151,16 @@ struct ProxyEditorView: View {
 
     private func save() {
         guard !isBusy else { return }
+        // 逐字输入不会触发自动识别，保存前若服务器栏内仍是完整代理字符串则先拆解填充。
+        if let parsed = ProxyStringParser.parse(host) {
+            fill(from: parsed, previousHost: original?.host)
+            // 先向用户展示被清除的旧凭据提示，不立即落盘。
+            if login.cleared != nil { return }
+        }
         do {
             let draft = try buildDraftProxy()
-            let secret = password.isEmpty ? nil : password
-            let allowExistingPassword = !requireExplicitPassword
+            let secret = try login.passwordToSave(forHost: draft.host)
+            let allowExistingPassword = !login.requiresNewPassword(forHost: draft.host)
             cancelDraftTest()
             isSaving = true
             Task { @MainActor in
@@ -1861,6 +1855,65 @@ private struct ProxyConnectivitySection: View {
         } footer: {
             Text(L10n.text("通过所选代理访问 Cloudflare HTTPS，最多等待 %lld 秒，不回退直连。结果仅代表此测试站点，不修改代理配置。", Int(ProxyConnectionTester.timeout)))
         }
+    }
+}
+
+private struct BatchProxyRowView: View {
+    @Environment(\.managerAppearancePalette) private var palette
+    let row: BatchProxyImportSession.Row
+
+    var body: some View {
+        HStack(spacing: 8) {
+            content
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 6).fill(background))
+        .accessibilityElement(children: .combine)
+    }
+
+    private var background: Color {
+        if case .rejected = row.state { return palette.dangerBadgeFill.opacity(0.5) }
+        return palette.cardBackground
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch row.state {
+        case .ready(let name, let detail, let hasLogin):
+            icon("checkmark.circle.fill", palette.positiveBadgeText)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).font(.callout.weight(.medium)).lineLimit(1)
+                Text(verbatim: detail).font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+            }
+            Spacer()
+            if hasLogin {
+                Text("含认证")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(palette.secondaryText)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(palette.cardSecondaryBackground))
+                    .fixedSize()
+            }
+        case .duplicate(let line):
+            icon("equal.circle", palette.secondaryText)
+            Text(L10n.text("第 %lld 行：与第 %lld 行重复，不会导入。", row.id, line))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case .rejected(let failure):
+            icon("exclamationmark.triangle.fill", palette.dangerBadgeText)
+            Text(L10n.text("第 %lld 行：%@", row.id, DisplayText.proxyParseFailure(failure)))
+                .font(.caption)
+                .foregroundStyle(palette.dangerBadgeText)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// 图标与紧邻文字表达同一语义，向辅助功能隐藏重复朗读。
+    private func icon(_ name: String, _ color: Color) -> some View {
+        Image(systemName: name).foregroundStyle(color).font(.caption).accessibilityHidden(true)
     }
 }
 

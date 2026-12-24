@@ -167,6 +167,21 @@ enum ManagerColorTheme: String, CaseIterable, Identifiable, Sendable {
             selectedPillBackground: active ? Color.white.opacity(0.24) : Color.accentColor.opacity(0.14),
             selectedPillText: active ? .white : Color.accentColor,
             selectedPillBorder: active ? Color.white.opacity(0.36) : .clear,
+            selectedOptionIconColor: isDark
+                ? Color(red: 0.56, green: 0.80, blue: 1.0)
+                : Color(red: 0.00, green: 0.31, blue: 0.70),
+            selectedOptionBackground: isDark
+                ? Color(red: 0.14, green: 0.42, blue: 0.85).opacity(0.24)
+                : Color(red: 0.00, green: 0.44, blue: 0.90).opacity(0.10),
+            selectedOptionIconBackground: isDark
+                ? Color(red: 0.16, green: 0.46, blue: 0.90).opacity(0.28)
+                : Color(red: 0.00, green: 0.44, blue: 0.90).opacity(0.14),
+            selectedOptionBorder: isDark
+                ? Color(red: 0.48, green: 0.74, blue: 1.0).opacity(0.65)
+                : Color(red: 0.00, green: 0.36, blue: 0.78).opacity(0.55),
+            searchPlaceholderColor: isDark
+                ? Color(red: 0.70, green: 0.71, blue: 0.74)
+                : Color(red: 0.38, green: 0.39, blue: 0.42),
             persistentPillBackground: Color.blue.opacity(isDark ? 0.22 : 0.12),
             persistentPillText: isDark ? Color(red: 0.58, green: 0.78, blue: 1.0) : Color(red: 0.04, green: 0.33, blue: 0.72),
             ephemeralPillBackground: Color.orange.opacity(isDark ? 0.24 : 0.15),
@@ -242,6 +257,11 @@ struct ManagerAppearancePalette {
     let selectedPillBackground: Color
     let selectedPillText: Color
     let selectedPillBorder: Color
+    let selectedOptionIconColor: Color
+    let selectedOptionBackground: Color
+    let selectedOptionIconBackground: Color
+    let selectedOptionBorder: Color
+    let searchPlaceholderColor: Color
     let persistentPillBackground: Color
     let persistentPillText: Color
     let ephemeralPillBackground: Color

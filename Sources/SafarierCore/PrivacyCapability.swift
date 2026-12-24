@@ -37,6 +37,8 @@ public enum PrivacyFeature: String, CaseIterable, Codable, CodingKeyRepresentabl
     case webExtensions
     /// 拦截公网网页和扩展对本机、局域网地址的请求（这些地址不走环境代理，可被用来扫描端口）。
     case localNetworkGuard
+    /// 代理环境下关闭会绕过代理直连或本地解析的 WebKit 特性（WebTransport、DNS 预解析、私密点击归因）。
+    case proxyBypassGuard
 }
 
 public enum CapabilityState: Equatable, Codable, Sendable {

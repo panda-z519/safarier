@@ -4,8 +4,8 @@
   <p><strong>专为 macOS 打造的原生 Safari 多环境指纹浏览器</strong></p>
   <p>基于 Apple 真 Safari 内核与 Safari 无痕隐私护盾构建 — 支持多账号独立沙盒、34 款真实 Mac 机型模拟、语言时区自动跟随代理、内置全协议订阅引擎。</p>
   <p>
-    <a href="https://github.com/panda-z519/safarier/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.26-0A84FF?style=flat-square" alt="Release v1.5.26" /></a>
-    <a href="https://github.com/panda-z519/safarier/releases"><img src="https://img.shields.io/badge/Beta-v1.5.27--beta.1-FF9F0A?style=flat-square" alt="Beta v1.5.27-beta.1" /></a>
+    <a href="https://github.com/panda-z519/safarier/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.27-0A84FF?style=flat-square" alt="Release v1.5.27" /></a>
+    <a href="https://github.com/panda-z519/safarier/releases"><img src="https://img.shields.io/badge/Beta-v1.5.28--beta.1-FF9F0A?style=flat-square" alt="Beta v1.5.28-beta.1" /></a>
     <img src="https://img.shields.io/badge/macOS-14.0%2B-1d1d1f?style=flat-square&logo=apple" alt="macOS 14.0+" />
     <img src="https://img.shields.io/badge/Apple%20Silicon%20%26%20Intel-Universal-34C759?style=flat-square" alt="Universal" />
     <img src="https://img.shields.io/badge/Engine-Native%20Safari-007AFF?style=flat-square&logo=safari" alt="Native Safari" />
@@ -30,7 +30,7 @@
 |---|---|---|
 | **外部应用自定义协议确认跳转** | 解决网页通过 `claude://`、`mailto:`、`zoommtg://` 等外部协议回调本机桌面端报错的问题：拦截主框架/iframe/新窗口及扩展弹窗的外部协议跳转，弹出含环境隔离提示的原生确认 Sheet，经确认后交由系统打开对应应用。 | 已提交：[Cd1s/safarier#64](https://github.com/Cd1s/safarier/pull/64)（待合并） |
 | **双更新通道（正式版 / 测试版）与自动转正** | 同一 `Safarier.app` 内置「正式版（推荐）」与「包含测试版（Beta）」双通道切换，遵循 SemVer 2.0.0 预发布排序：首次从正式版切入测试版前自动创建 `0700`/`0600` 配置快照，测试功能合入主干发布正式版后自动无缝升级转正；Homebrew Cask 始终仅跟随正式版。 | 已整理 PR 分支（`feat/update-channel-prerelease`） |
-| **外接扩展市场（Beta 测试版通道）** | 在独立测试版 `v1.5.27-beta.1` 提供外接扩展市场与在线源抢先体验；正式版保持克制的纯 Safari 原生扩展体验，待测试版稳定后再合入正式版。 | Beta 测试版通道（Pre-release） |
+| **外接扩展市场（Beta 测试版通道）** | 在独立测试版 `v1.5.28-beta.1` 提供外接扩展市场与在线源抢先体验；正式版保持克制的纯 Safari 原生扩展体验，待测试版稳定后再合入正式版。 | Beta 测试版通道（Pre-release） |
 | **直连指定物理网卡、DNS 探活与公网 IP** | 为申请甲骨文云等强风控场景隔离电脑主网与手机热点：支持按网卡锁定副网卡直连、启动前 DNS 探活与 `localhost` 放行、公网出口 IP 展示、Clash TUN WebRTC 提醒与 `--local-interface`（离线 Fail-Closed）。 | 已提交：[Cd1s/safarier#58](https://github.com/Cd1s/safarier/pull/58)（待合并） |
 | **纯 Safari 原生扩展与 Userscripts 同步** | 坚持克制的原生 Safari 体验并避开跨浏览器兼容坑：基于公开 `WKWebExtension` 支持离线导入/升级、本机 Safari 扩展发现、双栏扩展中心与 `safarier ext` CLI；内置 Userscripts 三层同步（原生 Safari / 全局 / 单环境）。 | 本 Fork 新增（暂未提 PR） |
 | **侧边栏环境拖拽排序与分组管理** | 方便多账号归类与查找：支持拖拽或右键排序，新建/折叠/解散带色标分组（解散保留环境），详情页无冲突即时换组，CLI 同步展示分组列。 | 本 Fork 新增（暂未提 PR） |
@@ -89,9 +89,9 @@ Cask 会自动选择 Apple Silicon 或 Intel 版本，后续用 `brew upgrade --
 
 | 版本 | 适用电脑 | 下载安装包 |
 |---|---|---|
-| **Apple Silicon 版** | 搭载 **Apple Silicon** 芯片的 Mac | [**`Safarier-v1.5.26-macOS-arm64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
-| **Intel 版** | 搭载 **Intel** 处理器的 Mac | [**`Safarier-v1.5.26-macOS-x86_64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
-| **Universal 通用版** | 双架构合一（Apple Silicon 与 Intel 通用） | [**`Safarier-v1.5.26-macOS-universal.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Apple Silicon 版** | 搭载 **Apple Silicon** 芯片的 Mac | [**`Safarier-v1.5.27-macOS-arm64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Intel 版** | 搭载 **Intel** 处理器的 Mac | [**`Safarier-v1.5.27-macOS-x86_64.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
+| **Universal 通用版** | 双架构合一（Apple Silicon 与 Intel 通用） | [**`Safarier-v1.5.27-macOS-universal.zip`**](https://github.com/panda-z519/safarier/releases/latest) |
 
 1. 解压下载的压缩包，将 **`Safarier.app`** 拖入「**应用程序**」（`/Applications`）文件夹。
 2. 首次打开如果系统弹出安全提示，在「终端」粘贴运行这一行命令即可正常打开：
@@ -106,8 +106,8 @@ Cask 会自动选择 Apple Silicon 或 Intel 版本，后续用 `brew upgrade --
 从 `v1.5.21` 起，同一个 `Safarier.app` 支持应用内切换双更新通道，无需安装两套独立软件：
 
 - **切换入口**：菜单栏 **Safarier → 更新通道**，或管理器右上角菜单 → **更新通道**，可在 **正式版（推荐）** 与 **包含测试版（Beta）** 之间随时切换。
-- **测试版抢先功能**：当前测试版 [**`v1.5.27-beta.1`**](https://github.com/panda-z519/safarier/releases/tag/v1.5.27-beta.1) 额外提供 **外接扩展市场** 抢先体验；正式版保持纯 Safari 原生扩展体验。
-- **自动备份与稳定转正**：首次从正式版升级到测试版前，应用会自动对当前工作区配置文件创建 `0700`/`0600` 权限快照；后续即使切回「正式版」也不会强行降级，待对应正式版（如 `v1.5.27`）发布后将自动原地升级转正。Homebrew Cask 始终只跟踪正式版。
+- **测试版抢先功能**：当前测试版 [**`v1.5.28-beta.1`**](https://github.com/panda-z519/safarier/releases/tag/v1.5.28-beta.1) 额外提供 **外接扩展市场** 抢先体验；正式版保持纯 Safari 原生扩展体验。
+- **自动备份与稳定转正**：首次从正式版升级到测试版前，应用会自动对当前工作区配置文件创建 `0700`/`0600` 权限快照；后续即使切回「正式版」也不会强行降级，待对应正式版（如 `v1.5.28`）发布后将自动原地升级转正。Homebrew Cask 始终只跟踪正式版。
 
 ---
 
@@ -116,6 +116,7 @@ Cask 会自动选择 Apple Silicon 或 Intel 版本，后续用 `brew upgrade --
 | 核心能力 | 实际效果与优势 |
 |---|---|
 | **多环境隔离与一键复制** | 支持 **持久环境**（长期保持账号登录态）与 **临时无痕环境**（关窗即焚）。支持右键或按 **`⌘D`** 一键复制环境配置，秒开新沙盒。 |
+| **秒找账号** | 在管理器按 **`⌘F`**，或在任意浏览窗口按 **`⌥⌘K`**，输入名称、分组、备注、代理、节点、订阅、物理网卡或网址的一部分即可。结果按相关度排序，输入 `3` 时「账号 3」排在「账号 13」前面；中文名支持全拼和首字母（`zfb` 找到支付宝）。按 `↩` 直接打开环境，已在运行就切到前台。 |
 | **环境拖拽排序与分组管理** | 侧边栏支持直接拖动调整环境与分组顺序，支持新建、编辑、折叠与解散带色标的环境分组（解散时组内环境安全保留至「未分组」），并支持跨分组拖拽、右键快速移动与详情页无冲突即时换组；CLI `profile list` 同步展示分组列。 |
 | **启动页签列表** | 每个环境可配置多个网址、调整顺序，并逐项暂停自动打开；启动时在同一窗口按顺序打开已启用项，并将首个启用项作为主页。详见[启动页签说明](docs/startup-tabs.md)。 |
 | **纯 Safari 原生扩展与 Userscripts 同步** | 基于苹果公开 `WKWebExtension`（macOS 15.4+）支持离线导入 Safari 扩展（目录 / `.app` / `.appex` / `.zip`）及原子版本升级，自动发现本机 Safari 扩展并按全局或单环境独立开关；内置 Userscripts 三层脚本同步与隔离（跟随原生 Safari 基准 / 全局默认 / 单环境覆写与白名单，支持原版目录关联与热生效）及 `safarier ext` CLI 管理。 |
@@ -124,7 +125,7 @@ Cask 会自动选择 Apple Silicon 或 Intel 版本，后续用 `brew upgrade --
 | **真机级系统字体隔离** | 默认开启：屏蔽第三方字体，并按生效语言过滤内置及下载的中日韩专用字体；英文环境隐藏宋体、冬青黑体、苹方及其本地化别名，保留常用字体和通用字符回退。修改语言、时区或字体设置后需重启环境。 |
 | **内置全协议代理引擎** | 无需额外开启代理软件。支持直接导入机场订阅链接，或直接粘贴单条/多条节点链接（全面支持 `VLESS` / `Reality`、`VMess`、`Trojan`、`Shadowsocks` / `SS2022`、`AnyTLS`、`SOCKS5`、`HTTP`）。 |
 | **两跳链式代理** | 在代理编辑页为 SOCKS5 / HTTP 出口添加前置：已保存代理、订阅节点或自定义 sing-box 出站 JSON。环境选择此代理后使用完整链路，连接测试显示最终出口 IP；任一跳失败都不会退回单跳或直连。 |
-| **断连阻断，零真实 IP 泄漏** | 每个环境的网页请求与 DNS 解析强制走该环境的独立代理通道；如果节点断开，页面立即停止加载，绝不静默退回本机网络。 |
+| **断连阻断，零真实 IP 泄漏** | 每个环境的网页请求与 DNS 解析强制走该环境的独立代理通道，并默认关闭可能绕过代理的引擎特性与 WebRTC（任一保护无法关闭时 Fail-Closed 阻止启动）；如果节点断开，页面立即停止加载，绝不静默退回本机网络。详见[代理防泄漏核验矩阵](docs/proxy-leaks.md)与[WebRTC 与代理说明](docs/webrtc.md)。 |
 | **直连绕过系统代理与指定物理网卡** | 在出站选择「直连」时可开启「**强制使用本机网络**」，支持自动跟随主物理网卡或锁定指定副网卡（如 Wi-Fi 手机热点，适合申请甲骨文云等需将电脑网络与手机热点直接隔离的场景），启动前自动完成候选 DNS 探活并放行本机 `localhost`，按需展示各网卡真实公网出口 IP，并在检测到 Clash TUN 时提示一键关闭 WebRTC；完全跳过系统代理与虚拟隧道且零影响宿主机其他软件，目标网卡断开时严格 Fail-Closed 阻断不回退。CLI 支持 `--bypass-system-proxy`、`--no-bypass-system-proxy` 与 `--local-interface`。 |
 
 支持 [Clash YAML 订阅及本地文件](docs/clash-upstream-proxies.md)中的 **HTTP / HTTPS、SOCKS5、Shadowsocks / SS2022、VMess、Trojan、AnyTLS、VLESS / Reality、Mieru 和 Hysteria2**（含端口跳跃）。这些节点均可直接绑定环境或用作前置；只导入节点，不应用 Clash 的 DNS、路由规则和监听配置。
@@ -189,6 +190,7 @@ Safarier 完整还原了你在 Mac 上最顺手的 Safari 操作习惯：
 | **重新载入 / 忽略缓存刷新** | `⌘R` / `⌥⌘R` | **缩放页面 / 仅缩放文字** | `⌘+` `⌘-` / `⌥⌘+` `⌥⌘-` |
 | **页内查找 / 用所选内容查找** | `⌘F` / `⌘E` | **网页检查器 / 显示页面源代码** | `⌥⌘I` / `⌥⌘U` |
 | **存储页面为 / 打印与导出 PDF** | `⌘S` / `⌘P` | **查看下载项 / 打开环境管理器** | `⌥⌘L` / `⌥⌘0` |
+| **快速切换环境**（浏览器与管理器） | `⌥⌘K` | **查找环境**（管理器） | `⌘F`，再按 `↑` `↓` `↩`，`Esc` 清空 |
 
 ---
 

@@ -19,53 +19,55 @@ struct AppearancePickerToolbarButton: View {
         Button {
             isPresented.toggle()
         } label: {
-            Label("外观风格", systemImage: "paintpalette")
+            Label(L10n.text("外观风格"), systemImage: "paintpalette")
         }
         .help(L10n.text("外观风格（%@ · %@）", currentStyle.title, currentTheme.title))
-        .accessibilityLabel(Text("外观风格"))
+        .accessibilityLabel(L10n.text("外观风格"))
         .popover(isPresented: $isPresented, arrowEdge: .bottom) {
-            VStack(alignment: .leading, spacing: 12) {
-                // 区块 1：侧边栏风格（独立设置）
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("侧边栏风格")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text("即时生效")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                    }
-                    .padding(.horizontal, 6)
-
-                    ForEach(ManagerSidebarStyle.allCases) { style in
-                        StyleOptionRow(style: style, isSelected: style == currentStyle) {
-                            styleRawValue = style.rawValue
+            ManagerAppearanceProvider(sidebarStyle: currentStyle, colorTheme: currentTheme) {
+                VStack(alignment: .leading, spacing: 12) {
+                    // 区块 1：侧边栏风格（独立设置）
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("侧边栏风格")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("即时生效")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
                         }
-                    }
-                }
-
-                Divider()
-
-                // 区块 2：经典三档外观模式（跟随系统 / 浅色 / 深色）
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("外观模式")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
                         .padding(.horizontal, 6)
 
-                    HStack(spacing: 6) {
-                        ForEach(ManagerColorTheme.allCases) { theme in
-                            ThemeOptionTile(theme: theme, isSelected: theme == currentTheme) {
-                                themeRawValue = theme.rawValue
+                        ForEach(ManagerSidebarStyle.allCases) { style in
+                            StyleOptionRow(style: style, isSelected: style == currentStyle) {
+                                styleRawValue = style.rawValue
                             }
                         }
                     }
-                    .padding(.horizontal, 4)
+
+                    Divider()
+
+                    // 区块 2：经典三档外观模式（跟随系统 / 浅色 / 深色）
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("外观模式")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+
+                        HStack(spacing: 6) {
+                            ForEach(ManagerColorTheme.allCases) { theme in
+                                ThemeOptionTile(theme: theme, isSelected: theme == currentTheme) {
+                                    themeRawValue = theme.rawValue
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 4)
+                    }
                 }
+                .padding(10)
+                .frame(width: 268)
             }
-            .padding(10)
-            .frame(width: 268)
         }
     }
 }
@@ -75,6 +77,7 @@ private struct StyleOptionRow: View {
     let isSelected: Bool
     let action: () -> Void
 
+    @Environment(\.managerAppearancePalette) private var palette
     @State private var isHovered = false
 
     var body: some View {
@@ -82,30 +85,30 @@ private struct StyleOptionRow: View {
             HStack(spacing: 9) {
                 Image(systemName: style.systemImage)
                     .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                    .foregroundStyle(isSelected ? palette.selectedOptionIconColor : palette.secondaryText)
                     .frame(width: 22, height: 22)
                     .background(
                         RoundedRectangle(cornerRadius: 6)
-                            .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.05))
+                            .fill(isSelected ? palette.selectedOptionIconBackground : palette.cardSecondaryBackground)
                     )
 
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 5) {
                         Text(style.title)
                             .font(.callout.weight(.medium))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(palette.primaryText)
                         if style == .defaultStyle {
                             Text("默认")
                                 .font(.caption2.weight(.medium))
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 0.5)
-                                .foregroundStyle(.secondary)
-                                .background(Capsule().fill(Color.primary.opacity(0.08)))
+                                .foregroundStyle(palette.secondaryText)
+                                .background(Capsule().fill(palette.hoverBackground))
                         }
                     }
                     Text(style.subtitle)
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.secondaryText)
                         .lineLimit(1)
                 }
 
@@ -113,7 +116,7 @@ private struct StyleOptionRow: View {
 
                 Image(systemName: "checkmark")
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(palette.selectedOptionIconColor)
                     .opacity(isSelected ? 1 : 0)
             }
             .padding(.horizontal, 8)
@@ -121,7 +124,7 @@ private struct StyleOptionRow: View {
             .contentShape(RoundedRectangle(cornerRadius: 8))
             .background(
                 RoundedRectangle(cornerRadius: 8)
-                    .fill(isSelected ? Color.accentColor.opacity(0.10) : (isHovered ? Color.primary.opacity(0.055) : Color.clear))
+                    .fill(isSelected ? palette.selectedOptionBackground : (isHovered ? palette.hoverBackground : Color.clear))
             )
         }
         .buttonStyle(.plain)
@@ -134,6 +137,7 @@ private struct ThemeOptionTile: View {
     let isSelected: Bool
     let action: () -> Void
 
+    @Environment(\.managerAppearancePalette) private var palette
     @State private var isHovered = false
 
     var body: some View {
@@ -141,10 +145,10 @@ private struct ThemeOptionTile: View {
             VStack(spacing: 4) {
                 Image(systemName: theme.systemImage)
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                    .foregroundStyle(isSelected ? palette.selectedOptionIconColor : palette.secondaryText)
                 Text(theme.title)
                     .font(.caption2.weight(isSelected ? .semibold : .medium))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(palette.primaryText)
                     .lineLimit(1)
             }
             .padding(.horizontal, 6)
@@ -153,11 +157,11 @@ private struct ThemeOptionTile: View {
             .contentShape(RoundedRectangle(cornerRadius: 8))
             .background(
                 RoundedRectangle(cornerRadius: 8)
-                    .fill(isSelected ? Color.accentColor.opacity(0.12) : (isHovered ? Color.primary.opacity(0.055) : Color.primary.opacity(0.03)))
+                    .fill(isSelected ? palette.selectedOptionBackground : (isHovered ? palette.hoverBackground : palette.cardSecondaryBackground))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(isSelected ? Color.accentColor.opacity(0.65) : Color.primary.opacity(0.08), lineWidth: 1)
+                    .strokeBorder(isSelected ? palette.selectedOptionBorder : palette.borderColor, lineWidth: 1)
             )
         }
         .buttonStyle(.plain)

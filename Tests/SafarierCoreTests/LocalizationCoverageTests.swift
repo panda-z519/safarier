@@ -1,12 +1,13 @@
 import XCTest
 import SafarierCore
 
-/// 本地化覆盖率：英文表与俄文表（键 = 源码中文原文）、源码里的调用点、以及打包用的简体中文表必须对得上。
-/// 这些检查都跑真实文件 / 真实脚本，翻译时漏键、重复键、俄英表漂移、占位符写错、中文表过期都会让测试变红。
+/// 本地化覆盖率：各语种表（键 = 源码中文原文）、源码里的调用点、以及打包用的简体中文表必须对得上。
+/// 这些检查都跑真实文件 / 真实脚本，翻译时漏键、重复键、废弃孤儿键、占位符写错、中文表过期都会让测试变红。
 final class LocalizationCoverageTests: XCTestCase {
     private static let repositoryRoot = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     private static let englishTableURL = repositoryRoot.appendingPathComponent("Resources/en.lproj/Localizable.strings")
+    private static let resourcesURL = repositoryRoot.appendingPathComponent("Resources")
     private static let russianTableURL = repositoryRoot.appendingPathComponent("Resources/ru.lproj/Localizable.strings")
     private static let sourcesURL = repositoryRoot.appendingPathComponent("Sources")
 
@@ -39,12 +40,13 @@ final class LocalizationCoverageTests: XCTestCase {
     /// `PropertyListSerialization` 遇到重复键会静默覆盖，必须直接扫描 `.strings` 源码防重复键漂移。
     func testLocalizedTablesHaveNoDuplicateKeys() throws {
         var failures: [String] = []
-        for (label, url) in [("en.lproj", Self.englishTableURL), ("ru.lproj", Self.russianTableURL)] {
+        for language in try shippedLanguages() {
+            let url = tableURL(for: language)
             let entries = try scanStringsEntries(at: url)
             var firstLineByKey: [String: Int] = [:]
             for entry in entries {
                 if let firstLine = firstLineByKey[entry.key] {
-                    failures.append("\(label) 存在重复键（L\(firstLine) 与 L\(entry.line)）：\(quoted(entry.key))")
+                    failures.append("\(language).lproj 存在重复键（L\(firstLine) 与 L\(entry.line)）：\(quoted(entry.key))")
                 } else {
                     firstLineByKey[entry.key] = entry.line
                 }
@@ -70,6 +72,73 @@ final class LocalizationCoverageTests: XCTestCase {
     func testRussianTableKeepsKnownTranslation() throws {
         let table = try russianTable()
         XCTAssertEqual(table["GitHub 中文化插件"], "Китайская локализация GitHub", "俄文表关键译文应保持准确")
+    }
+
+    // MARK: - 全语种表一致性、占位符与去重门禁
+
+    /// 任一随包语种表缺键会让界面夹杂中文，多出键会掩盖新文案漏译，空值或占位符错配会在运行时错位。
+    /// 直接扫描 `Resources/*.lproj`，后续新增语种会自动纳入检查。
+    func testEveryShippedTableMatchesEnglishKeysAndPlaceholders() throws {
+        let english = try englishTable()
+        let languages = try shippedLanguages()
+        XCTAssertTrue(Set(["en", "ru", "tr"]).isSubset(of: languages), "仅发现语种表：\(languages)")
+
+        var failures: [String] = []
+        for language in languages {
+            let table = try self.table(for: language)
+            for key in Set(english.keys).subtracting(table.keys).sorted() {
+                failures.append("\(language): 缺少键 \(quoted(key))")
+            }
+            for key in Set(table.keys).subtracting(english.keys).sorted() {
+                failures.append("\(language): 存在英文表没有的多余键 \(quoted(key))")
+            }
+            for (key, value) in table.sorted(by: { $0.key < $1.key }) {
+                if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    failures.append("\(language): 译文为空 \(quoted(key))")
+                }
+                let keyFormat = scanFormatSpecifiers(key)
+                let valueFormat = scanFormatSpecifiers(value)
+                if !valueFormat.invalid.isEmpty {
+                    failures.append("\(language): 存在不认识的占位符 \(valueFormat.invalid)：\(quoted(key)) → \(quoted(value))")
+                }
+                if !placeholdersMatch(expected: keyFormat, actual: valueFormat) {
+                    failures.append("\(language): 占位符不一致（\(keyFormat.descriptions) → \(valueFormat.descriptions)）：\(quoted(key)) → \(quoted(value))")
+                }
+            }
+        }
+        XCTAssertTrue(failures.isEmpty, failures.joined(separator: "\n"))
+    }
+
+    /// `.strings` 解析器会静默吞掉重复键中的一条，导致另一条译文成为死文案。
+    func testNoShippedTableDefinesAKeyTwice() throws {
+        let entry = try NSRegularExpression(pattern: #"^"((?:[^"\\]++|\\.)*+)"\s*="#, options: .anchorsMatchLines)
+        for language in try shippedLanguages() {
+            let text = try String(contentsOf: tableURL(for: language), encoding: .utf8)
+            let keys = entry.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
+                Range($0.range(at: 1), in: text).map { String(text[$0]) }
+            }
+            XCTAssertEqual(Set(keys).count, try table(for: language).count, "\(language): 正则扫描漏掉了部分条目")
+            let repeated = Dictionary(grouping: keys, by: { $0 }).filter { $0.value.count > 1 }.keys.sorted()
+            XCTAssertEqual(repeated, [], "\(language): 存在重复定义的键")
+        }
+    }
+
+    /// 清理源码中已经删除的旧文案，防止孤儿键长期堆积在所有语种表里。
+    func testNoOrphanedKeysInEnglishTable() throws {
+        let english = try englishTable()
+        let sources = try swiftSources()
+        XCTAssertFalse(sources.isEmpty, "没有扫到 Sources 下的 Swift 源码")
+
+        var allSourceLiterals: Set<String> = []
+        for source in sources {
+            allSourceLiterals.formUnion(source.tokens.allStringLiterals)
+        }
+        let orphans = Set(english.keys).subtracting(allSourceLiterals).sorted()
+        XCTAssertEqual(
+            orphans,
+            [],
+            "英文表存在未被 Sources 引用的废弃孤儿键：\n" + orphans.map { quoted($0) }.joined(separator: "\n")
+        )
     }
 
     // MARK: - 源码调用点
@@ -186,8 +255,8 @@ final class LocalizationCoverageTests: XCTestCase {
             if !valueFormat.invalid.isEmpty {
                 failures.append("\(label) 译文里有不认识的占位符 \(valueFormat.invalid)：\(quoted(key)) → \(quoted(value))")
             }
-            if keyFormat.specifiers != valueFormat.specifiers {
-                failures.append("\(label) 占位符不一致：\(quoted(key)) → \(quoted(value))（\(keyFormat.specifiers) · \(valueFormat.specifiers)）")
+            if !placeholdersMatch(expected: keyFormat, actual: valueFormat) {
+                failures.append("\(label) 占位符不一致：\(quoted(key)) → \(quoted(value))（\(keyFormat.descriptions) · \(valueFormat.descriptions)）")
             }
         }
         XCTAssertTrue(failures.isEmpty, failures.joined(separator: "\n"))
@@ -284,6 +353,25 @@ final class LocalizationCoverageTests: XCTestCase {
         return entries
     }
 
+    private func shippedLanguages() throws -> [String] {
+        try FileManager.default.contentsOfDirectory(at: Self.resourcesURL, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "lproj" }
+            .map { $0.deletingPathExtension().lastPathComponent }
+            // 简体中文表由打包/开发脚本动态生成，另由专用测试校验。
+            .filter { $0 != "zh-Hans" }
+            .sorted()
+    }
+
+    private func tableURL(for language: String) -> URL {
+        Self.resourcesURL.appendingPathComponent("\(language).lproj/Localizable.strings")
+    }
+
+    private func table(for language: String) throws -> [String: String] {
+        let url = tableURL(for: language)
+        let plist = try PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil)
+        return try XCTUnwrap(plist as? [String: String], "\(url.path) 不是字符串表")
+    }
+
     private func generatedChineseTable() throws -> [String: String] {
         let output = FileManager.default.temporaryDirectory
             .appendingPathComponent("LocalizationCoverageTests-\(UUID().uuidString).strings")
@@ -347,12 +435,28 @@ final class LocalizationCoverageTests: XCTestCase {
         "\"\(text)\""
     }
 
-    private struct FormatScan {
-        var specifiers: [String] = []
-        var invalid: [String] = []
+    private struct FormatSpecifier: Equatable {
+        let position: Int?
+        let type: String
+
+        var description: String {
+            if let position {
+                return "%\(position)$\(type)"
+            }
+            return "%\(type)"
+        }
     }
 
-    /// 只认 `%@` / `%lld` / `%lf` / `%d`；`%%` 是字面百分号，跳过。其它 `%` 写法算错误。
+    private struct FormatScan {
+        var specifiers: [FormatSpecifier] = []
+        var invalid: [String] = []
+
+        var descriptions: [String] {
+            specifiers.map(\.description)
+        }
+    }
+
+    /// 识别 `%@` / `%lld` / `%lf` / `%d` 及其位置写法（如 `%1$@` / `%2$lld`）；`%%` 是字面百分号，跳过。其它 `%` 写法算错误。
     private func scanFormatSpecifiers(_ text: String) -> FormatScan {
         let characters = Array(text)
         var result = FormatScan()
@@ -364,24 +468,82 @@ final class LocalizationCoverageTests: XCTestCase {
             }
             if index + 1 < characters.count, characters[index + 1] == "%" {
                 index += 2
-            } else if hasPrefix(characters, at: index, "%lld") {
-                result.specifiers.append("%lld")
-                index += 4
-            } else if hasPrefix(characters, at: index, "%lf") {
-                result.specifiers.append("%lf")
-                index += 3
-            } else if hasPrefix(characters, at: index, "%@") {
-                result.specifiers.append("%@")
-                index += 2
-            } else if hasPrefix(characters, at: index, "%d") {
-                result.specifiers.append("%d")
-                index += 2
+                continue
+            }
+
+            var cursor = index + 1
+            var position: Int? = nil
+            var digits = ""
+            while cursor < characters.count, characters[cursor].isASCII, characters[cursor].isNumber {
+                digits.append(characters[cursor])
+                cursor += 1
+            }
+            if !digits.isEmpty, cursor < characters.count, characters[cursor] == "$" {
+                if let parsed = Int(digits), parsed > 0 {
+                    position = parsed
+                    cursor += 1
+                } else {
+                    result.invalid.append(String(characters[index..<min(cursor + 2, characters.count)]))
+                    index += 1
+                    continue
+                }
+            } else {
+                cursor = index + 1
+            }
+
+            if hasPrefix(characters, at: cursor, "lld") {
+                result.specifiers.append(FormatSpecifier(position: position, type: "lld"))
+                index = cursor + 3
+            } else if hasPrefix(characters, at: cursor, "lf") {
+                result.specifiers.append(FormatSpecifier(position: position, type: "lf"))
+                index = cursor + 2
+            } else if hasPrefix(characters, at: cursor, "@") {
+                result.specifiers.append(FormatSpecifier(position: position, type: "@"))
+                index = cursor + 1
+            } else if hasPrefix(characters, at: cursor, "d") {
+                result.specifiers.append(FormatSpecifier(position: position, type: "d"))
+                index = cursor + 1
             } else {
                 result.invalid.append(String(characters[index..<min(index + 4, characters.count)]))
                 index += 1
             }
         }
         return result
+    }
+
+    /// 核对译文占位符与中文键一致：顺序写法逐位比对；位置写法（如 `%2$@`）核对每个位置索引的类型与数量且禁止混用。
+    private func placeholdersMatch(expected: FormatScan, actual: FormatScan) -> Bool {
+        let expectedPositional = expected.specifiers.contains { $0.position != nil }
+        let expectedNonPositional = expected.specifiers.contains { $0.position == nil }
+        let actualPositional = actual.specifiers.contains { $0.position != nil }
+        let actualNonPositional = actual.specifiers.contains { $0.position == nil }
+        if (expectedPositional && expectedNonPositional) || (actualPositional && actualNonPositional) {
+            return false
+        }
+
+        if !expectedPositional && !actualPositional {
+            return expected.specifiers.map(\.type) == actual.specifiers.map(\.type)
+        }
+
+        func indexedTypes(from specifiers: [FormatSpecifier], positional: Bool) -> [Int: String]? {
+            var map: [Int: String] = [:]
+            for (offset, spec) in specifiers.enumerated() {
+                let idx = positional ? (spec.position ?? -1) : (offset + 1)
+                guard idx >= 1 else { return nil }
+                if let existing = map[idx], existing != spec.type {
+                    return nil
+                }
+                map[idx] = spec.type
+            }
+            return map
+        }
+
+        guard let expectedMap = indexedTypes(from: expected.specifiers, positional: expectedPositional),
+              let actualMap = indexedTypes(from: actual.specifiers, positional: actualPositional),
+              expected.specifiers.count == actual.specifiers.count else {
+            return false
+        }
+        return expectedMap == actualMap
     }
 
     private func hasPrefix(_ characters: [Character], at index: Int, _ prefix: String) -> Bool {
@@ -481,6 +643,28 @@ private extension Array where Element == SwiftToken {
             }
         }
         return sites
+    }
+
+    /// 源码里出现过的全部纯字符串字面量（含相邻 `+` 拼接），用于识别已不再被引用的废弃孤儿键。
+    var allStringLiterals: Set<String> {
+        var literals: Set<String> = []
+        var index = 0
+        while index < count {
+            if case .string(let first) = self[index].kind {
+                literals.insert(first)
+                var combined = first
+                var cursor = index + 1
+                while cursor + 1 < count,
+                      isPunctuation(self[cursor], "+"),
+                      case .string(let next) = self[cursor + 1].kind {
+                    combined += next
+                    literals.insert(combined)
+                    cursor += 2
+                }
+            }
+            index += 1
+        }
+        return literals
     }
 }
 

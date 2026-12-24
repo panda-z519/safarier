@@ -1,4 +1,5 @@
 import SwiftUI
+import SafarierCore
 import SafarierNetwork
 
 struct CustomOutboundJSONEditor: View {
@@ -15,7 +16,7 @@ struct CustomOutboundJSONEditor: View {
                 .font(.system(.body, design: .monospaced))
                 .autocorrectionDisabled()
                 .frame(minHeight: 190)
-                .accessibilityLabel("sing-box 出站 JSON")
+                .accessibilityLabel(L10n.text("sing-box 出站 JSON"))
             Text("填写一个出站对象，不是完整配置。可包含认证信息；复制或分享前请移除密码。")
                 .font(.caption)
                 .foregroundStyle(.secondary)

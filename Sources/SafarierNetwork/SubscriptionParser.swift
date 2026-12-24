@@ -1,4 +1,6 @@
 import Foundation
+import struct Network.IPv4Address
+import struct Network.IPv6Address
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -94,14 +96,19 @@ public enum SubscriptionParser {
             return try parseShadowsocksURI(body, name: name)
         }
         if socksPrefixes.contains(where: lowered.hasPrefix) {
+            guard !hasSecondServer(line) else { throw SubscriptionParseError.invalidLine(line) }
             return try parseSocksURI(body, name: name)
         }
         if let schemeRange = lowered.range(of: "://") {
             let rawScheme = String(lowered[..<schemeRange.lowerBound])
             let supported = ["vless", "vmess", "trojan", "anytls"]
             if !rawScheme.isEmpty, !supported.contains(rawScheme) {
-                throw SubscriptionParseError.unsupportedScheme(rawScheme)
+                throw SubscriptionParseError.unsupportedScheme(displayableScheme(rawScheme))
             }
+        }
+        // 要求必须包含 `://`，防止无 `://` 凭据行（如 `hunter2:secret@192.0.2.1:1080`）穿透 `URL(string:)` 回显敏感前缀。
+        guard lowered.contains("://") else {
+            throw SubscriptionParseError.invalidLine(line)
         }
         // `://host` 这种没写协议的行：URL 会给出空的协议名，按写错了处理，不当成「不支持的协议」跳过。
         guard let url = URL(string: body), let scheme = url.scheme?.lowercased(), !scheme.isEmpty else {
@@ -112,8 +119,50 @@ public enum SubscriptionParser {
         case "vmess": return try parseVMess(url, name: name)
         case "trojan": return try parseTrojan(url, name: name)
         case "anytls": return try parseAnyTLS(url, name: name)
-        default: throw SubscriptionParseError.unsupportedScheme(scheme)
+        default: throw SubscriptionParseError.unsupportedScheme(displayableScheme(scheme))
         }
+    }
+
+    /// The scheme is shown to the user, but the text in front of `://` can be anything, for example `alice:secret://x` or `alice:secret@host https`.
+    /// 仅按空白取末尾词，并严格校验 `^[a-z][a-z0-9+.-]{0,15}$`（拒绝 `:`/`@` 等字符），防止密码回显。
+    private static func displayableScheme(_ text: String) -> String {
+        let name = text.split(omittingEmptySubsequences: false, whereSeparator: \.isWhitespace).last.map(String.init) ?? ""
+        guard (1...16).contains(name.utf8.count),
+              let first = name.utf8.first, (0x61...0x7A).contains(first),
+              name.unicodeScalars.allSatisfy({ scalar in
+                  switch scalar {
+                  case "a"..."z", "0"..."9", "+", ".", "-": return true
+                  default: return false
+                  }
+              }) else {
+            return "?"
+        }
+        // Words in front of a supported link: naming its scheme as unsupported would be wrong.
+        let supported = ["vless://", "vmess://", "trojan://", "anytls://"] + shadowsocksPrefixes + socksPrefixes
+        return supported.contains(name + "://") ? "?" : name
+    }
+
+    /// `socks5://alice:1080#secret@proxy.example:1080` with an unescaped `#`, `/` or `?` in the password. Read by the book, the server
+    /// is `alice` and the node name shows the password. An IP address cannot be a user name, so there the rest is a remark.
+    private static func hasSecondServer(_ line: String) -> Bool {
+        guard let scheme = line.range(of: "://") else { return false }
+        let rest = line[scheme.upperBound...]
+        func isDelimiter(_ character: Character) -> Bool { "/?#".contains(character) }
+        guard let end = rest.firstIndex(where: isDelimiter), !rest[..<end].contains("@"),
+              let (host, _) = hostAndPort(String(rest[..<end])), !isIPAddress(host), host.lowercased() != "localhost" else { return false }
+        return rest[end...].split(separator: "@", omittingEmptySubsequences: false).dropFirst().contains { part in
+            guard let (second, _) = hostAndPort(String(part.prefix { !isDelimiter($0) })) else { return false }
+            return second.contains(".") || isIPAddress(second)
+        }
+    }
+
+    /// Without this a path such as `/x@other.example:2` replaces the server, because the last `@` counts.
+    /// A Base64 password with `/` stays whole: the text in front of its `/` does not end with a server.
+    private static func droppingPath(_ authority: String) -> String {
+        guard let slash = authority.firstIndex(of: "/") else { return authority }
+        let head = authority[..<slash]
+        guard let at = head.lastIndex(of: "@"), hostAndPort(String(head[head.index(after: at)...])) != nil else { return authority }
+        return String(head)
     }
 
     private static func parseVLESS(_ url: URL, name: String?) throws -> SubscriptionNode {
@@ -179,6 +228,7 @@ public enum SubscriptionParser {
             authority = String(authority[..<question])
         }
         while authority.hasSuffix("/") { authority.removeLast() }
+        authority = droppingPath(authority)
         if !authority.contains("@") {
             let token = authority.removingPercentEncoding ?? authority
             guard let data = decodeBase64(token), let text = String(data: data, encoding: .utf8) else { throw invalid }
@@ -235,9 +285,29 @@ public enum SubscriptionParser {
             host = String(value[..<colon])
             portText = value[value.index(after: colon)...]
         }
-        guard !host.isEmpty, !host.contains(":") || value.hasPrefix("["),
+        // `Int` also accepts `+443`. 方括号内仅允许合法 IPv6 字面量。
+        guard !host.isEmpty, value.hasPrefix("[") ? isIPv6Address(host) : !host.contains(where: { $0.isWhitespace || ":/@?#[]".contains($0) }),
+              portText.utf8.allSatisfy({ (0x30...0x39).contains($0) }),
               let port = Int(portText), (1...65535).contains(port) else { return nil }
         return (host, port)
+    }
+
+    /// 仅接受合法 IPv6 字面量（可选非空合法 `%zone`，如 `fe80::1%en0`）。
+    private static func isIPv6Address(_ text: String) -> Bool {
+        let parts = text.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let address = parts.first, IPv6Address(String(address)) != nil else { return false }
+        if parts.count == 2 {
+            let zone = parts[1]
+            guard !zone.isEmpty, !zone.contains(where: { $0.isWhitespace || ":/@?#[]".contains($0) }) else {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Accepts IPv4 or IPv6 (with optional zone such as `fe80::1%en0`).
+    private static func isIPAddress(_ text: String) -> Bool {
+        (IPv4Address(text) != nil && text.split(separator: ".").count == 4) || isIPv6Address(text)
     }
 
     /// `a=1&b=%3B`：值做百分号解码（不把 `+` 当空格，SIP002 的 plugin 参数用百分号编码）。
@@ -263,6 +333,7 @@ public enum SubscriptionParser {
             parameters = queryValues(String(authority[authority.index(after: question)...]))
             authority = String(authority[..<question])
         }
+        authority = droppingPath(authority)
         var decodedAuthority = false
         if !authority.contains("@"), socksEndpoint(authority) == nil {
             let token = authority.removingPercentEncoding ?? authority
@@ -305,9 +376,7 @@ public enum SubscriptionParser {
 
     private static func socksEndpoint(_ value: String) -> (String, Int)? {
         let endpoint = value.hasSuffix("/") ? String(value.dropLast()) : value
-        guard let (host, port) = hostAndPort(endpoint),
-              !host.contains(where: { $0.isWhitespace || "/@?#".contains($0) }) else { return nil }
-        return (host, port)
+        return hostAndPort(endpoint)
     }
 
     /// `anytls://password@host:port?sni=example.com&insecure=1`。AnyTLS 总是走 TLS。

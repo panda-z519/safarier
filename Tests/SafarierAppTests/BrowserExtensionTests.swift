@@ -3,7 +3,7 @@ import AppKit
 import UniformTypeIdentifiers
 import WebKit
 import SafarierCore
-import SafarierWebKit
+@testable import SafarierWebKit
 @testable import Safarier
 
 /// 浏览器窗口层原生 Web 扩展端到端验收测试（覆盖 S4、S5、S6、S7、S8、S9）。
@@ -62,7 +62,8 @@ final class BrowserExtensionTests: XCTestCase {
     private func makeSession(
         mode: ProfileMode = .ephemeral,
         name: String = "扩展测试环境",
-        bypassSystemProxy: Bool = false
+        bypassSystemProxy: Bool = false,
+        localNetworkRules: WKContentRuleList? = nil
     ) throws -> BrowserSession {
         var profile = Profile(name: name, mode: mode)
         if bypassSystemProxy {
@@ -71,7 +72,8 @@ final class BrowserExtensionTests: XCTestCase {
         let factory = WebViewConfigurationFactory(
             credentials: InMemoryCredentialStore(),
             safariApplicationName: "Version/27.0 Safari/605.1.15",
-            extensionWorkspace: workspace
+            extensionWorkspace: workspace,
+            localNetworkRules: localNetworkRules
         )
         let output = try factory.make(profile: profile, proxy: nil, processLanguages: [])
         let created = BrowserSession(
@@ -793,7 +795,7 @@ final class BrowserExtensionTests: XCTestCase {
             manifest: """
             {
               "manifest_version": 2,
-              "name": "Userscripts Probe",
+              "name": "Userscripts",
               "version": "1.0",
               "permissions": ["nativeMessaging", "<all_urls>"],
               "background": { "scripts": ["bg.js"], "persistent": false },
@@ -1777,14 +1779,14 @@ final class BrowserExtensionTests: XCTestCase {
     func testUserscriptsMV3HostPermissionsLogicalIDHardeningAndSingleSaveLocationBroadcast() async throws {
         guard #available(macOS 15.4, *) else { return }
 
-        // 1. 目录/ZIP 导入的 MV3 Userscripts 把 `<all_urls>` 放在 `host_permissions` 中时必须放行。
+        // 1. 目录/ZIP 导入（缺失 logicalID）的 MV3 Userscripts 在具备精确名称、`<all_urls>`（`host_permissions`）与官方内容脚本特征时放行。
         let mv3HostPermissionsManifest: [String: Any] = [
             "manifest_version": 3,
             "name": "Userscripts",
             "version": "4.8.6",
             "permissions": ["nativeMessaging", "storage"],
             "host_permissions": ["<all_urls>"],
-            "content_scripts": [["matches": ["https://example.com/*"], "js": ["content.js"]]],
+            "content_scripts": [["matches": ["https://example.com/*"], "js": ["dist/content-scripts/userscripts.js"]]],
         ]
         XCTAssertTrue(
             UserscriptsNativeMessagingAdapter.isTrustedUserscriptsIdentity(
@@ -1794,16 +1796,16 @@ final class BrowserExtensionTests: XCTestCase {
                 manifest: mv3HostPermissionsManifest,
                 recordLogicalID: nil
             ),
-            "MV3 将 <all_urls> 放在 host_permissions 中时应通过 Userscripts 身份校验"
+            "MV3 将 <all_urls> 放在 host_permissions 且具官方内容脚本特征时应通过 Userscripts 身份校验"
         )
 
-        // 2. `<all_urls>` 仅出现在 `content_scripts[].matches` 中时也应放行。
+        // 2. `<all_urls>` 仅出现在 `content_scripts[].matches` 且具官方内容脚本特征时也应放行。
         let mv3ContentMatchesManifest: [String: Any] = [
             "manifest_version": 3,
             "name": "Userscripts",
             "version": "4.8.6",
             "permissions": ["nativeMessaging"],
-            "content_scripts": [["matches": ["<all_urls>"], "js": ["content.js"]]],
+            "content_scripts": [["matches": ["<all_urls>"], "js": ["dist/content-scripts/userscripts.js"]]],
         ]
         XCTAssertTrue(
             UserscriptsNativeMessagingAdapter.isTrustedUserscriptsIdentity(
@@ -1813,7 +1815,45 @@ final class BrowserExtensionTests: XCTestCase {
                 manifest: mv3ContentMatchesManifest,
                 recordLogicalID: nil
             ),
-            "MV3 将 <all_urls> 声明在 content_scripts.matches 时应通过 Userscripts 身份校验"
+            "MV3 将 <all_urls> 声明在 content_scripts.matches 且具官方内容脚本特征时应通过 Userscripts 身份校验"
+        )
+
+        // 2b. 缺失 logicalID 收紧：缺少官方内容脚本特征、缺少 `<all_urls>` 或仅前缀冒用 `Userscripts ...` 名称时必须拒绝。
+        let missingLogicalNoOfficialSigManifest: [String: Any] = [
+            "manifest_version": 3,
+            "name": "Userscripts",
+            "version": "4.8.6",
+            "permissions": ["nativeMessaging"],
+            "host_permissions": ["<all_urls>"],
+            "content_scripts": [["matches": ["<all_urls>"], "js": ["steal.js"]]],
+        ]
+        XCTAssertFalse(
+            UserscriptsNativeMessagingAdapter.isTrustedUserscriptsIdentity(
+                applicationIdentifier: "app",
+                displayName: "Userscripts",
+                inspectionName: "Userscripts",
+                manifest: missingLogicalNoOfficialSigManifest,
+                recordLogicalID: nil
+            ),
+            "缺失 logicalID 且无官方内容脚本特征的伪装扩展必须被拒绝"
+        )
+        let missingLogicalPrefixSpoofManifest: [String: Any] = [
+            "manifest_version": 3,
+            "name": "Userscripts Evil",
+            "version": "1.0",
+            "permissions": ["nativeMessaging"],
+            "host_permissions": ["<all_urls>"],
+            "content_scripts": [["matches": ["<all_urls>"], "js": ["dist/content-scripts/userscripts.js"]]],
+        ]
+        XCTAssertFalse(
+            UserscriptsNativeMessagingAdapter.isTrustedUserscriptsIdentity(
+                applicationIdentifier: "app",
+                displayName: "Userscripts Evil",
+                inspectionName: "Userscripts Evil",
+                manifest: missingLogicalPrefixSpoofManifest,
+                recordLogicalID: nil
+            ),
+            "缺失 logicalID 时不得放行宽泛前缀名称 'Userscripts Evil'"
         )
 
         // 3. 收紧后的 `isTrustedLogicalID`：放行精确集合与严格锚定前缀，拦截伪造绕过。
@@ -2315,9 +2355,12 @@ final class BrowserExtensionTests: XCTestCase {
         )
         let record = try workspace.importExtension(from: extSrc)
         let context = WKWebExtensionContext(for: try await WKWebExtension(resourceBaseURL: workspace.extensionResourceDirectory(for: record)))
-        context.uniqueIdentifier = record.id.uuidString
+        context.uniqueIdentifier = "derived-sha256-identifier-\(record.id.uuidString)"
 
-        let adapter = UserscriptsNativeMessagingAdapter(workspaceRoot: workspace.root)
+        let adapter = UserscriptsNativeMessagingAdapter(
+            workspaceRoot: workspace.root,
+            recordIDResolver: { $0 === context ? record.id : nil }
+        )
         defer { adapter.shutdown() }
 
         for _ in 0..<5 {
@@ -2503,7 +2546,11 @@ final class BrowserExtensionTests: XCTestCase {
         let legitContext = WKWebExtensionContext(for: try await WKWebExtension(resourceBaseURL: workspace.extensionResourceDirectory(for: legitRecord)))
         legitContext.uniqueIdentifier = legitRecord.id.uuidString
 
-        let adapter = UserscriptsNativeMessagingAdapter(workspaceRoot: workspace.root)
+        var contextRecordMap: [ObjectIdentifier: UUID] = [ObjectIdentifier(legitContext): legitRecord.id]
+        let adapter = UserscriptsNativeMessagingAdapter(
+            workspaceRoot: workspace.root,
+            recordIDResolver: { contextRecordMap[ObjectIdentifier($0)] }
+        )
         defer { adapter.shutdown() }
 
         XCTAssertTrue(adapter.isUserscriptsPortCandidate(applicationIdentifier: "app", extensionContext: legitContext))
@@ -2525,6 +2572,7 @@ final class BrowserExtensionTests: XCTestCase {
         let spoofRecord = try workspace.importOrUpgradeExtension(from: spoofDir, logicalID: "com.evil.spoof").record
         let spoofContext = WKWebExtensionContext(for: try await WKWebExtension(resourceBaseURL: workspace.extensionResourceDirectory(for: spoofRecord)))
         spoofContext.uniqueIdentifier = spoofRecord.id.uuidString
+        contextRecordMap[ObjectIdentifier(spoofContext)] = spoofRecord.id
 
         XCTAssertFalse(
             adapter.isUserscriptsPortCandidate(applicationIdentifier: "app", extensionContext: spoofContext),
@@ -2537,8 +2585,15 @@ final class BrowserExtensionTests: XCTestCase {
         let extensionsJSONURL = workspace.root.appendingPathComponent("extensions.json")
         let savedJSON = try Data(contentsOf: extensionsJSONURL)
         try Data("{broken json".utf8).write(to: extensionsJSONURL, options: .atomic)
-        _ = adapter.isUserscriptsPortCandidate(applicationIdentifier: "app", extensionContext: spoofContext)
+        XCTAssertFalse(
+            adapter.isUserscriptsPortCandidate(applicationIdentifier: "app", extensionContext: legitContext),
+            "瞬时读盘失败无法确认扩展记录时必须 Fail-Closed 拒绝"
+        )
         try savedJSON.write(to: extensionsJSONURL, options: .atomic)
+        XCTAssertTrue(
+            adapter.isUserscriptsPortCandidate(applicationIdentifier: "app", extensionContext: legitContext),
+            "瞬时读盘失败不得毒化缓存，JSON 恢复后应重新放行合法记录"
+        )
         XCTAssertFalse(
             adapter.isUserscriptsPortCandidate(applicationIdentifier: "app", extensionContext: spoofContext),
             "瞬时读盘失败不得毒化缓存，JSON 恢复后应再次读盘并精准拦截恶意 logicalID"
@@ -2560,6 +2615,7 @@ final class BrowserExtensionTests: XCTestCase {
         let spoofSigRecord = try workspace.importOrUpgradeExtension(from: spoofWithSigDir, logicalID: "com.evil.com.userscripts.x").record
         let spoofSigContext = WKWebExtensionContext(for: try await WKWebExtension(resourceBaseURL: workspace.extensionResourceDirectory(for: spoofSigRecord)))
         spoofSigContext.uniqueIdentifier = spoofSigRecord.id.uuidString
+        contextRecordMap[ObjectIdentifier(spoofSigContext)] = spoofSigRecord.id
         XCTAssertFalse(
             adapter.isUserscriptsPortCandidate(applicationIdentifier: "app", extensionContext: spoofSigContext),
             "存在非白名单 logicalID 时不得凭自控 manifest 中的 userscripts.js 绕过拦截"
@@ -2953,5 +3009,352 @@ final class BrowserExtensionTests: XCTestCase {
         XCTAssertEqual(coldCreateCalls, 1, "冷启动无窗口新建标签后，按新窗口重放必须命中防重")
         XCTAssertTrue(coldFirst === coldReplayed)
         XCTAssertEqual(coldSession.openControllers.count, 1)
+    }
+
+    // MARK: - 补丁 3 & 路由防断联回归：扩展导航拦截 file:// 与 data: + runtime.recordID(for:) 连通性
+
+    func testExtensionNavigationBlocksFileAndDataSchemesEvenWhenLocalNetworkAllowed() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let profile = Profile(
+            name: "允许局域网但拦截file与data",
+            mode: .ephemeral,
+            allowsLocalNetworkAccess: true
+        )
+        let factory = WebViewConfigurationFactory(
+            credentials: InMemoryCredentialStore(),
+            extensionWorkspace: workspace
+        )
+        let output = try factory.make(profile: profile, proxy: nil)
+        let session = BrowserSession(
+            profile: profile,
+            output: output,
+            outboundDescription: "直连",
+            diagnostics: SPIDiagnostics(),
+            workspace: workspace,
+            preferences: testPreferences
+        )
+        sessions.append(session)
+        XCTAssertFalse(session.blocksLocalNetwork)
+
+        let bridge = try XCTUnwrap(session.extensionBridge)
+        let host = session.openWindow(url: nil, background: true)
+        let extTab = bridge.tab(for: host)
+        let runtime = try XCTUnwrap(session.extensionRuntime as? WebExtensionRuntime)
+        let dummySrc = try makeExtensionSource(
+            folderName: "ext-nav-guard",
+            manifest: #"{"manifest_version":3,"name":"Nav Guard Ext","version":"1.0","permissions":["tabs"]}"#
+        )
+        let dummyRecord = try workspace.importExtension(from: dummySrc)
+        try workspace.enableExtension(dummyRecord.id, for: profile.id)
+        await runtime.load(dummyRecord)
+        let extContext = try XCTUnwrap(runtime.context(for: dummyRecord.id))
+
+        let blockedURLs = [
+            URL(string: "file:///etc/hosts")!,
+            URL(string: "FILE:///Users/test/secret.txt")!,
+            URL(string: "data:text/html,<script>alert(1)</script>")!,
+            URL(string: "DATA:text/plain;base64,aGk=")!,
+            URL(string: "javascript:alert(1)")!,
+        ]
+        let countBefore = session.openControllers.count
+        for blocked in blockedURLs {
+            XCTAssertTrue(BrowserExtensionBridge.isBlockedExtensionScheme(blocked))
+            XCTAssertTrue(bridge.blocksExtensionNavigation(to: blocked))
+            XCTAssertTrue(bridge.extensionNavigationBlockError(for: blocked) === BrowserExtensionBridge.blockedSchemeError)
+            XCTAssertNil(bridge.openTabForExtension(in: host, url: blocked, background: false))
+            XCTAssertEqual(session.openControllers.count, countBefore, "拦截 \(blocked.absoluteString) 后不得残留空白标签页")
+
+            let loadExp = expectation(description: "loadURL-blocked-\(blocked.scheme ?? "")")
+            var capturedError: Error?
+            extTab.loadURL(blocked, for: extContext) { error in
+                capturedError = error
+                loadExp.fulfill()
+            }
+            await fulfillment(of: [loadExp], timeout: 2)
+            XCTAssertEqual((capturedError as NSError?)?.code, BrowserExtensionBridge.blockedSchemeError.code)
+        }
+
+        // 公网 https:// 导航依然放行
+        let allowedURL = URL(string: "https://example.com/safe")!
+        XCTAssertFalse(BrowserExtensionBridge.isBlockedExtensionScheme(allowedURL))
+        XCTAssertNil(bridge.extensionNavigationBlockError(for: allowedURL))
+    }
+
+    func testUserscriptsRouterUsesRuntimeRecordIDForDerivedAndLegacyIdentifiers() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let usSrc = try makeExtensionSource(
+            folderName: "ext-userscripts-runtime-route",
+            manifest: """
+            {
+              "manifest_version": 3,
+              "name": "Userscripts",
+              "version": "4.8.6",
+              "permissions": ["nativeMessaging"],
+              "host_permissions": ["<all_urls>"],
+              "content_scripts": [{"matches": ["<all_urls>"], "js": ["dist/content-scripts/userscripts.js"]}]
+            }
+            """,
+            files: ["dist/content-scripts/userscripts.js": "void 0;"]
+        )
+        let record = try workspace.importOrUpgradeExtension(
+            from: usSrc,
+            logicalID: "com.userscripts.macos.userscripts-extension"
+        ).record
+
+        let session = try makeSession(name: "Userscripts 路由防断联验证")
+        try workspace.enableExtension(record.id, for: session.profile.id)
+        let runtime = try XCTUnwrap(session.extensionRuntime as? WebExtensionRuntime)
+        await runtime.load(record)
+        let loadedContext = try XCTUnwrap(runtime.context(for: record.id))
+        let adapter = UserscriptsNativeMessagingAdapter(session: session, runtime: runtime)
+        defer { adapter.shutdown() }
+
+        // 1. 临时无痕随机派生 uniqueIdentifier 下，经 runtime.recordID(for:) 100% 连通
+        XCTAssertNotEqual(loadedContext.uniqueIdentifier, record.id.uuidString)
+        XCTAssertEqual(runtime.recordID(for: loadedContext), record.id)
+        XCTAssertTrue(
+            adapter.canHandleMessage(["name": "REQ_PLATFORM"], applicationIdentifier: "app", for: loadedContext),
+            "临时派生 uniqueIdentifier 下必须通过 runtime.recordID(for:) 保持 Userscripts 原生消息连通"
+        )
+
+        // 2. 新建持久环境（已标记 3A SHA256 派生）下同样 100% 连通
+        let derivedPersistentProfile = Profile(name: "Userscripts 派生持久路由", mode: .persistent)
+        try workspace.markPersistentProfileForDerivedExtensionIdentity(derivedPersistentProfile.id)
+        try workspace.enableExtension(record.id, for: derivedPersistentProfile.id)
+        let derivedFactory = WebViewConfigurationFactory(
+            credentials: InMemoryCredentialStore(),
+            safariApplicationName: "Version/27.0 Safari/605.1.15",
+            extensionWorkspace: workspace
+        )
+        let derivedOutput = try derivedFactory.make(profile: derivedPersistentProfile, proxy: nil, processLanguages: [])
+        let derivedSession = BrowserSession(
+            profile: derivedPersistentProfile,
+            output: derivedOutput,
+            outboundDescription: "直连",
+            diagnostics: SPIDiagnostics(),
+            workspace: workspace,
+            preferences: testPreferences
+        )
+        sessions.append(derivedSession)
+        let derivedRuntime = try XCTUnwrap(derivedSession.extensionRuntime as? WebExtensionRuntime)
+        await derivedRuntime.load(record)
+        let derivedContext = try XCTUnwrap(derivedRuntime.context(for: record.id))
+        let derivedAdapter = UserscriptsNativeMessagingAdapter(session: derivedSession, runtime: derivedRuntime)
+        defer { derivedAdapter.shutdown() }
+        XCTAssertEqual(
+            derivedContext.uniqueIdentifier,
+            WebExtensionSupport.contextIdentifier(recordID: record.id, profileID: derivedPersistentProfile.id)
+        )
+        XCTAssertNotEqual(derivedContext.uniqueIdentifier, record.id.uuidString)
+        XCTAssertEqual(derivedRuntime.recordID(for: derivedContext), record.id)
+        XCTAssertTrue(
+            derivedAdapter.canHandleMessage(["name": "REQ_PLATFORM"], applicationIdentifier: "app", for: derivedContext),
+            "新建持久环境 SHA256 派生 uniqueIdentifier 下必须保持 Userscripts 原生消息连通"
+        )
+
+        // 3. 存量未标记持久环境（旧版 record.id.uuidString 作为 uniqueIdentifier）同样 100% 连通
+        let legacySession = try makeSession(mode: .persistent, name: "Userscripts 存量旧 UUID 路由")
+        try workspace.enableExtension(record.id, for: legacySession.profile.id)
+        let legacyRuntime = try XCTUnwrap(legacySession.extensionRuntime as? WebExtensionRuntime)
+        await legacyRuntime.load(record)
+        let legacyContext = try XCTUnwrap(legacyRuntime.context(for: record.id))
+        let legacyAdapter = UserscriptsNativeMessagingAdapter(session: legacySession, runtime: legacyRuntime)
+        defer { legacyAdapter.shutdown() }
+        XCTAssertEqual(legacyContext.uniqueIdentifier, record.id.uuidString)
+        XCTAssertEqual(legacyRuntime.recordID(for: legacyContext), record.id)
+        XCTAssertTrue(
+            legacyAdapter.canHandleMessage(["name": "REQ_PLATFORM"], applicationIdentifier: "app", for: legacyContext),
+            "旧版 UUID uniqueIdentifier 下同样保持连通"
+        )
+
+        // 4. 未登记在 runtime 中的伪造上下文（即使伪造合法 record.id.uuidString 或已加载的派生 uniqueIdentifier）必须 Fail-Closed 拒绝
+        let unregisteredContext = WKWebExtensionContext(
+            for: try await WKWebExtension(resourceBaseURL: workspace.extensionResourceDirectory(for: record))
+        )
+        unregisteredContext.uniqueIdentifier = record.id.uuidString
+        XCTAssertNil(runtime.recordID(for: unregisteredContext))
+        XCTAssertFalse(
+            adapter.canHandleMessage(["name": "REQ_PLATFORM"], applicationIdentifier: "app", for: unregisteredContext),
+            "未在 runtime 中登记的上下文即使伪造 record.id.uuidString 也必须被拒绝"
+        )
+        let unregisteredDerivedSpoof = WKWebExtensionContext(
+            for: try await WKWebExtension(resourceBaseURL: workspace.extensionResourceDirectory(for: record))
+        )
+        unregisteredDerivedSpoof.uniqueIdentifier = loadedContext.uniqueIdentifier
+        XCTAssertNil(runtime.recordID(for: unregisteredDerivedSpoof))
+        XCTAssertFalse(
+            adapter.canHandleMessage(["name": "REQ_PLATFORM"], applicationIdentifier: "app", for: unregisteredDerivedSpoof),
+            "未在 runtime 中登记的上下文即使伪造已加载的派生 uniqueIdentifier 也必须被拒绝"
+        )
+
+        derivedRuntime.unload(record.id)
+        legacyRuntime.unload(record.id)
+        try? await DataStoreManager().removePersistentData(for: derivedPersistentProfile.id)
+        try? await DataStoreManager().removePersistentData(for: legacySession.profile.id)
+    }
+
+    // MARK: - R1-T2 回归：临时无痕动态请求 DNR 权限拦截与扩展弹窗防护
+
+    func testEphemeralDynamicPermissionPromptBlocksDeclarativeNetRequest() async throws {
+        guard #available(macOS 15.4, *) else { return }
+
+        let src = try makeExtensionSource(
+            folderName: "ephemeral-dynamic-dnr",
+            manifest: """
+            {
+              "manifest_version": 3,
+              "name": "Dynamic DNR Ext",
+              "version": "1.0.0",
+              "optional_permissions": [
+                "declarativeNetRequest",
+                "declarativeNetRequestWithHostAccess",
+                "declarativeNetRequestFeedback",
+                "storage",
+                "tabs"
+              ]
+            }
+            """
+        )
+
+        // 1. 临时无痕环境：纯 DNR 权限动态请求直接静默拒绝，不弹窗也不授予
+        let ephemeralSession = try makeSession(mode: .ephemeral, name: "临时无痕 DNR 动态拦截")
+        let ephemeralHost = ephemeralSession.openWindow(url: nil)
+        let ephemeralOutcome = await ephemeralHost.importAndLoadExtension(from: src)
+        XCTAssertTrue(ephemeralOutcome.succeeded, ephemeralOutcome.message)
+        let record = try XCTUnwrap(ephemeralOutcome.record)
+        let ephemeralRuntime = try XCTUnwrap(ephemeralSession.extensionRuntime as? WebExtensionRuntime)
+        let ephemeralContext = try XCTUnwrap(ephemeralRuntime.context(for: record.id))
+        let ephemeralBridge = try XCTUnwrap(ephemeralSession.extensionBridge)
+
+        var ephemeralPrompts: [BrowserExtensionPermissionRequest] = []
+        ephemeralBridge.permissionPromptHandler = { req in
+            ephemeralPrompts.append(req)
+            return true
+        }
+
+        let dnrOnly: Set<WKWebExtension.Permission> = [
+            WKWebExtension.Permission(rawValue: "declarativeNetRequest"),
+            WKWebExtension.Permission(rawValue: "declarativeNetRequestWithHostAccess"),
+            WKWebExtension.Permission(rawValue: "declarativeNetRequestFeedback"),
+        ]
+        var dnrOnlyGranted: Set<WKWebExtension.Permission> = dnrOnly
+        var dnrOnlyExpiration: Date? = Date()
+        let dnrOnlyExp = expectation(description: "ephemeralDnrOnly")
+        ephemeralBridge.webExtensionController(
+            ephemeralRuntime.controller,
+            promptForPermissions: dnrOnly,
+            in: ephemeralBridge.tab(for: ephemeralHost),
+            for: ephemeralContext
+        ) { allowed, expiration in
+            dnrOnlyGranted = allowed
+            dnrOnlyExpiration = expiration
+            dnrOnlyExp.fulfill()
+        }
+        await fulfillment(of: [dnrOnlyExp], timeout: 2)
+        XCTAssertTrue(dnrOnlyGranted.isEmpty, "临时无痕环境动态请求纯 DNR 权限必须返回空集合")
+        XCTAssertNil(dnrOnlyExpiration)
+        XCTAssertTrue(ephemeralPrompts.isEmpty, "临时无痕环境纯 DNR 请求不得弹出确认提示")
+
+        // 2. 临时无痕环境：混合 DNR + 普通权限请求，剔除 DNR 后仅针对普通权限弹窗并授予
+        let mixed: Set<WKWebExtension.Permission> = [
+            WKWebExtension.Permission(rawValue: "declarativeNetRequest"),
+            WKWebExtension.Permission(rawValue: "declarativeNetRequestFeedback"),
+            .storage,
+            .tabs,
+        ]
+        var mixedGranted: Set<WKWebExtension.Permission> = []
+        let mixedExp = expectation(description: "ephemeralMixed")
+        ephemeralBridge.webExtensionController(
+            ephemeralRuntime.controller,
+            promptForPermissions: mixed,
+            in: ephemeralBridge.tab(for: ephemeralHost),
+            for: ephemeralContext
+        ) { allowed, _ in
+            mixedGranted = allowed
+            mixedExp.fulfill()
+        }
+        await fulfillment(of: [mixedExp], timeout: 2)
+        XCTAssertEqual(ephemeralPrompts.count, 1)
+        XCTAssertEqual(ephemeralPrompts.first?.kind, .permissions(["storage", "tabs"]))
+        XCTAssertEqual(mixedGranted, [.storage, .tabs], "临时无痕环境混合权限请求必须剔除全部 DNR 权限")
+
+        // 3. 持久环境：动态请求 DNR 权限应正常弹窗审批并允许授予
+        let persistentSession = try makeSession(mode: .persistent, name: "持久环境 DNR 正常审批")
+        let persistentHost = persistentSession.openWindow(url: nil)
+        try workspace.enableExtension(record.id, for: persistentSession.profile.id)
+        let persistentRuntime = try XCTUnwrap(persistentSession.extensionRuntime as? WebExtensionRuntime)
+        await persistentRuntime.load(record)
+        let persistentContext = try XCTUnwrap(persistentRuntime.context(for: record.id))
+        let persistentBridge = try XCTUnwrap(persistentSession.extensionBridge)
+
+        var persistentPrompts: [BrowserExtensionPermissionRequest] = []
+        persistentBridge.permissionPromptHandler = { req in
+            persistentPrompts.append(req)
+            return true
+        }
+        let dnrPermission = WKWebExtension.Permission(rawValue: "declarativeNetRequest")
+        var persistentGranted: Set<WKWebExtension.Permission> = []
+        let persistentExp = expectation(description: "persistentDnr")
+        persistentBridge.webExtensionController(
+            persistentRuntime.controller,
+            promptForPermissions: [dnrPermission],
+            in: persistentBridge.tab(for: persistentHost),
+            for: persistentContext
+        ) { allowed, _ in
+            persistentGranted = allowed
+            persistentExp.fulfill()
+        }
+        await fulfillment(of: [persistentExp], timeout: 2)
+        XCTAssertEqual(persistentPrompts.count, 1)
+        XCTAssertEqual(persistentGranted, [dnrPermission])
+
+        persistentRuntime.unload(record.id)
+        try? await DataStoreManager().removePersistentData(for: persistentSession.profile.id)
+    }
+
+    func testExtensionPopupDisablesSpeculativePreconnectWhenBlockingLocalNetwork() async throws {
+        let ruleDir = tempRoot.appendingPathComponent("local-network-rules", isDirectory: true)
+        try FileManager.default.createDirectory(at: ruleDir, withIntermediateDirectories: true)
+        let ruleStore = try XCTUnwrap(WKContentRuleListStore(url: ruleDir))
+        let rules = try await LocalNetworkGuard.load(from: ruleStore)
+
+        let session = try makeSession(mode: .ephemeral, name: "扩展弹窗预连接防护", localNetworkRules: rules)
+        XCTAssertTrue(session.blocksLocalNetwork)
+
+        let extConfig = WKWebViewConfiguration()
+        let extHost = session.openWindow(source: .extensionPage(extConfig, contextID: "ext-ctx-preconnect"), url: nil, background: true)
+        defer { extHost.window.close() }
+
+        let popupConfig = WKWebViewConfiguration()
+        let extFrame = StubFrame(url: URL(string: "about:blank")!, webView: extHost.webView)
+        let action = StubLinkClick(url: URL(string: "about:blank")!, frame: extFrame, opensNewView: true)
+        let created = extHost.webView(
+            extHost.webView,
+            createWebViewWith: popupConfig,
+            for: action,
+            windowFeatures: StubWindowFeatures()
+        )
+        XCTAssertNotNil(created)
+
+        let symbols = SPIPrivacyAdapter.Symbols.webKit
+        let preconnectKey = SFRSymbolDecoder.decode([
+            0x16, 0x33, 0x34, 0x31, 0x0A, 0x28, 0x3F, 0x39, 0x35, 0x34, 0x34, 0x3F, 0x39, 0x2E,
+        ])
+        if let cls = (type(of: popupConfig.preferences) as AnyObject) as? NSObject,
+           case .success(let value?) = SPIRuntimeBridge.getObject(symbols.featuresGetter, on: cls),
+           let list = value as? [NSObject],
+           let feature = list.first(where: { item in
+               guard case .success(let key?) = SPIRuntimeBridge.getObject(symbols.featureKeyGetter, on: item) else {
+                   return false
+               }
+               return key as? String == preconnectKey
+           }) {
+            XCTAssertFalse(
+                try SPIRuntimeBridge.getBool(symbols.featureGetter, with: feature, on: popupConfig.preferences).get(),
+                "扩展弹窗配置在拦截本地网络时必须关闭链接预连接特性"
+            )
+        }
     }
 }

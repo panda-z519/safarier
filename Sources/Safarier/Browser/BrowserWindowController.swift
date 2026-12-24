@@ -20,16 +20,19 @@ private final class BrowserWindow: NSWindow {
     override func makeKeyAndOrderFront(_ sender: Any?) {
         TestWindowPresentation.silenceIfTesting(self)
         super.makeKeyAndOrderFront(sender)
+        TestWindowPresentation.promoteWithinAppIfQuietTesting(self)
     }
 
     override func orderFront(_ sender: Any?) {
         TestWindowPresentation.silenceIfTesting(self)
         super.orderFront(sender)
+        TestWindowPresentation.promoteWithinAppIfQuietTesting(self)
     }
 
     override func orderBack(_ sender: Any?) {
         TestWindowPresentation.silenceIfTesting(self)
         super.orderBack(sender)
+        TestWindowPresentation.demoteWithinAppIfQuietTesting(self)
     }
 
     override func beginSheet(_ sheetWindow: NSWindow, completionHandler handler: ((NSApplication.ModalResponse) -> Void)? = nil) {
@@ -223,7 +226,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
 
         addressBar.onSubmit = { [weak self] text in self?.navigate(to: text) }
         addressBar.onReload = { [weak self] in self?.reloadPage(nil) }
-        addressBar.onStop = { [weak self] in self?.webView.stopLoading() }
+        addressBar.onStop = { [weak self] in self?.stopLoading(nil) }
         // Esc 取消编辑：在打开的网页上时把焦点还给网页。
         addressBar.onCancel = { [weak self] in
             guard let self, self.displayURL != nil else { return }
@@ -423,9 +426,23 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         case content(source: URL?)
     }
 
+    private func allowsLoad(_ url: URL, initiator: NavigationInitiator) -> Bool {
+        guard case .content(let source) = initiator, session.blocksLocalNetwork,
+              !LocalNetworkGuard.allowsTopLevelNavigation(to: url, from: source, browserInitiated: false, revisitsHistory: false) else {
+            return true
+        }
+        FileHandle.standardError.write(Data(LocalNetworkGuard.blockedNavigationLog.utf8))
+        return false
+    }
+
     /// 返回 false 表示本地网络拦截没让打开（网页、扩展要去本地地址）：不调 `webView.load`，连接不会发起。
     @discardableResult
     func load(_ url: URL?, initiator: NavigationInitiator = .browser) -> Bool {
+        // 被拦截的载入不改变当前标签页状态：恢复中的后台标签保留其待载入地址。
+        if let url, !allowsLoad(url, initiator: initiator) {
+            updateState()
+            return false
+        }
         clearPendingPageState()
         guard let url else {
             requestedURL = nil
@@ -478,11 +495,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
             handleExternalAppURL(url, sourceHost: nil, isSubframe: false)
             return true
         }
-        if case .content(let source) = initiator, session.blocksLocalNetwork,
-           !LocalNetworkGuard.allowsTopLevelNavigation(to: url, from: source, browserInitiated: false, revisitsHistory: false) {
-            FileHandle.standardError.write(Data(LocalNetworkGuard.blockedNavigationLog.utf8))
-            return false
-        }
+        guard allowsLoad(url, initiator: initiator) else { return false }
         hideHistory()
         clearPendingPageState()
         showingHome = false
@@ -509,15 +522,17 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     @discardableResult
     private func start(_ request: URLRequest, initiator: NavigationInitiator) -> Bool {
         guard let url = request.url else { return false }
-        if case .content(let source) = initiator, session.blocksLocalNetwork,
-           !LocalNetworkGuard.allowsTopLevelNavigation(to: url, from: source, browserInitiated: false, revisitsHistory: false) {
-            FileHandle.standardError.write(Data(LocalNetworkGuard.blockedNavigationLog.utf8))
-            return false
-        }
+        guard allowsLoad(url, initiator: initiator) else { return false }
         _ = swapWebViewIfNeeded(for: url)
         requestedURL = url
         pendingLoad = PendingLoad(navigation: webView.load(request), url: url, initiator: initiator)
         return true
+    }
+
+    /// 载入空白页并覆写 `pendingLoad`，避免此前未提交本地地址的信任标记残留。
+    private func loadBlankPage() {
+        let blank = URL(string: "about:blank")!
+        pendingLoad = PendingLoad(navigation: webView.load(URLRequest(url: blank)), url: blank, initiator: .browser)
     }
 
     /// 主框架导航去本地地址时按发起方判断（见 `LocalNetworkGuard.allowsTopLevelNavigation`）。环境没装拦截规则时不拦。
@@ -769,7 +784,12 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
             self.find(text, backwards: false)
         }
     }
-    @objc func stopLoading(_ sender: Any?) { webView.stopLoading() }
+    @objc func stopLoading(_ sender: Any?) {
+        webView.stopLoading()
+        // 在 WebKit 询问导航决策前停止加载不会触发代理回调，必须立即清除 pendingLoad，
+        // 避免留在标签页里的公网页面沿用该次载入的本地地址信任。
+        pendingLoad = nil
+    }
     @objc func reloadPage(_ sender: Any?) {
         hideHistory()
         if loadDeferredIfNeeded() { return }
@@ -823,13 +843,14 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         hideHistory()
         failedURL = nil
         requestedURL = nil
-        webView.goBack()
+        // 实际切向历史记录项时放弃尚未提交的载入及其本地地址信任。
+        if webView.goBack() != nil { pendingLoad = nil }
     }
     @objc func goForward(_ sender: Any?) {
         hideHistory()
         failedURL = nil
         requestedURL = nil
-        webView.goForward()
+        if webView.goForward() != nil { pendingLoad = nil }
     }
     /// ⌘D：弹出原生 Safari 风格下拉表单，把当前网页（或手动编辑的网址）加入本环境的启动页签。
     @objc func addStartupTab(_ sender: Any?) {
@@ -943,7 +964,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
             _ = swapWebViewIfNeeded(for: blankURL)
             inspectorDismissedStartPage = false
             showingHome = true
-            webView.load(URLRequest(url: blankURL))
+            loadBlankPage()
             updateState()
         }
     }
@@ -1053,7 +1074,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
             showingHome = false
             startPage?.isHidden = true
             if webView.url == nil {
-                webView.load(URLRequest(url: URL(string: "about:blank")!))
+                loadBlankPage()
             }
         }
         if case .failure(let failure) = WebViewSPI.inspector(action, on: webView) {
@@ -1319,7 +1340,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     }
 
     func items(for pickerToolbarItem: NSSharingServicePickerToolbarItem) -> [Any] {
-        displayURL.map { [$0] } ?? []
+        displayURL.map { [ProxyBypassGuard.shareItem(for: $0, title: webView.title, in: webView)] } ?? []
     }
 
     // MARK: - NSWindowDelegate
@@ -1481,12 +1502,27 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         }
 
         if let contextID = extensionContextID {
+            if session.report[.proxy].name == "active" || !configuration.websiteDataStore.proxyConfigurations.isEmpty {
+                let bypassState = ProxyBypassGuard().apply(to: configuration)
+                guard case .active = bypassState else {
+                    FileHandle.standardError.write(
+                        Data("[proxy] extension pop-up refused: \(PrivacyFeature.proxyBypassGuard.rawValue): \(bypassState.summary)\n".utf8)
+                    )
+                    return nil
+                }
+            }
+            if session.blocksLocalNetwork {
+                LocalNetworkGuard.disableSpeculativePreconnect(on: configuration)
+            }
             let source: BrowserSession.WebViewContentSource = .extensionPopup(configuration, contextID: contextID)
             if wantsWindow {
                 return session.openWindow(source: source, url: nil, contentSize: targetSize, isPopup: true).webView
             }
             return session.openTab(in: self, source: source, url: nil, isPopup: true, background: background).webView
         }
+
+        // 普通网页弹窗必须通过代理旁路检查（位于 needsWebViewSwap 与 extensionContextID 分支之后，避免干扰扩展弹窗与上下文切换）。
+        guard session.admitsPopup(configuration) else { return nil }
 
         if wantsWindow {
             return session.openWindow(url: nil, configuration: configuration, contentSize: targetSize).webView
@@ -1944,7 +1980,12 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         </style></head><body><main><h1>\(heading)</h1>
         <p>\(message)</p></main></body></html>
         """
-        webView.loadSimulatedRequest(URLRequest(url: url), responseHTML: html)
+        // 浏览器自己生成的出错页挂在失败地址下：不发网络请求，但 WebKit 仍会回调导航决策，必须标记为浏览器发起。
+        pendingLoad = PendingLoad(
+            navigation: webView.loadSimulatedRequest(URLRequest(url: url), responseHTML: html),
+            url: url,
+            initiator: .browser
+        )
     }
 
     /// 出错页挂在哪个网址上：错误里带的失败网址 → 失败网址字符串 →（没提交的导航）这次导航要去的网址 →（已提交的导航）当前网址。
