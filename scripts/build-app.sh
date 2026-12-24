@@ -91,12 +91,42 @@ if [ "${1:-}" = "--info-plist" ]; then
 fi
 
 ARCHS_EXPECTED="arm64 x86_64"
+SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
 
 # lipo -archs 的输出同时有 arm64 和 x86_64。
 is_universal() {
   local archs
   archs=" $(lipo -archs "$1" 2>/dev/null || true) "
   [[ "$archs" == *" arm64 "* && "$archs" == *" x86_64 "* ]]
+}
+
+# 校验 Mach-O LC_BUILD_VERSION 元数据，防范 Xcode 26 交叉编译时 minos/sdk 偏移或丢失切片。
+verify_vtool() {
+  local bin="$1"
+  local expected_slices="$2"
+  local out
+  out="$(xcrun vtool -show-build "$bin")"
+  if ! awk -v expected_slices="$expected_slices" -v expected_sdk="$SDK_VERSION" '
+    function normalized(v) { sub(/(\.0)+$/, "", v); return v }
+    $1 == "minos" {
+      minos_count++
+      if (normalized($2) != "14") bad_minos = bad_minos " " $2
+    }
+    $1 == "sdk" {
+      sdk_count++
+      if (normalized($2) != normalized(expected_sdk)) bad_sdk = bad_sdk " " $2
+    }
+    END {
+      if (minos_count != expected_slices || sdk_count != expected_slices || bad_minos != "" || bad_sdk != "") {
+        exit 1
+      }
+    }
+  ' <<< "$out"; then
+    echo "vtool 校验失败：$bin（期望 slices=${expected_slices}, minos=14, sdk=${SDK_VERSION}）" >&2
+    echo "$out" >&2
+    exit 1
+  fi
 }
 
 # 编译机交回的是两个单架构切片（Linux 上没有 lipo），在这里合并成 Universal。
@@ -133,10 +163,12 @@ for file in mieru LICENSE SOURCE; do
 done
 is_universal "$MIERU_DIR/mieru" || { echo "Mieru 需要 arm64 + x86_64 两个架构" >&2; exit 1; }
 
-echo "==> swift build -c release --arch arm64 --arch x86_64"
-swift build -c release --arch arm64 --arch x86_64 --product Safarier
-BIN="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)/Safarier"
+BUILD_ARGS=(-c release --arch arm64 --arch x86_64 --sdk "$SDK_PATH")
+echo "==> swift build ${BUILD_ARGS[*]} --product Safarier (SDK ${SDK_VERSION})"
+swift build "${BUILD_ARGS[@]}" --product Safarier
+BIN="$(swift build "${BUILD_ARGS[@]}" --show-bin-path)/Safarier"
 is_universal "$BIN" || { echo "$BIN 不是 Universal：$(lipo -archs "$BIN")" >&2; exit 1; }
+verify_vtool "$BIN" 2
 
 echo "==> 组装 $APP ($TARGET_ARCH)"
 rm -rf "$APP"
@@ -205,6 +237,11 @@ for binary in "$APP/Contents/MacOS/Safarier" "$APP/Contents/Helpers/sing-box" "$
   fi
   echo "    ${binary#"$APP/"}：$(lipo -archs "$binary")"
 done
+if [ "$TARGET_ARCH" = "universal" ]; then
+  verify_vtool "$APP/Contents/MacOS/Safarier" 2
+else
+  verify_vtool "$APP/Contents/MacOS/Safarier" 1
+fi
 
 echo "==> 完成：${APP}（${VERSION} build ${BUILD}，arch：${TARGET_ARCH}）"
 codesign -dv "$APP" 2>&1 | grep -E '^(Identifier|Format|Signature)=' || true

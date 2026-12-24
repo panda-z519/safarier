@@ -16,13 +16,13 @@ on:
       runner:
         description: '云端构建机型号（遇到排队时可切换）'
         required: false
-        default: 'macos-26-intel'
+        default: 'macos-26'
         type: choice
         options:
-          - macos-26-intel
-          - macos-15-intel
           - macos-26
+          - macos-26-intel
           - macos-15
+          - macos-15-intel
 
 permissions:
   contents: write
@@ -36,7 +36,7 @@ env:
 
 jobs:
   release:
-    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 60
     outputs:
       is_prerelease: ${{ steps.validate.outputs.is_prerelease }}
@@ -97,6 +97,27 @@ jobs:
         with:
           xcode-version: latest-stable
 
+      - name: Print toolchain info
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          xcodebuild -version
+          swift --version
+          swift_hash="$({ xcodebuild -version; swift --version; } | shasum -a 256 | awk '{print substr($1, 1, 12)}')"
+          echo "swift_hash=$swift_hash" >> "$GITHUB_OUTPUT"
+          echo "swift_hash=$swift_hash"
+
+      - name: Cache SwiftPM build artifacts
+        uses: actions/cache@v6
+        with:
+          path: .build
+          key: ${{ runner.os }}-${{ runner.arch }}-swiftpm-${{ steps.toolchain.outputs.swift_hash }}-${{ hashFiles('Package.swift', 'Package.resolved') }}-${{ env.STAGE_LABEL || 'stable' }}-${{ hashFiles('Sources/**', 'Tests/**') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-swiftpm-${{ steps.toolchain.outputs.swift_hash }}-${{ hashFiles('Package.swift', 'Package.resolved') }}-${{ env.STAGE_LABEL || 'stable' }}-
+            ${{ runner.os }}-${{ runner.arch }}-swiftpm-${{ steps.toolchain.outputs.swift_hash }}-${{ hashFiles('Package.swift', 'Package.resolved') }}-
+
       - name: 验证测试版外接市场、在线源和版本入口
         if: env.STAGE_LABEL == 'Beta'
         shell: bash
@@ -114,12 +135,21 @@ jobs:
             }
           done
 
+      - name: Cache universal sing-box
+        id: singbox-cache
+        uses: actions/cache@v6
+        with:
+          path: out/sing-box
+          key: ${{ runner.os }}-${{ runner.arch }}-singbox-universal-go1.26-${{ hashFiles('scripts/build-singbox.sh') }}
+
       - uses: actions/setup-go@v7
+        if: steps.singbox-cache.outputs.cache-hit != 'true'
         with:
           go-version: '1.26.x'
           cache: false
 
       - uses: actions/cache@v6
+        if: steps.singbox-cache.outputs.cache-hit != 'true'
         with:
           path: |
             ~/Library/Caches/go-build
@@ -129,16 +159,21 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-singbox-go1.26-
 
       - name: Build universal sing-box
+        if: steps.singbox-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: scripts/build-singbox.sh
 
       - name: Prepare verified Mieru helpers
+        env:
+          MIERU_DIR: ${{ github.workspace }}/out/mieru
         run: scripts/build-mieru.sh
 
       - name: Build, sign and package all architectures
         shell: bash
         env:
           SINGBOX_DIR: ${{ github.workspace }}/out/sing-box
-          MIERU_DIR: ${{ github.workspace }}/.build/mieru
+          MIERU_DIR: ${{ github.workspace }}/out/mieru
         run: |
           set -euo pipefail
           for arch in arm64 x86_64 universal; do
