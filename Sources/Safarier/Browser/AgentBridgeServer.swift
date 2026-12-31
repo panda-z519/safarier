@@ -420,20 +420,25 @@ final class AgentBridgeServer {
                 controller.window.makeFirstResponder(controller.webView)
                 TestWindowPresentation.activateApp(ignoringOtherApps: true)
                 return makeTabsResponse(message: "focused environment")
-            case .eval:
+            case .eval, .evalPage:
                 guard let script = request.script, !script.isEmpty else {
                     return AgentResponse(ok: false, error: L10n.text("eval 缺少 JavaScript 代码"))
                 }
                 let controller = try await resolveLoadedController(tab: request.tab)
+                let pageWorld = request.action == .evalPage
+                // evalPage 跑在页面自己的世界：没有 safarier 引导，页面的变量也看得见。
+                let bootstrap = pageWorld ? "" : "\(Self.bootstrapJS)\nconst safarier = window.safarier;"
                 let wrapped = """
-                \(Self.bootstrapJS)
-                const safarier = window.safarier;
+                \(bootstrap)
                 const __result = await (async () => {
                 \(script)
                 })();
                 return JSON.stringify(__result === undefined ? null : __result);
                 """
-                let jsonString = try await runInDefaultClient(script: wrapped, arguments: [:], webView: controller.webView)
+                let jsonString = try await runInDefaultClient(
+                    script: wrapped, arguments: [:], webView: controller.webView,
+                    contentWorld: pageWorld ? .page : nil
+                )
                 return AgentResponse(
                     ok: true,
                     profileID: session.profile.id.uuidString,
@@ -465,6 +470,24 @@ final class AgentBridgeServer {
                 let controller = try resolveController(tab: request.tab)
                 controller.window.close()
                 return makeTabsResponse(message: "closed tab")
+            case .reloadScripts:
+                let loaded = session.reloadUserScripts()
+                return AgentResponse(
+                    ok: true,
+                    profileID: session.profile.id.uuidString,
+                    profileName: session.profile.name,
+                    message: "reloaded \(loaded.count) userscript(s)"
+                )
+            case .reloadExtensions:
+                // 浏览器侧按工作区权威清单做增量热同步（fork 实现），完成后报运行时实际载入数。
+                await session.reconcileExtensionsFromWorkspace()
+                let loadedCount = session.extensionRuntime?.loadedRecordIDs().count ?? 0
+                return AgentResponse(
+                    ok: true,
+                    profileID: session.profile.id.uuidString,
+                    profileName: session.profile.name,
+                    message: "synced \(loadedCount) extension(s)"
+                )
             }
         } catch {
             return AgentResponse(
@@ -490,7 +513,7 @@ final class AgentBridgeServer {
         let active = session.frontmostController
         return session.openControllers.enumerated().map { idx, controller in
             let title = controller.webView.title?.isEmpty == false ? controller.webView.title! : controller.window.title
-            let displayURL = controller.displayURL ?? controller.webView.url
+            let displayURL = controller.displayURL ?? controller.pageURL
             let candidate = (controller.requestedURL?.scheme?.lowercased() == "about" && displayURL?.scheme?.lowercased() == "about")
                 ? controller.requestedURL
                 : displayURL
@@ -614,9 +637,11 @@ final class AgentBridgeServer {
         return try JSONDecoder().decode(AgentSnapshotPayload.self, from: data)
     }
 
-    private func runInDefaultClient(script: String, arguments: [String: Any], webView: WKWebView) async throws -> String {
+    private func runInDefaultClient(
+        script: String, arguments: [String: Any], webView: WKWebView, contentWorld: WKContentWorld? = nil
+    ) async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
-            webView.callAsyncJavaScript(script, arguments: arguments, in: nil, in: .defaultClient) { result in
+            webView.callAsyncJavaScript(script, arguments: arguments, in: nil, in: contentWorld ?? .defaultClient) { result in
                 switch result {
                 case .success(let value):
                     if let string = value as? String {

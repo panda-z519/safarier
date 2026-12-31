@@ -16,6 +16,10 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     /// 当前环境生效的出口代理与凭据，供扩展原生消息等非 WebView 链路严格复用同一代理。
     let effectiveOutboundProxy: WebViewConfigurationFactory.Output.EffectiveOutboundProxy?
     let extensionRuntime: (any WebExtensionRuntimeProtocol)?
+    /// 注入网页的用户脚本运行时（`UserScriptSupport.attach` 挂载；环境没启用脚本时为 nil）。
+    let userScriptRuntime: UserScriptRuntime?
+    /// 当前会话脚本热重载代数：用来判断已打开的页面是否在最近一次热重载之后才提交导航。
+    private(set) var userScriptReloadGeneration: UInt64 = 0
     var extensionBridgeStorage: AnyObject?
     @available(macOS 15.4, *)
     var extensionBridge: BrowserExtensionBridge? { extensionBridgeStorage as? BrowserExtensionBridge }
@@ -134,6 +138,7 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         self.configuration = output.configuration
         self.effectiveOutboundProxy = output.effectiveOutboundProxy
         self.extensionRuntime = output.extensionRuntime
+        self.userScriptRuntime = output.userScriptRuntime
         self.report = output.report
         self.preparePopup = output.preparePopup
         self.prepareNavigationPreferences = output.prepareNavigationPreferences
@@ -163,6 +168,28 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         }
         bootstrapExtensionSupport()
         downloads.onChange = { [weak self] in self?.controllers.forEach { $0.downloadsChanged() } }
+        self.userScriptRuntime?.onOpenTab = { [weak self] url, active, source in
+            guard let self else { return }
+            // 油猴脚本替它所在的页面行事，不替用户行事。
+            self.openTab(in: self.frontmostController, url: url, background: !active, initiator: .content(source: source))
+        }
+        self.userScriptRuntime?.onConnectRequest = { [weak self] request, answer in
+            guard let self, let host = self.controllers.first(where: { $0.webView === request.webView }) else { return answer(.dismissed) }
+            UserScriptPrompts.askToConnect(request, profileName: self.profile.name, in: host.window, answer: answer)
+        }
+        self.userScriptRuntime?.onScriptsChanged = { [weak self] in
+            guard let self else { return }
+            // 已打开的页面载入时用的不是现在这份脚本，记下代数供页面判断。
+            self.userScriptReloadGeneration &+= 1
+        }
+    }
+
+    /// 热重载当前环境启用的用户脚本，返回新载入的记录；代数加一，供已打开的页面判断是否需要重新提交导航。
+    @discardableResult
+    func reloadUserScripts() -> [SafarierUserScriptRecord] {
+        let loaded = userScriptRuntime?.reload() ?? []
+        userScriptReloadGeneration &+= 1
+        return loaded
     }
 
     deinit {
@@ -1165,6 +1192,7 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         shutdownExtensionConsentPresenterIfLoaded()
         if #available(macOS 15.4, *) { extensionBridge?.shutdown() }
         if !destroyedDisposableProfile { history.flush() }
+        userScriptRuntime?.stop()
         stopAgentBridge()
         RunnerMain.stopSingbox()
     }

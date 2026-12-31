@@ -25,6 +25,7 @@ public struct WebViewConfigurationFactory {
 
         public let configuration: WKWebViewConfiguration
         public let extensionRuntime: (any WebExtensionRuntimeProtocol)?
+        public let userScriptRuntime: UserScriptRuntime?
         /// Runner 在创建 WebView 之后还会补上每个 WebView 上才能设置的项（机型像素比）。
         public var report: PrivacyCapabilityReport
         /// 网页打开的弹窗建 WebView 之前调用：用这次 make 实际生效的隐私适配器（含 --spi 覆盖）在 WebKit 交来的
@@ -38,6 +39,7 @@ public struct WebViewConfigurationFactory {
         public init(
             configuration: WKWebViewConfiguration,
             extensionRuntime: (any WebExtensionRuntimeProtocol)?,
+            userScriptRuntime: UserScriptRuntime? = nil,
             report: PrivacyCapabilityReport,
             preparePopup: @escaping @MainActor (WKWebViewConfiguration) -> PrivacyCapabilityReport,
             prepareNavigationPreferences: @escaping @MainActor (WKWebpagePreferences) -> Void,
@@ -45,6 +47,7 @@ public struct WebViewConfigurationFactory {
         ) {
             self.configuration = configuration
             self.extensionRuntime = extensionRuntime
+            self.userScriptRuntime = userScriptRuntime
             self.report = report
             self.preparePopup = preparePopup
             self.prepareNavigationPreferences = prepareNavigationPreferences
@@ -171,6 +174,20 @@ public struct WebViewConfigurationFactory {
         }
         configuration.websiteDataStore = store
 
+        let userScriptMount: (runtime: UserScriptRuntime?, state: CapabilityState)
+        if let extensionWorkspace {
+            userScriptMount = try UserScriptSupport.attach(
+                profile: profile,
+                workspace: extensionWorkspace,
+                to: configuration,
+                proxy: effectiveOutboundProxy?.proxy,
+                proxyPassword: effectiveOutboundProxy?.password
+            )
+        } else {
+            userScriptMount = (nil, .notRequested)
+        }
+        report.set(userScriptMount.state, for: .userScripts)
+
         // 和 Safari 默认一致的公开设置（WKWebView 默认不同，网页查得出来）：元素全屏（document.fullscreenEnabled）、
         // 有声媒体要用户操作才自动播放（Safari「停止播放有声媒体」）、已知支持 HTTPS 的网站自动升级。
         configuration.preferences.isElementFullscreenEnabled = true
@@ -257,6 +274,7 @@ public struct WebViewConfigurationFactory {
         return Output(
             configuration: configuration,
             extensionRuntime: extensionMount.runtime,
+            userScriptRuntime: userScriptMount.runtime,
             report: report,
             preparePopup: { popup in
                 popup.preferences.isElementFullscreenEnabled = true
